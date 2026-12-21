@@ -15,9 +15,9 @@ Existing Docker containers stay in their original engine. Hatch supports common 
 
 ## Windows benchmarks
 
-![Windows container starts, running ID queries and service memory for Hatch, Docker Desktop and Docker in WSL 2](docs/images/benchmarks.svg)
+![Windows container starts, running ID queries, service memory and kill latency for Hatch, Docker Desktop and Docker in WSL 2](docs/images/benchmarks.svg)
 
-Each run starts a pre-created container, requests running IDs and verifies that the container appears. Times include Windows CLI launch and end when each command returns. Engines are warm. Application readiness and WSL boot are outside this test.
+Each round starts a stopped container with networking disabled, verifies its ID and kills it. Hatch releases the stopped task during shutdown. The chart includes that cost in the kill measurement. Times include Windows CLI launch and end when each command returns. Engines are warm. Application readiness and WSL boot are outside this test.
 
 **Hatch native** uses containerd in the Hatch namespace. **Hatch + Docker** uses the Hatch daemon with Ubuntu Docker. **Docker in WSL 2** invokes the Linux Docker CLI through wsl.exe. Docker Desktop uses its Windows CLI with the desktop-linux context.
 
@@ -39,7 +39,7 @@ $hatch = (Resolve-Path .\target\release\hatch.exe).Path
 & $hatch native ps -a
 ~~~
 
-Review the [installer](scripts/install-tools.sh) before running it. It checks a pinned archive digest and installs nerdctl, CNI plugins, BuildKit and the Rust worker under `/opt/hatch`. No system Docker packages are replaced. The worker uses the existing containerd socket, a separate `hatch` namespace and data under `/var/lib/hatch`. Native operations run as **WSL root**. Only run trusted projects, images and build contexts. Namespaces separate inventories but share the host kernel and containerd daemon.
+Review the [installer](scripts/install-tools.sh) before running it. It checks pinned SHA-256 digests and installs crun, nerdctl, CNI plugins, BuildKit and the Rust worker under `/opt/hatch`. No system Docker packages are replaced. The worker uses the existing containerd socket, a separate `hatch` namespace and data under `/var/lib/hatch`. Native operations run as **WSL root**. Only run trusted projects, images and build contexts. Namespaces separate inventories but share the host kernel and containerd daemon.
 
 Start a disposable web server using a free loopback port.
 

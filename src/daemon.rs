@@ -159,6 +159,20 @@ pub async fn try_start(key: &str) -> Result<bool> {
     Ok(true)
 }
 
+pub async fn try_kill(key: &str) -> Result<bool> {
+    let Ok(stream) = connect() else {
+        return Ok(false);
+    };
+    let reply = exchange(stream, &format!("native-kill {key}")).await?;
+    // The worker may explicitly decline before sending a signal.
+    if reply["unsupported"] == true {
+        return Ok(false);
+    }
+    ensure!(reply["killed"] == key, "Unexpected native kill reply");
+    println!("{key}");
+    Ok(true)
+}
+
 async fn exchange(mut stream: Pipe, cmd: &str) -> Result<Value> {
     let response = timeout(Duration::from_secs(40), async {
         stream.write_all(format!("{cmd}\n").as_bytes()).await?;
@@ -181,6 +195,7 @@ mod tests {
     #[test]
     fn never_replay_mutations() {
         for op in [
+            "native-kill abc",
             "native-start abc",
             "start abc",
             "stop",

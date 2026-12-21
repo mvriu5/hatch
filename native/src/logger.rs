@@ -8,7 +8,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-fn timestamp() -> Result<String> {
+pub fn timestamp() -> Result<String> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
     let secs = now.as_secs() as i64;
     let mut buf = std::mem::MaybeUninit::uninit();

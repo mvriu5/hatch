@@ -20,14 +20,14 @@ const series = Object.entries(names).map(([id,label])=>{
   return [label, median(rows,"Start_ms"), median(rows,"RunningIDs_ms")]
 })
 const max = Math.max(...series.flatMap(row=>row.slice(1)))
-const svg = [`<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="824" viewBox="0 0 1200 824" role="img" aria-labelledby="title">
+const svg = [`<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="954" viewBox="0 0 1200 954" role="img" aria-labelledby="title">
 <title id="title">Median start and running ID query times in milliseconds. ${series.map(([k,a,b])=>k+" "+a.toFixed(2)+" / "+b.toFixed(2)).join(", ")}</title>
-<rect width="1200" height="824" fill="#090e10"/>
+<rect width="1200" height="954" fill="#090e10"/>
 <g font-family="Consolas,monospace" fill="#a6b9b6" font-size="19">
 <path d="M60 36h14L60 63H46ZM82 36h14L82 63H68Z" fill="#79ffb4"/>
 <text x="112" y="57" letter-spacing="2" fill="#79ffb4">WINDOWS CLI</text>
 <text x="1150" y="57" text-anchor="end">${date}  /  MEDIAN OF ${n}  /  LOWER IS BETTER</text>
-<path stroke="#38243f" d="M48 88H1152M48 372H1152"/>
+<path stroke="#34403f" d="M48 88H1152M48 372H1152"/>
 <text x="48" y="132">BACKEND</text><text x="304" y="132">START CONTAINER (ms)</text><text x="748" y="132">LIST RUNNING IDs (ms)</text>`]
 series.forEach(([name,...values],i)=>{
   const y = 174 + i*52
@@ -40,7 +40,7 @@ series.forEach(([name,...values],i)=>{
 <text x="${x+402}" y="${y+8}" font-size="22" fill="${color}" text-anchor="end">${v.toFixed(2)}</text>`)
   })
 })
-svg.push('<text x="48" y="414">Warm engines   /   Pre-created containers   /   Same image digest   /   Shared scale</text></g></svg>')
+svg.push('<text x="48" y="414">Warm engines   /   Pre-created containers   /   Same image digest   /   Shared scale</text>')
 // The two platforms expose different metrics. Never add RSS and working sets.
 const memory = report.memoryKiB
 assert(memory.length === 5)
@@ -53,7 +53,6 @@ const ram = [
   ["Docker Desktop",mib("DesktopContainerd","DesktopDocker"),mib("DesktopWindows")],
   ["Docker in WSL 2",mib("UbuntuContainerd","UbuntuDocker"),null],
 ]
-svg[svg.length-1]=svg.at(-1).replace("</g></svg>","")
 svg.push(`<path stroke="#34403f" d="M48 444H1152M48 748H1152"/>
 <text x="48" y="489" fill="#79ffb4" letter-spacing="2">SERVICE RAM</text>
 <text x="304" y="489">LINUX RSS (MiB)</text>
@@ -70,7 +69,14 @@ ram.forEach(([name,...values],i)=>{
     svg.push(`<text x="${x+402}" y="${y+8}" font-size="22" fill="${color}" text-anchor="end">${v===null?"N/A":v.toFixed(1)}</text>`)
   })
 })
-svg.push('<text x="48" y="792">Median of 5   /   Separate scales   /   Excludes VM and workload memory</text></g></svg>')
+svg.push('<text x="48" y="792">Median of 5   /   Separate scales   /   Excludes VM and workload memory</text>')
+svg.push('<path stroke="#34403f" d="M48 822H1152"/><text x="48" y="869" fill="#79ffb4" letter-spacing="2">KILL (ms)</text>')
+Object.entries(names).forEach(([id,label],i)=>{
+  const rows=samples.filter(r=>r.Backend===id)
+  const x=304+(i%2)*444, y=870+Math.floor(i/2)*44
+  svg.push(`<text x="${x}" y="${y}" fill="#f4f8f6" font-size="21">${label}</text><text x="${x+402}" y="${y}" fill="#a6b9b6" text-anchor="end" font-size="21">${median(rows,"Kill_ms").toFixed(2)}</text>`)
+})
+svg.push("</g></svg>")
 console.table(ram)
 const output = svg.join("\n")+"\n"
 if(update) writeFileSync(data,JSON.stringify(report,null,2)+"\n")

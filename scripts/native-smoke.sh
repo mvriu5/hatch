@@ -57,4 +57,29 @@ for round in 1 2; do
  [[ $(grep -o ready <<<"$logs" | wc -l) -eq $round ]]
 done
 "$h" rm -f "$id"
+# An explicit stop frees the isolated task without losing status or logs.
+id=$("$h" create --name "$key" --network none --pull=never --read-only --cap-drop ALL --security-opt no-new-privileges=true --memory 64m "$img" sh -c 'echo alive; exec sleep 60')
+for action in kill stop; do
+ result=$(printf 'native-start %s\n' "$id" | "$h" session | tail -c +5)
+ [[ "$result" == *'"started"'* ]]
+ "$h" exec "$id" grep -q '^NoNewPrivs:.*1' /proc/self/status
+ "$h" exec "$id" grep -q '^Seccomp:.*2' /proc/self/status
+ "$h" exec "$id" grep -q '^CapEff:.*0000000000000000' /proc/self/status
+ "$h" exec "$id" grep -qx '67108864' /sys/fs/cgroup/memory.max
+ if [ "$action" = kill ] && [ -f "/var/lib/hatch/nerdctl/1935db59/containers/hatch/$id/hatch-isolated" ]; then
+   result=$(printf 'native-kill %s\n' "$id" | "$h" session | tail -c +5)
+   [[ "$result" == *'"killed"'* ]]
+   [[ ! -d "/run/containerd/io.containerd.runtime.v2.task/hatch/$id" ]]
+ else
+   "$h" "$action" "$id"
+ fi
+ "$h" logs "$id" | grep -q alive
+ [[ $("$h" inspect --format '{{.State.Status}}' "$key") == exited ]]
+ "$h" ps -a --no-trunc --format '{{json .}}' | grep -F "$id" | grep -q 'Exited'
+ if [ "$action" = kill ]; then
+   [[ $("$h" wait "$id") == 137 ]]
+   [[ $("$h" inspect --format '{{.State.ExitCode}}' "$id") == 137 ]]
+ fi
+done
+"$h" rm "$id"
 echo 'Native runtime checks passed.'

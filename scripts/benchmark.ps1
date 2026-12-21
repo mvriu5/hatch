@@ -48,9 +48,11 @@ try {
             $ids=Invoke-Backend $target @($list)
             $query=$watch.Elapsed.TotalMilliseconds
             if ($ids -notcontains $id) {throw "Missing $id on $target ($ids)"}
+            $watch.Restart()
             $null=Invoke-Backend $entry.worker @('kill',$id)
+            $kill=$watch.Elapsed.TotalMilliseconds
             if ($r -gt 0) {
-                $rows+=[pscustomobject]@{Backend=$target;Round=$r;Start_ms=[math]::Round($start,2);RunningIDs_ms=[math]::Round($query,2)}
+                $rows+=[pscustomobject]@{Backend=$target;Round=$r;Start_ms=[math]::Round($start,2);RunningIDs_ms=[math]::Round($query,2);Kill_ms=[math]::Round($kill,2)}
             }
         }
     }

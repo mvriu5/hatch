@@ -4,6 +4,16 @@ set -eu
 version=2.4.4
 sha=736d77feb4f615641dfcc0f4d2a3c6a7aa015012e392a0771f18d1e68cf63772
 base=/opt/hatch
+install -d -m 755 "$base"
+if [ ! -x "$base/crun-1.32" ]; then
+    tmp_crun=$(mktemp "$base/.crun.XXXXXX")
+    trap 'rm -f -- "$tmp_crun"' EXIT
+    curl --proto '=https' --proto-redir '=https' -fsSL --max-time 120 --retry 2 -o "$tmp_crun" https://github.com/containers/crun/releases/download/1.32/crun-1.32-linux-amd64
+    echo "5774caf8c8829ddd80581b8cb43b49ead741bc07d647c80b857d66674764bae7  $tmp_crun" | sha256sum -c -
+    chmod 755 "$tmp_crun"
+    mv -T "$tmp_crun" "$base/crun-1.32"
+    trap - EXIT
+fi
 dest=$base/tools-$version
 if [ -e "$dest" ]; then
     test -x "$dest/bin/nerdctl"

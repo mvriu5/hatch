@@ -22,9 +22,27 @@ The Windows CLI routes a single full container ID through the resident worker fo
 
 On the same Windows machine the median native start dropped from [303.77 ms](https://github.com/mvriu5/hatch/blob/868e900/docs/benchmarks.json) to 211.41 ms in the first nine-round comparison after this change. Both runs include CLI launch. The next revision calls containerd's task service directly for supported detached starts. It reads the stored overlayfs mounts, keeps OCI hooks and updates the explicitly-stopped label. Its Rust logger handles the default JSON file format. TTYs, restart policies, health checks, custom log configurations and shared namespace paths retain the nerdctl implementation. Use the pinned nerdctl build. A different state directory disables the optimization. For very long lines the logger emits bounded chunks around 64 KiB.
 
-### Run-to-run variation
+### Isolated containers
 
-On 2026-12-21 the [first nine rounds](initial-starts.json) gave median Windows CLI starts of 247.72 ms for Hatch native and 233.43 ms for Docker Desktop. A longer run with the same build and 21 rounds gave 175.90 ms and 188.69 ms respectively. The ranges overlap. The chart uses the longer run. The order can change with host load.
+For new `hatch native create --network none` containers on the tested WSL host, Hatch selects the pinned crun 1.32 binary with cgroupfs. The standard containerd runc-v2 shim launches crun. Hatch keeps the stored OCI security settings. With AppArmor enabled or an explicit runtime override, the original runtime selection remains in effect. The installer leaves the system runtime and Docker configuration untouched.
+
+Hatch replaces the two recognized nerdctl hooks only for eligible isolated containers. The Rust hooks manage name ownership and lifecycle timestamps. A change to network configuration routes hook work back to nerdctl. Existing containers keep their original spec. Compose services, networked containers and automatic restarts are outside this benchmark.
+
+Hatch reuses the worker's gRPC connection and skips redundant restart-label writes. For a running isolated task without a restart policy, a full-ID `hatch native kill ID` sends SIGKILL through that same connection. This test measures the return of each CLI command. Other engines may complete their cleanup asynchronously. The compatibility row uses the Ubuntu Docker CLI to terminate the test container.
+
+A single explicit `kill` or `stop` writes exit metadata to the private container directory before releasing the task and its shim. This moves work into shutdown and frees the shim's memory while the container is stopped. Start creates a fresh task. No process is paused or prestarted. `HATCH_TRACE=1` on the Linux session prints each startup phase on stderr.
+
+Hatch restores the saved exit for its inventory, default ps and inspect output, common JSON and single-target state formats, and single-target wait. Third-party tools reading containerd directly may see a created container after cleanup. Arbitrary Go templates and status-based nerdctl filters can also report the underlying created state. Use `--runtime io.containerd.runc.v2` at creation if you rely on raw task state.
+
+### December 21 isolated start results
+
+The [previous 21-round run](https://github.com/mvriu5/hatch/blob/a0bf3e6/docs/benchmarks.json) measured 175.90 ms for a native start. The first isolated build measured 77.83 ms. After connection reuse and direct termination, the median was 73.00 ms, with 13 of 21 samples below 75 ms and a nearest-rank p95 of 81.43 ms. The measured interval excludes container creation, image pulls and application readiness.
+
+The Windows Hatch process used 7.3 MiB. Linux service RSS rose from 75.8 to 81.5 MiB between the previous and latest runs. The worker accounted for about 2.4 MiB in the latest run. Most of the Linux total belongs to the shared containerd service. A separate single-container check found 11,408 KiB of shim RSS 400 ms after a plain nerdctl kill. After a native kill the shim had exited by the same checkpoint. This is process RSS, not a guaranteed amount of free system RAM.
+
+### Earlier run-to-run variation
+
+On 2026-12-21 the [first nine rounds](initial-starts.json) gave median Windows CLI starts of 247.72 ms for Hatch native and 233.43 ms for Docker Desktop. A longer run with the same build and 21 rounds gave 175.90 ms and 188.69 ms respectively. The ranges overlap. The order can change with host load.
 
 ## Service memory
 
@@ -52,7 +70,7 @@ Local preview results, not performance guarantees. The Linux tests used a runnin
 | Start a stopped native container | 167.46 ms | Median of 9 starts in Ubuntu using nerdctl |
 | Resume a paused local web server | 6.32 ms | Median of 9 loopback HTTP requests measured through the full response |
 
-The 75 ms true container start target and 50 ms Windows service start target remain open. The warm resume measurement is a separate operation. The observed Windows process working set was about 7.6 MiB plus about 2.6 MiB resident for the Linux worker. These values exclude WSL, containerd, BuildKit, the applications and their containers.
+The Windows service startup target is 50 ms. The 75 ms container start target applies to the median Windows CLI latency in the chart. The warm resume measurement is a separate operation. The observed Windows process working set was about 7.6 MiB plus about 2.6 MiB resident for the Linux worker. These values exclude WSL, containerd, BuildKit, the applications and their containers.
 
 Run [measure-pipe.ps1](../scripts/measure-pipe.ps1) with the Windows daemon active. Run [measure-native.sh](../scripts/measure-native.sh) with the Linux socket server active and [measure-wake.sh](../scripts/measure-wake.sh) with the test image preloaded. The native smoke test uses a temporary Compose project and local test volumes.
 

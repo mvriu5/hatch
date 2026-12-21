@@ -59,6 +59,14 @@ fn native_row(line: &str) -> Result<Value> {
         key.len() == 64 && key.bytes().all(|c| c.is_ascii_hexdigit()),
         "Bad ID"
     );
+    let recovered = (state == "created")
+        .then(|| crate::exited::status(key))
+        .flatten();
+    let (state, status) = if let Some(saved) = &recovered {
+        ("exited", saved.as_str())
+    } else {
+        (state, status)
+    };
     Ok(
         json!({"ID":key,"Names":v["Names"],"Image":v["Image"],"State":state,"Status":status,"Ports":v["Ports"],"Project":project,"Folder":folder,"Service":service}),
     )
@@ -105,14 +113,15 @@ impl State {
             Ok(serde_json::from_slice(&body)?)
         }
     }
+    async fn connection(&self) -> Result<Grpc> {
+        let mut slot = self.grpc.lock().await;
+        if slot.is_none() {
+            *slot = Some(Grpc::connect(UnixStream::connect(CTR).await?).await?);
+        }
+        Ok(slot.as_ref().unwrap().clone())
+    }
     async fn tasks(&self, ns: &str) -> Result<Vec<Value>> {
-        let mut client = {
-            let mut slot = self.grpc.lock().await;
-            if slot.is_none() {
-                *slot = Some(Grpc::connect(UnixStream::connect(CTR).await?).await?);
-            }
-            slot.as_ref().unwrap().clone()
-        };
+        let mut client = self.connection().await?;
         match client.list(ns).await {
             Ok(response) => Ok(response
                 .tasks
@@ -185,10 +194,28 @@ impl State {
             "metrics" => Ok(
                 json!({"requests":self.requests.load(Ordering::Relaxed),"hits":self.hits.load(Ordering::Relaxed),"revision":self.revision.load(Ordering::Relaxed)}),
             ),
+            _ if cmd.starts_with("native-kill ") => {
+                let key = &cmd["native-kill ".len()..];
+                ensure!(identity::full_id(key), "Expected full container ID");
+                let result = crate::fast::kill(self.connection().await?, key).await;
+                if result.is_err() {
+                    *self.grpc.lock().await = None;
+                }
+                self.revision.fetch_add(1, Ordering::Release);
+                if result? {
+                    Ok(json!({"killed":key}))
+                } else {
+                    Ok(json!({"unsupported":true}))
+                }
+            }
             _ if cmd.starts_with("native-start ") => {
                 let key = &cmd["native-start ".len()..];
                 ensure!(identity::full_id(key), "Expected full container ID");
-                if crate::fast::start(key).await? {
+                let result = crate::fast::start(self.connection().await?, key).await;
+                if result.is_err() {
+                    *self.grpc.lock().await = None;
+                }
+                if result? {
                     self.revision.fetch_add(1, Ordering::Release);
                     return Ok(json!({"started":key,"direct":true}));
                 }

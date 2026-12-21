@@ -65,6 +65,14 @@ async fn native(args: &[String]) -> Result<()> {
     {
         return Ok(());
     }
+    let plain = args.strip_prefix(&["container".to_owned()]).unwrap_or(args);
+    if let [op, key] = plain
+        && op == "kill"
+        && identity::full_id(key)
+        && daemon::try_kill(key).await?
+    {
+        return Ok(());
+    }
     let code = linux().args(["--exec", LINUX]).args(args).status().await?;
     ensure!(code.success(), "Native command failed ({code})");
     Ok(())

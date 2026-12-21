@@ -36,6 +36,8 @@ struct Container {
 }
 #[derive(Message)]
 struct Spec {
+    #[prost(string, tag = "1")]
+    type_url: String,
     #[prost(bytes, tag = "2")]
     value: Vec<u8>,
 }
@@ -113,21 +115,20 @@ fn eligible(c: &Container) -> bool {
 
 // A false result is only possible before the first mutation. Never retry
 // creation after a disconnect, including when the start reply was lost.
-pub async fn start(id: &str) -> Result<bool> {
-    let mut rpc = Grpc::connect(UnixStream::connect(CTR).await?).await?;
+pub async fn start(mut rpc: Grpc, id: &str) -> Result<bool> {
+    let _guard = crate::exited::lock(id)?;
+    let begin = std::time::Instant::now();
     let key = Key { id: id.into() };
-    let entry = Record::decode(rpc.hatch("containers.v1.Containers/Get", &key).await?)?
-        .container
-        .context("No container")?;
+    let mut tasks = rpc.clone();
+    let (info, active) = tokio::try_join!(
+        rpc.hatch("containers.v1.Containers/Get", &key),
+        tasks.list("hatch")
+    )?;
+    let entry = Record::decode(info)?.container.context("No container")?;
     if entry.id != id || !eligible(&entry) {
         return Ok(false);
     }
-    let old = rpc
-        .list("hatch")
-        .await?
-        .tasks
-        .into_iter()
-        .find(|t| t.id == id);
+    let old = active.tasks.into_iter().find(|t| t.id == id);
     if old.as_ref().is_some_and(|t| t.state != 3) {
         return Ok(false);
     }
@@ -140,9 +141,11 @@ pub async fn start(id: &str) -> Result<bool> {
             .await?,
     )?;
     ensure!(!mounts.roots.is_empty(), "Missing rootfs");
+    let checked = begin.elapsed();
     if old.is_some() {
         rpc.hatch("tasks.v1.Tasks/Delete", &key).await?;
     }
+    let deleted = begin.elapsed();
     let create = Create {
         id: id.into(),
         roots: mounts.roots,
@@ -152,23 +155,126 @@ pub async fn start(id: &str) -> Result<bool> {
     rpc.hatch("tasks.v1.Tasks/Create", &create)
         .await
         .context("Creating task")?;
+    let created = begin.elapsed();
     rpc.hatch("tasks.v1.Tasks/Start", &key)
         .await
         .context("Starting task")?;
+    let started = begin.elapsed();
+    // Explicitly-stopped only affects a restart policy. Avoid writing
+    // unchanged metadata when the native task has no such policy.
+    if entry.labels.get(STOPPED).is_some_and(|v| v == "true") {
+        let patch = Update {
+            container: Container {
+                id: id.into(),
+                labels: HashMap::from([(STOPPED.into(), "false".into())]),
+                ..Default::default()
+            },
+            mask: Key {
+                id: format!("labels.{STOPPED}"),
+            },
+        };
+        rpc.hatch("containers.v1.Containers/Update", &patch)
+            .await
+            .context("Task started but status update failed")?;
+    }
+    if std::env::var_os("HATCH_TRACE").is_some() {
+        eprintln!(
+            "lookup {:?} delete {:?} create {:?} start {:?} labels {:?}",
+            checked,
+            deleted - checked,
+            created - deleted,
+            started - created,
+            begin.elapsed() - started
+        );
+    }
+    Ok(true)
+}
+
+#[derive(Message)]
+struct Signal {
+    #[prost(string, tag = "1")]
+    id: String,
+    #[prost(uint32, tag = "3")]
+    signal: u32,
+    #[prost(bool, tag = "4")]
+    all: bool,
+}
+
+pub async fn kill(mut rpc: Grpc, id: &str) -> Result<bool> {
+    if crate::exited::target(id).is_none() {
+        return Ok(false);
+    }
+    let _guard = crate::exited::lock(id)?;
+    let key = Key { id: id.into() };
+    let c = Record::decode(rpc.hatch("containers.v1.Containers/Get", &key).await?)?
+        .container
+        .context("Missing container")?;
+    if c.id != id
+        || !eligible(&c)
+        || c.labels
+            .get("nerdctl/networks")
+            .is_none_or(|s| s != r#"["none"]"#)
+        || !rpc
+            .list("hatch")
+            .await?
+            .tasks
+            .iter()
+            .any(|t| t.id == id && t.state == 2)
+    {
+        return Ok(false);
+    }
+    let sig = Signal {
+        id: id.into(),
+        signal: libc::SIGKILL as u32,
+        all: true,
+    };
+    rpc.hatch("tasks.v1.Tasks/Kill", &sig).await?;
+    // Never fall back once Kill was submitted.
+    crate::exited::reap(id)
+        .await
+        .context("Signal sent but cleanup failed")?;
+    Ok(true)
+}
+
+pub async fn release(id: &str) -> Result<()> {
+    let mut rpc = Grpc::connect(UnixStream::connect(CTR).await?).await?;
+    let key = Key { id: id.into() };
+    if rpc
+        .list("hatch")
+        .await?
+        .tasks
+        .iter()
+        .any(|t| t.id == id && t.state == 3)
+    {
+        rpc.hatch("tasks.v1.Tasks/Delete", &key).await?;
+    }
+    Ok(())
+}
+pub async fn configure(id: &str) -> Result<()> {
+    let mut rpc = Grpc::connect(UnixStream::connect(CTR).await?).await?;
+    let key = Key { id: id.into() };
+    let c = Record::decode(rpc.hatch("containers.v1.Containers/Get", &key).await?)?
+        .container
+        .context("Missing created container")?;
+    if c.id != id || !eligible(&c) {
+        return Ok(());
+    }
+    let mut spec = c.spec.context("No spec")?;
+    let mut doc: Value = serde_json::from_slice(&spec.value)?;
+    if !crate::isolated::replace(&mut doc) {
+        return Ok(());
+    }
+    spec.value = serde_json::to_vec(&doc)?;
     let patch = Update {
         container: Container {
             id: id.into(),
-            labels: HashMap::from([(STOPPED.into(), "false".into())]),
+            spec: Some(spec),
             ..Default::default()
         },
-        mask: Key {
-            id: format!("labels.{STOPPED}"),
-        },
+        mask: Key { id: "spec".into() },
     };
-    rpc.hatch("containers.v1.Containers/Update", &patch)
-        .await
-        .context("Task started but status update failed")?;
-    Ok(true)
+    rpc.hatch("containers.v1.Containers/Update", &patch).await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -194,6 +300,7 @@ mod tests {
                 ),
             ]),
             spec: Some(Spec {
+                type_url: String::new(),
                 value: br#"{"process":{},"linux":{"namespaces":[]}}"#.to_vec(),
             }),
             ..Default::default()

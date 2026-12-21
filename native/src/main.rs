@@ -8,9 +8,11 @@ mod grpc;
 mod identity;
 use identity::id;
 mod dev;
+mod exited;
 mod fast;
 #[path = "../../src/inventory.rs"]
 mod inventory;
+mod isolated;
 mod logger;
 mod projects;
 mod service;
@@ -156,16 +158,49 @@ fn main() -> Result<()> {
     if std::env::args_os().len() == 1 && std::env::var_os("CONTAINER_ID").is_some() {
         return logger::run();
     }
+    if std::env::args().nth(1).as_deref() == Some("isolated-hook") {
+        return isolated::run(&std::env::args().skip(2).collect::<Vec<_>>());
+    }
     cli()
 }
 #[tokio::main(flavor = "current_thread")]
 async fn cli() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let op = args.first().map(String::as_str).unwrap_or("help");
+    let sub = if op == "container" {
+        &args[1..]
+    } else {
+        &args[..]
+    };
+    if let Some(verb) = sub.first().map(String::as_str) {
+        if matches!(verb, "kill" | "stop")
+            && sub.len() == 2
+            && let Some(key) = exited::target(&sub[1])
+        {
+            supported(&args)?;
+            return exited::stop(&args, &key).await;
+        }
+        if matches!(verb, "ps" | "inspect" | "ls" | "list" | "wait")
+            && Path::new(fast::ROOT).is_dir()
+        {
+            supported(&args)?;
+            if verb == "wait"
+                && sub.len() == 2
+                && let Some(code) = exited::code(&sub[1])
+            {
+                println!("{code}");
+                return Ok(());
+            }
+            if verb != "wait" {
+                return exited::display(&args, sub);
+            }
+        }
+    }
     match op {
         "help" | "--help" => println!(
             "Hatch Linux | dev NAME IMAGE PORT [IDLE_SECONDS] | watch SERVICE DIRECTORY | doctor | daemon | query inventory|native|running|tasks|metrics | builder start|stop|status | backup VOLUME SNAPSHOT | restore SNAPSHOT NEW_VOLUME | clone VOLUME NEW_VOLUME | fork PROJECT | sleep PROJECT | wake PROJECT | rebuild SERVICE | run | ps | compose | build | network | volume | images | logs | stats | exec"
         ),
+        "create" if isolated::available(&args) => isolated::create(&args).await?,
         "dev" => dev::run(&args[1..]).await?,
         "watch" => watch::run(&args[1..]).await?,
         "doctor" => doctor()?,

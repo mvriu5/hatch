@@ -16,3 +16,9 @@ hyper-util = {version="0.1",features=["tokio"]}
 http-body-util = "0.1"
 
 prost = "0.14"
+
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
