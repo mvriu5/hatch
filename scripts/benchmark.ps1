@@ -1,4 +1,4 @@
-param([switch]$CompareDesktop, [ValidateRange(3,999)][int]$Rounds=9, [switch]$PublishResults)
+param([switch]$CompareDesktop, [ValidateRange(3,999)][int]$Rounds=9, [switch]$PublishResults, [switch]$MeasureLauncher)
 $ErrorActionPreference='Stop'
 $exe=Join-Path $PSScriptRoot '..\target\release\hatch.exe'
 $image='nginx:1.31.10-alpine-otel'
@@ -18,6 +18,11 @@ function Invoke-Backend($target,$params) {
         Daemon {& $exe client @params}
     }
     if ($LASTEXITCODE) { throw "$target $params failed" }
+}
+if ($MeasureLauncher) {
+    $launcher = node (Join-Path $PSScriptRoot 'launcher-smoke.mjs') --json | ConvertFrom-Json
+    if ($LASTEXITCODE -or !$launcher) {throw 'Launcher validation failed'}
+    $launcher | Format-List
 }
 $rows=@()
 $allocated=@{}
@@ -66,6 +71,7 @@ $rows | Export-Csv -LiteralPath (Join-Path $PSScriptRoot "timings-$([DateTime]::
 if ($PublishResults) {
     $memory = @(& (Join-Path $PSScriptRoot 'measure-memory.ps1'))
     $report = @{memoryKiB=$memory; date=Get-Date -Format yyyy-MM-dd; image=$image; digest=$hash; samples=$rows}
+    if ($MeasureLauncher) { $report.launcherMs = $launcher }
     $report | ConvertTo-Json -Depth 4 | node (Join-Path $PSScriptRoot 'chart.mjs') --update
     if ($LASTEXITCODE) { throw 'Chart refresh failed' }
 }

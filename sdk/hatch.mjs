@@ -5,6 +5,23 @@ export function query(command, {timeout = 3000} = {}) {
   if (!['ping', 'native', 'tasks', 'metrics', 'running', 'inventory'].includes(command)) {
     throw new TypeError('Unknown read request')
   }
+  return exchange(command, timeout)
+}
+
+/** Start once. A transport error can follow a successful start. Inspect before retrying. */
+export async function startNative(key, {timeout = 40000} = {}) {
+  if (typeof key !== 'string' || /[^a-zA-Z0-9_.-]/.test(key)) throw new TypeError('Invalid Hatch key')
+  const byId = /^[a-fA-F0-9]{64}$/.test(key)
+  if (!byId && (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,77}$/.test(key) || /^[a-fA-F0-9]+$/.test(key))) {
+    throw new TypeError('Expected a full ID or unambiguous name')
+  }
+  const reply = await exchange((byId ? 'native-start ' : 'native-start-name ') + key, timeout)
+  if (reply.unsupported) throw new Error('Name unavailable for direct start. Use the full container ID.')
+  if (reply.started !== key) throw new Error('Mismatched start response')
+  return reply
+}
+
+function exchange(command, timeout) {
   return new Promise((resolve, reject) => {
     const endpoint = process.platform === 'win32' ? '\\\\.\\pipe\\wsl-inventory-v1' : '/run/hatch/api.sock'
     const socket = createConnection(endpoint)

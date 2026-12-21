@@ -56,6 +56,8 @@ struct Mounts {
 }
 #[derive(Message)]
 struct Create {
+    #[prost(string, tag = "10")]
+    runtime_path: String,
     #[prost(string, tag = "1")]
     id: String,
     #[prost(bytes, repeated, tag = "3")]
@@ -171,6 +173,18 @@ pub async fn start(mut rpc: Grpc, id: &str, expected_name: Option<&str>) -> Resu
     }
     let deleted = begin.elapsed();
     let create = Create {
+        runtime_path: if entry
+            .labels
+            .get("nerdctl/networks")
+            .is_some_and(|s| s == r#"["none"]"#)
+            && std::path::Path::new(crate::shim::PATH).is_file()
+            && std::path::Path::new("/usr/bin/containerd-shim-runc-v2").is_file()
+            && !std::path::Path::new("/etc/hatch/disable-shim").exists()
+        {
+            crate::shim::PATH.to_owned()
+        } else {
+            String::new()
+        },
         id: id.into(),
         roots: mounts.roots,
         stdout: LOGGER.into(),

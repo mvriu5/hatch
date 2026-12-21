@@ -47,6 +47,8 @@ import { query } from "./sdk/hatch.mjs"
 console.table((await query("native")).items)
 ~~~
 
+Use `await startNative(key)` from the same module to start a stopped container by full ID or unambiguous name without launching a CLI. The promise resolves after the worker replies. A name without a reservation may require the full ID. On timeout or disconnect inspect the current state before retrying. The SDK never replays a write.
+
 ## Docker compatibility
 
 The following original Windows commands operate on **Ubuntu Docker**, independently of Diffy. They need a working Docker service in Ubuntu, the Linux Docker CLI and permission to use its Unix socket. `hatch client inventory` returns the compatibility inventory. Use `hatch client native` for Diffy's inventory.

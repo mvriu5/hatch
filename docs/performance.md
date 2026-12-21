@@ -8,7 +8,7 @@ Use PowerShell 7.3+ and Node.js 20+ from the repository root. Build and install 
 docker --context desktop-linux pull nginx:1.31.10-alpine-otel
 wsl -d Ubuntu --exec /usr/bin/docker pull nginx:1.31.10-alpine-otel
 .\target\release\hatch.exe pull nginx:1.31.10-alpine-otel
-.\scripts\benchmark.ps1 -CompareDesktop -Rounds 21 -PublishResults
+.\scripts\benchmark.ps1 -CompareDesktop -Rounds 21 -MeasureLauncher -PublishResults
 node scripts/chart.mjs --check
 ~~~
 
@@ -21,6 +21,14 @@ Commit [the samples](benchmarks.json) and [the SVG](images/benchmarks.svg) toget
 The Windows CLI routes a single full container ID through the resident worker for both `hatch native start ID` and `hatch native container start ID`. For a single unambiguous name up to 78 ASCII characters, the worker resolves the Hatch name reservation and verifies the container label before starting the task. Hex-only names, multiple IDs and commands with flags retain the CLI path. The worker can decline an unsupported request before mutation. If the pipe cannot be opened, the CLI can still launch WSL. After sending a request it never retries a start. Check `hatch native ps -a` after an ambiguous failure. Restart the daemon after upgrading both binaries.
 
 On the same Windows machine the median native start dropped from [303.77 ms](https://github.com/mvriu5/hatch/blob/868e900/docs/benchmarks.json) to 211.41 ms in the first nine-round comparison after this change. Both runs include CLI launch. The next revision calls containerd's task service directly for supported detached starts. It reads the stored overlayfs mounts, keeps OCI hooks and updates the explicitly-stopped label. Its Rust logger handles the default JSON file format. TTYs, restart policies, health checks, custom log configurations and shared namespace paths retain the nerdctl implementation. Use the pinned nerdctl build. A different state directory disables the optimization. For very long lines the logger emits bounded chunks around 64 KiB.
+
+### Hatch runtime launcher
+
+The Ubuntu installer adds a Hatch-only runtime entry at `/opt/hatch/containerd-shim-hatch-v2`. For supported tasks the Rust worker passes a runtime path in containerd's [CreateTaskRequest](https://github.com/containerd/containerd/blob/main/api/services/tasks/v1/tasks.proto). The launcher binds a private socket, passes it to the existing runc-v2 task server on file descriptor 3 and returns a [bootstrap response](https://github.com/containerd/containerd/blob/main/api/runtime/bootstrap/v1/bootstrap.proto). The server still supervises crun, handles exec, reports task events and removes its socket on shutdown. Each start creates a fresh task. Docker and the system containerd configuration remain unchanged.
+
+The optimized launcher recognizes the tested containerd 2.4.3 bootstrap message, the Hatch namespace, the pinned crun options, isolated networking and Hatch hooks. It delegates unrecognized requests and cleanup to the system launcher. To disable selection for future starts, create `/etc/hatch/disable-shim` in Ubuntu. Keep the runtime entry installed while tasks reference it. An absent entry selects the ordinary path. Hatch launches the task server directly. The shared daemon remains resident. Socket cleanup follows the [upstream shim lifecycle](https://github.com/containerd/containerd/blob/main/pkg/shim/util_unix.go).
+
+The optional `-MeasureLauncher` check requires Node 20+ on Windows and the installed launcher. It runs a separate series through the Node SDK using the same image and isolation flags. It measures the full Windows pipe request through confirmed start, alternates names and IDs, discards one warm-up per key and checks the task after every start. It also checks the native inventory schema, exec, the selected socket and cleanup. The CLI rows still include process launch. Omit this switch on unsupported hosts.
 
 ### Isolated containers
 
@@ -82,7 +90,7 @@ Each Ubuntu row includes the full shared containerd RSS. The rows overlap and ca
 
 The Windows daemon reuses a single successful native inventory, Docker inventory or native task response for up to 10 ms, with a 256 KiB limit. A write through the daemon invalidates it before dispatch. A change from another client can take up to this additional interval to appear. Run `scripts/measure-pipe.ps1 -Rounds 101` to measure bursts. The chart instead includes a new CLI process and a query immediately after each start.
 
-On hosts with the pinned crun binary and AppArmor disabled, disposable `hatch dev` containers use crun with cgroupfs. Other hosts keep the default runtime. Wake includes the HTTP response over Linux loopback. Nine requests took 3.850, 4.953, 4.114, 4.389, 4.039, 4.128, 4.325, 5.568 and 5.852 ms (median 4.325 ms). These measurements cover a paused nginx container on a warm host.
+On hosts with the pinned crun binary and AppArmor disabled, disposable `hatch dev` containers use crun with cgroupfs. Other hosts keep the default runtime. Wake includes the HTTP response over Linux loopback. With Docker Desktop closed, nine requests took 3.903, 5.772, 3.954, 4.827, 5.015, 4.496, 3.620, 3.579 and 3.491 ms (median 3.954 ms). These measurements cover a paused nginx container on a warm host.
 
 ## Earlier component measurements
 

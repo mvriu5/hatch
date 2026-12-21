@@ -17,6 +17,7 @@ mod isolated;
 mod logger;
 mod projects;
 mod service;
+mod shim;
 mod watch;
 #[path = "../../src/wire.rs"]
 mod wire;
@@ -158,6 +159,9 @@ fn doctor() -> Result<()> {
     check(nerd().arg("version"))
 }
 fn main() -> Result<()> {
+    if std::env::args_os().next().as_deref() == Some(std::ffi::OsStr::new(shim::PATH)) {
+        return shim::run(&std::env::args().skip(1).collect::<Vec<_>>());
+    }
     if std::env::args_os().len() == 1 && std::env::var_os("CONTAINER_ID").is_some() {
         return logger::run();
     }

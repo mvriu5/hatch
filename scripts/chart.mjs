@@ -20,9 +20,10 @@ const series = Object.entries(names).map(([id,label])=>{
   return [label, median(rows,"Start_ms"), median(rows,"RunningIDs_ms")]
 })
 const max = Math.max(...series.flatMap(row=>row.slice(1)))
-const svg = [`<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="954" viewBox="0 0 1200 954" role="img" aria-labelledby="title">
+const height=report.launcherMs ? 1092 : 954
+const svg = [`<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="${height}" viewBox="0 0 1200 ${height}" role="img" aria-labelledby="title">
 <title id="title">Median start and running ID query times in milliseconds. ${series.map(([k,a,b])=>k+" "+a.toFixed(2)+" / "+b.toFixed(2)).join(", ")}</title>
-<rect width="1200" height="954" fill="#090e10"/>
+<rect width="1200" height="${height}" fill="#090e10"/>
 <g font-family="Consolas,monospace" fill="#a6b9b6" font-size="19">
 <path d="M60 36h14L60 63H46ZM82 36h14L82 63H68Z" fill="#79ffb4"/>
 <text x="112" y="57" letter-spacing="2" fill="#79ffb4">WINDOWS CLI</text>
@@ -76,6 +77,18 @@ Object.entries(names).forEach(([id,label],i)=>{
   const x=304+(i%2)*444, y=870+Math.floor(i/2)*44
   svg.push(`<text x="${x}" y="${y}" fill="#f4f8f6" font-size="21">${label}</text><text x="${x+402}" y="${y}" fill="#a6b9b6" text-anchor="end" font-size="21">${median(rows,"Kill_ms").toFixed(2)}</text>`)
 })
+if(report.launcherMs){
+  const med=key=>{
+    const samples=report.launcherMs[key]
+    assert(samples.length===9 && samples.every(v=>Number.isFinite(v) && v>0))
+    return [...samples].sort((a,b)=>a-b)[4].toFixed(2)
+  }
+  svg.push(`<path stroke="#34403f" d="M48 951H1152"/>
+<text x="48" y="994" fill="#79ffb4" letter-spacing="2">HATCH SDK</text>
+<text x="304" y="994" fill="#f4f8f6">Start by ID</text><text x="706" y="994" text-anchor="end" fill="#79ffb4" font-size="23">${med('id')} ms</text>
+<text x="748" y="994" fill="#f4f8f6">Start by name</text><text x="1150" y="994" text-anchor="end" fill="#79ffb4" font-size="23">${med('name')} ms</text>
+<text x="48" y="1046">Median of 9   /   Windows named pipe   /   Running client   /   No CLI launch</text>`)
+}
 svg.push("</g></svg>")
 console.table(ram)
 const output = svg.join("\n")+"\n"
