@@ -1,0 +1,323 @@
+use super::*;
+use crate::grpc::Grpc;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{Request, body::Bytes, client::conn::http1};
+use hyper_util::rt::TokioIo;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::UnixListener,
+    sync::{Mutex, Semaphore},
+    time::{sleep, timeout},
+};
+
+const SOCKET: &str = "/run/hatch/api.sock";
+const LIMIT: usize = 16 * 1024 * 1024;
+type Tx = http1::SendRequest<Full<Bytes>>;
+#[derive(Default)]
+struct Cache {
+    entry: Option<(Instant, u64, Value)>,
+}
+#[derive(Default)]
+struct State {
+    docker: Mutex<Option<Tx>>,
+    grpc: Mutex<Option<Grpc>>,
+    inventory: Mutex<Cache>,
+    native: Mutex<Cache>,
+    revision: Arc<AtomicU64>,
+    hits: AtomicU64,
+    requests: AtomicU64,
+}
+fn native_row(line: &str) -> Result<Value> {
+    let mut parts = line.split('\t');
+    let v: Value = serde_json::from_str(parts.next().context("Missing row")?)?;
+    let mut label = || {
+        parts
+            .next()
+            .and_then(|s| serde_json::from_str::<String>(s).ok())
+            .unwrap_or_default()
+    };
+    let (project, folder, service) = (label(), label(), label());
+    let status = v["Status"].as_str().unwrap_or("");
+    let state = if status.contains("Paused") {
+        "paused"
+    } else if status.starts_with("Up") {
+        "running"
+    } else if status.starts_with("Created") {
+        "created"
+    } else {
+        "exited"
+    };
+    let key = v["ID"].as_str().context("Missing ID")?;
+    ensure!(
+        key.len() == 64 && key.bytes().all(|c| c.is_ascii_hexdigit()),
+        "Bad ID"
+    );
+    Ok(
+        json!({"ID":key,"Names":v["Names"],"Image":v["Image"],"State":state,"Status":status,"Ports":v["Ports"],"Project":project,"Folder":folder,"Service":service}),
+    )
+}
+impl State {
+    fn new() -> Arc<Self> {
+        let state = Arc::new(Self::default());
+        tokio::spawn(events(state.revision.clone()));
+        state
+    }
+    async fn docker(&self, method: &str, path: &str) -> Result<Value> {
+        let mut guard = self.docker.lock().await;
+        let mut tx = if let Some(tx) = guard.take().filter(|x| !x.is_closed()) {
+            tx
+        } else {
+            let stream = UnixStream::connect("/var/run/docker.sock").await?;
+            let (tx, conn) = http1::handshake(TokioIo::new(stream)).await?;
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            tx
+        };
+        let req = Request::builder()
+            .method(method)
+            .uri(format!("/v1.44{path}"))
+            .header("Host", "localhost")
+            .body(Full::new(Bytes::new()))?;
+        let res = tx.send_request(req).await?;
+        let status = res.status();
+        let body = Limited::new(res.into_body(), LIMIT)
+            .collect()
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .to_bytes();
+        *guard = Some(tx);
+        ensure!(
+            status.is_success(),
+            "Docker {status}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        if body.is_empty() {
+            Ok(Value::Null)
+        } else {
+            Ok(serde_json::from_slice(&body)?)
+        }
+    }
+    async fn tasks(&self, ns: &str) -> Result<Vec<Value>> {
+        let mut client = {
+            let mut slot = self.grpc.lock().await;
+            if slot.is_none() {
+                *slot = Some(Grpc::connect(UnixStream::connect(CTR).await?).await?);
+            }
+            slot.as_ref().unwrap().clone()
+        };
+        match client.list(ns).await {
+            Ok(response) => Ok(response
+                .tasks
+                .into_iter()
+                .map(|t| json!({"id":t.id,"pid":t.pid,"status":t.state}))
+                .collect()),
+            Err(e) => {
+                *self.grpc.lock().await = None;
+                Err(e)
+            }
+        }
+    }
+    async fn inventory(&self, native: bool) -> Result<Value> {
+        let mut cache = if native {
+            self.native.lock().await
+        } else {
+            self.inventory.lock().await
+        };
+        let generation = self.revision.load(Ordering::Acquire);
+        if let Some((time, g, value)) = &cache.entry
+            && *g == generation
+            && time.elapsed() < Duration::from_secs(2)
+        {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(value.clone());
+        }
+        let data = if native {
+            let result = tokio::process::Command::from(nerd())
+                .args(["ps", "-a", "--no-trunc", "--format", r#"{{json .}}	{{json (.Label "com.docker.compose.project")}}	{{json (.Label "com.docker.compose.project.working_dir")}}	{{json (.Label "com.docker.compose.service")}}"#])
+                .kill_on_drop(true)
+                .output()
+                .await?;
+            ensure!(result.status.success(), "nerdctl ps failed");
+            let items = String::from_utf8(result.stdout)?
+                .lines()
+                .map(native_row)
+                .collect::<Result<Vec<_>>>()?;
+            json!({"version":1,"source":"Hatch","items":items})
+        } else {
+            let rows = self.docker("GET", "/containers/json?all=1").await?;
+            let items = rows
+                .as_array()
+                .context("Missing Docker inventory")?
+                .iter()
+                .map(inventory::row)
+                .collect::<Result<Vec<_>>>()?;
+            json!({"version":1,"source":"Ubuntu","items":items})
+        };
+        cache.entry = Some((Instant::now(), generation, data.clone()));
+        Ok(data)
+    }
+    async fn handle(&self, cmd: &str) -> Result<Value> {
+        let result = self.once(cmd).await;
+        if result.is_err() && matches!(cmd, "tasks" | "running" | "inventory") {
+            // The backing daemon may have restarted with an existing transport.
+            sleep(Duration::from_millis(25)).await;
+            return self.once(cmd).await;
+        }
+        result
+    }
+    async fn once(&self, cmd: &str) -> Result<Value> {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        match cmd {
+            "ping" => Ok(json!({"version":1,"ready":true})),
+            "inventory" | "native" => self.inventory(cmd == "native").await,
+            "running" => Ok(
+                json!({"ids":self.tasks("moby").await?.iter().filter(|v|v["status"]==2).map(|v|v["id"].clone()).collect::<Vec<_>>()}),
+            ),
+            "tasks" => Ok(json!({"tasks":self.tasks("hatch").await?})),
+            "metrics" => Ok(
+                json!({"requests":self.requests.load(Ordering::Relaxed),"hits":self.hits.load(Ordering::Relaxed),"revision":self.revision.load(Ordering::Relaxed)}),
+            ),
+            _ => {
+                let key = cmd.strip_prefix("start ").context("Unknown command")?;
+                ensure!(
+                    key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "Expected full container ID"
+                );
+                let obj = self
+                    .docker("GET", &format!("/containers/{key}/json"))
+                    .await?;
+                let labels = &obj["Config"]["Labels"];
+                ensure!(
+                    id(&obj)? == key
+                        && (labels["io.mvriu5.hatch.managed"] == "1"
+                            || labels["io.rust-engine.managed"] == "1"),
+                    "Not a Hatch container"
+                );
+                self.docker("POST", &format!("/containers/{key}/start"))
+                    .await?;
+                self.revision.fetch_add(1, Ordering::Release);
+                Ok(json!({"started":key}))
+            }
+        }
+    }
+}
+// A dropped event stream invalidates the cache. TTL also covers Docker-only renames.
+async fn events(revision: Arc<AtomicU64>) {
+    loop {
+        if let Ok(socket) = UnixStream::connect(CTR).await
+            && let Ok(mut grpc) = Grpc::connect(socket).await
+        {
+            let _ = grpc.subscribe(&revision).await;
+        }
+        revision.fetch_add(1, Ordering::Release);
+        sleep(Duration::from_secs(2)).await;
+    }
+}
+async fn stream<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    mut r: R,
+    mut w: W,
+    state: Arc<State>,
+) -> Result<()> {
+    loop {
+        let mut line = Vec::new();
+        loop {
+            let Ok(b) = r.read_u8().await else {
+                return Ok(());
+            };
+            if b == b'\n' {
+                break;
+            }
+            ensure!(line.len() < 96, "Invalid request");
+            line.push(b);
+        }
+        let cmd = std::str::from_utf8(&line)?;
+        let response = match timeout(Duration::from_secs(25), state.handle(cmd)).await {
+            Ok(Ok(data)) => data,
+            Ok(Err(e)) => json!({"error":e.to_string()}),
+            Err(_) => json!({"error":"Request timeout"}),
+        };
+        let raw = serde_json::to_vec(&response)?;
+        ensure!(raw.len() <= LIMIT, "Response too large");
+        w.write_u32_le(raw.len() as u32).await?;
+        w.write_all(&raw).await?;
+        w.flush().await?;
+    }
+}
+pub async fn session() -> Result<()> {
+    stream(tokio::io::stdin(), tokio::io::stdout(), State::new()).await
+}
+pub async fn daemon() -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    if !Path::new("/run/hatch").exists() {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create("/run/hatch")?;
+    }
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata("/run/hatch")?;
+    ensure!(
+        meta.is_dir() && meta.uid() == 0 && meta.mode() & 0o077 == 0,
+        "Unsafe runtime directory"
+    );
+    let lock = std::fs::File::create("/run/hatch/lock")?;
+    lock.try_lock().context("Already running")?;
+    if Path::new(SOCKET).exists() {
+        std::fs::remove_file(SOCKET)?;
+    }
+    let listener = UnixListener::bind(SOCKET)?;
+    let state = State::new();
+    let slots = Arc::new(Semaphore::new(32));
+    loop {
+        let (mut socket, _) = listener.accept().await?;
+        if let Ok(permit) = slots.clone().try_acquire_owned() {
+            let state = state.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                let (r, w) = socket.split();
+                let _ = timeout(Duration::from_secs(45), stream(r, w, state)).await;
+            });
+        }
+    }
+}
+pub async fn query(args: &[String]) -> Result<()> {
+    let mut conn = UnixStream::connect(SOCKET).await?;
+    let cmd = args.join(" ");
+    ensure!(!cmd.contains(['\n', '\r']), "Invalid command");
+    conn.write_all(format!("{cmd}\n").as_bytes()).await?;
+    let size = conn.read_u32_le().await? as usize;
+    ensure!(size <= LIMIT, "Invalid response");
+    let mut buf = vec![0; size];
+    conn.read_exact(&mut buf).await?;
+    let data: Value = serde_json::from_slice(&buf)?;
+    if let Some(err) = data["error"].as_str() {
+        anyhow::bail!("{err}")
+    }
+    println!("{data}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_fields() {
+        let line = format!(
+            "{}\t\"demo\"\t\"\"\t\"web\"",
+            json!({"ID":"b".repeat(64),"Status":"Up","Names":"a","Labels":"secret","Command":"private"})
+        );
+        let row = native_row(&line).unwrap();
+        assert_eq!(row["Project"], "demo");
+        assert_eq!(row["Service"], "web");
+        assert_eq!(row["State"], "running");
+        assert!(row.get("Labels").is_none() && row.get("Command").is_none());
+        assert!(native_row("{}").is_err());
+    }
+}

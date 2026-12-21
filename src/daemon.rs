@@ -6,82 +6,64 @@ use tokio::sync::{Mutex, Semaphore};
 const NAME: &str = r"\\.\pipe\wsl-inventory-v1";
 const LIMIT: usize = 16 * 1024 * 1024;
 
-fn port(p: &Value) -> String {
-    let inner = p["PrivatePort"].as_u64().unwrap_or_default();
-    let proto = p["Type"].as_str().unwrap_or("tcp");
-    let Some(public) = p["PublicPort"].as_u64() else {
-        return format!("{inner}/{proto}");
-    };
-    let ip = p["IP"].as_str().unwrap_or("");
-    let prefix = if ip.contains(':') {
-        format!("[{ip}]:")
-    } else if ip.is_empty() {
-        String::new()
-    } else {
-        format!("{ip}:")
-    };
-    format!("{prefix}{public}->{inner}/{proto}")
-}
-
-fn row(c: &Value) -> Result<Value> {
-    let data = |key: &str| c[key].as_str().unwrap_or("");
-    let label = |key: &str| c["Labels"][key].as_str().unwrap_or("");
-    let ports = c["Ports"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(port)
-        .collect::<Vec<_>>()
-        .join(", ");
-    let name = c["Names"][0]
-        .as_str()
-        .context("Missing container name")?
-        .trim_start_matches('/');
-    Ok(
-        json!({"ID":id(c)?,"Names":name,"Status":data("Status"),"State":data("State"),
-    "Image":data("Image"),"Ports":ports,"Project":label("com.docker.compose.project"),
-    "Folder":label("com.docker.compose.project.working_dir"),"Service":label("com.docker.compose.service")}),
-    )
-}
-
 struct Session {
-    docker: Engine,
-    runtime: runtime::Runtime,
+    _worker: Child,
+    input: tokio::process::ChildStdin,
+    output: tokio::process::ChildStdout,
 }
 impl Session {
     async fn open() -> Result<Self> {
-        let ((docker, _), mut runtime) =
-            tokio::try_join!(Engine::connect(), runtime::Runtime::connect())?;
-        runtime.ids().await?;
-        Ok(Self { docker, runtime })
+        let mut child = linux()
+            .args(["--cd", "/", "--exec", LINUX, "session"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut instance = Self {
+            input: child.stdin.take().unwrap(),
+            output: child.stdout.take().unwrap(),
+            _worker: child,
+        };
+        ensure!(
+            instance.request("ping").await?["ready"] == true,
+            "Linux worker unavailable"
+        );
+        Ok(instance)
     }
     async fn request(&mut self, cmd: &str) -> Result<Value> {
-        match cmd {
-            "inventory" => {
-                let raw = self
-                    .docker
-                    .request("GET", "/containers/json?all=1", Value::Null)
-                    .await?;
-                let items = raw
-                    .as_array()
-                    .context("Missing container list")?
-                    .iter()
-                    .map(row)
-                    .collect::<Result<Vec<_>>>()?;
-                Ok(json!({"version":1,"source":"Ubuntu","items":items}))
-            }
-            "running" => Ok(json!({"ids":self.runtime.ids().await?})),
-            _ => {
-                let key = cmd.strip_prefix("start ").context("Unknown command")?;
-                ensure!(
-                    key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()),
-                    "Expected a full container ID"
-                );
-                self.docker.action("start", key).await?;
-                Ok(json!({"started":key}))
-            }
-        }
+        ensure!(!cmd.contains(['\r', '\n']), "Invalid request");
+        self.input.write_all(format!("{cmd}\n").as_bytes()).await?;
+        let size = self.output.read_u32_le().await? as usize;
+        ensure!(size <= LIMIT, "Invalid response");
+        let mut raw = vec![0; size];
+        self.output.read_exact(&mut raw).await?;
+        Ok(serde_json::from_slice(&raw)?)
     }
+}
+
+// Reconnect after WSL exits. Never replay a request that could have changed state.
+fn read_only(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "ping" | "inventory" | "running" | "native" | "metrics" | "tasks"
+    )
+}
+async fn request(session: &Mutex<Option<Session>>, cmd: &str) -> Result<Value> {
+    let mut guard = session.lock().await;
+    let mut active = match guard.take() {
+        Some(s) => s,
+        None => Session::open().await?,
+    };
+    let result = match active.request(cmd).await {
+        Ok(value) => value,
+        Err(_) if read_only(cmd) => {
+            active = Session::open().await?;
+            active.request(cmd).await?
+        }
+        Err(e) => return Err(e),
+    };
+    *guard = Some(active);
+    Ok(result)
 }
 
 async fn process(
@@ -102,17 +84,8 @@ async fn process(
     let result = if cmd == "shutdown" {
         json!({"stopped":true})
     } else {
-        let mut guard = session.lock().await;
-        // Never replay a write after a lost response. Reconnect on next request.
-        let mut active = match guard.take() {
-            Some(s) => s,
-            None => Session::open().await?,
-        };
-        match active.request(cmd).await {
-            Ok(value) => {
-                *guard = Some(active);
-                value
-            }
+        match request(&session, cmd).await {
+            Ok(v) => v,
             Err(e) => json!({"error":e.to_string()}),
         }
     };
@@ -180,16 +153,17 @@ pub async fn client(args: &[String]) -> Result<()> {
     }
     Ok(())
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn minimal_inventory() {
-        let item=row(&json!({"Id":"a".repeat(64),"Names":["/web"],"Command":"private","Labels":{"secret":"x","com.docker.compose.project":"demo"},"Ports":[{"IP":"::","PublicPort":9000,"PrivatePort":80,"Type":"tcp"}]})).unwrap();
-        assert_eq!(item["Names"], "web");
-        assert_eq!(item["Project"], "demo");
-        assert_eq!(item["Ports"], "[::]:9000->80/tcp");
-        assert!(item.get("Labels").is_none() && item.get("Command").is_none());
-        assert!(row(&json!({})).is_err());
+    fn never_replay_mutations() {
+        for op in ["start abc", "stop", "shutdown", "anything"] {
+            assert!(!read_only(op));
+        }
+        for op in ["inventory", "tasks", "running", "native"] {
+            assert!(read_only(op));
+        }
     }
 }

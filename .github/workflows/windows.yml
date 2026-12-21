@@ -1,10 +1,22 @@
-name: Windows
+name: Hatch
 on: [push, pull_request]
 permissions:
   contents: read
 jobs:
-  check:
+  windows:
     runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup component add rustfmt clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+  linux:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: native
     steps:
       - uses: actions/checkout@v4
       - run: rustup component add rustfmt clippy

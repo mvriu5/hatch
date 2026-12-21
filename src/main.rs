@@ -13,8 +13,11 @@ use tokio::{
     time::{sleep, timeout},
 };
 mod daemon;
+mod grpc;
+mod identity;
 mod pipe;
 mod runtime;
+use identity::id;
 
 const LABEL: &str = "io.mvriu5.hatch.managed";
 const API: &str = "/v1.44";
@@ -24,6 +27,17 @@ fn managed(labels: &Value) -> bool {
     labels[LABEL] == "1" || labels["io.rust-engine.managed"] == "1"
 }
 
+const LINUX: &str = "/opt/hatch/hatch-linux";
+fn linux() -> Command {
+    let mut c = Command::new(r"C:\Windows\System32\wsl.exe");
+    c.args(["-d", "Ubuntu", "-u", "root"]);
+    c
+}
+async fn native(args: &[String]) -> Result<()> {
+    let code = linux().args(["--exec", LINUX]).args(args).status().await?;
+    ensure!(code.success(), "Native command failed ({code})");
+    Ok(())
+}
 fn dial() -> Result<Child> {
     Ok(Command::new("wsl.exe")
         .args([
@@ -175,14 +189,6 @@ fn validate(s: &str) -> Result<()> {
     );
     Ok(())
 }
-fn id(v: &Value) -> Result<String> {
-    let key = v["Id"].as_str().unwrap_or_default();
-    ensure!(
-        key.len() == 64 && key.bytes().all(|c| c.is_ascii_hexdigit()),
-        "Invalid container ID"
-    );
-    Ok(key.into())
-}
 fn verify(v: &Value) -> Result<()> {
     ensure!(
         v["OSType"] == "linux"
@@ -201,6 +207,13 @@ async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let op = args.first().map(String::as_str).unwrap_or("help");
     match (op, args.len()) {
+        ("native", _) => return native(&args[1..]).await,
+        (
+            "dev" | "doctor" | "compose" | "build" | "network" | "volume" | "pull" | "images"
+            | "backup" | "clone" | "restore" | "fork" | "sleep" | "wake" | "rebuild" | "snapshots"
+            | "builder",
+            _,
+        ) => return native(&args).await,
         ("daemon", 1) => return daemon::serve().await,
         ("client", 2..=3) => return daemon::client(&args[1..]).await,
         ("tasks" | "running" | "watch", 1) => {
@@ -210,7 +223,7 @@ async fn main() -> Result<()> {
         ("serve" | "status" | "ps", 1) | ("start" | "stop" | "rm", 2) | ("run", 3..) => {}
         ("help" | "--help", _) => {
             println!(
-                "hatch daemon | client inventory|running|start ID|shutdown | status | tasks | watch | bench | running | ps | serve | run NAME IMAGE [COMMAND ...] | start NAME | stop NAME | rm NAME"
+                "hatch native help | dev NAME IMAGE PORT [IDLE_SECONDS] | doctor | compose | build | network | volume | daemon | client inventory|running|native|tasks|metrics|start ID|shutdown | status | tasks | watch | bench | running | ps | serve | run NAME IMAGE [COMMAND ...] | start NAME | stop NAME | rm NAME"
             );
             return Ok(());
         }

@@ -1,5 +1,5 @@
 use anyhow::{Result, ensure};
-use std::{io, process::Command, ptr, sync::Arc};
+use std::{io, ptr, sync::Arc};
 use tokio::{
     net::windows::named_pipe::{NamedPipeServer, ServerOptions},
     sync::Semaphore,
@@ -14,25 +14,50 @@ use windows_sys::Win32::{
 const NAME: &str = r"\\.\pipe\hatch-ubuntu";
 
 pub(super) fn descriptor() -> Result<Vec<u16>> {
-    let out = Command::new(r"C:\Windows\System32\whoami.exe")
-        .args(["/user", "/fo", "csv", "/nh"])
-        .output()?;
-    let csv = String::from_utf8_lossy(&out.stdout);
-    let sid = csv
-        .trim()
-        .rsplit(',')
-        .next()
-        .unwrap_or("")
-        .trim_matches('"');
-    ensure!(
-        out.status.success()
-            && sid.starts_with("S-1-")
-            && sid[2..].bytes().all(|b| b.is_ascii_digit() || b == b'-'),
-        "Windows-SMissing ID"
-    );
-    Ok(format!("D:P(A;;GA;;;{sid})\0").encode_utf16().collect())
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        Security::{
+            Authorization::ConvertSidToStringSidW, GetTokenInformation, TOKEN_QUERY, TOKEN_USER,
+            TokenUser,
+        },
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+    // Use the process token directly, avoiding a whoami.exe subprocess.
+    unsafe {
+        let mut token = ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let mut len = 0;
+        let mut buf = [0usize; 128];
+        let success = GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            size_of_val(&buf) as u32,
+            &mut len,
+        );
+        let error = io::Error::last_os_error();
+        CloseHandle(token);
+        if success == 0 {
+            return Err(error.into());
+        }
+        let user = &*buf.as_ptr().cast::<TOKEN_USER>();
+        let mut raw = ptr::null_mut();
+        if ConvertSidToStringSidW(user.User.Sid, &mut raw) == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let mut n = 0;
+        while *raw.add(n) != 0 {
+            n += 1;
+        }
+        let sid = String::from_utf16(std::slice::from_raw_parts(raw, n));
+        LocalFree(raw.cast());
+        let sid = sid?;
+        ensure!(sid.starts_with("S-1-"), "Invalid Windows SID");
+        Ok(format!("D:P(A;;GA;;;{sid})\0").encode_utf16().collect())
+    }
 }
-
 pub(super) fn listen(name: &str, first: bool, acl: &[u16]) -> io::Result<NamedPipeServer> {
     let mut sd = ptr::null_mut();
     // The OS copies the user-only ACL during CreateNamedPipe. The SDDL buffer

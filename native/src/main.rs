@@ -1,0 +1,197 @@
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::{os::unix::process::CommandExt, path::Path, process::Command};
+use tokio::net::UnixStream;
+#[path = "../../src/grpc.rs"]
+mod grpc;
+#[path = "../../src/identity.rs"]
+mod identity;
+use identity::id;
+mod dev;
+#[path = "../../src/inventory.rs"]
+mod inventory;
+mod projects;
+mod service;
+mod watch;
+
+const TOOLS: &str = "/opt/hatch/tools-2.4.4";
+const CTR: &str = "/run/containerd/containerd.sock";
+const BUILDKIT: &str = "unix:///run/hatch-buildkit/buildkitd.sock";
+const BINPATH: &str =
+    "/opt/hatch/tools-2.4.4/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+fn nerd() -> Command {
+    let mut c = Command::new(format!("{TOOLS}/bin/nerdctl"));
+    c.env("PATH", BINPATH)
+        .env("BUILDKIT_HOST", BUILDKIT)
+        .env("CONTAINERD_NAMESPACE", "hatch")
+        .args([
+            "--address",
+            CTR,
+            "--namespace",
+            "hatch",
+            "--data-root",
+            "/var/lib/hatch/nerdctl",
+            "--cni-netconfpath",
+            "/var/lib/hatch/cni",
+            "--cni-path",
+            &format!("{TOOLS}/libexec/cni"),
+        ]);
+    c
+}
+fn supported(args: &[String]) -> Result<()> {
+    let op = args.first().map(String::as_str).unwrap_or_default();
+    ensure!(
+        matches!(
+            op,
+            "run"
+                | "create"
+                | "start"
+                | "stop"
+                | "pause"
+                | "unpause"
+                | "restart"
+                | "kill"
+                | "rm"
+                | "ps"
+                | "inspect"
+                | "exec"
+                | "logs"
+                | "stats"
+                | "top"
+                | "port"
+                | "wait"
+                | "update"
+                | "pull"
+                | "push"
+                | "tag"
+                | "images"
+                | "image"
+                | "load"
+                | "save"
+                | "rmi"
+                | "volume"
+                | "network"
+                | "compose"
+                | "build"
+                | "version"
+                | "info"
+                | "events"
+                | "cp"
+                | "commit"
+                | "system"
+                | "container"
+                | "history"
+                | "export"
+                | "import"
+                | "rename"
+                | "login"
+                | "logout"
+                | "attach"
+                | "diff"
+        ),
+        "Unknown native command"
+    );
+    for a in args.iter().skip(1).take_while(|a| a.as_str() != "--") {
+        let k = a.split('=').next().unwrap();
+        ensure!(
+            !matches!(
+                k,
+                "--namespace"
+                    | "--address"
+                    | "--host"
+                    | "--data-root"
+                    | "--cni-path"
+                    | "--cni-netconfpath"
+                    | "--buildkit-host"
+                    | "-H"
+            ) && !k.starts_with("-n")
+                && !k.starts_with("-H")
+                && !(a.starts_with("-a") && a != "-a" && a != "-aq"),
+            "Runtime overrides are disabled in Hatch"
+        );
+    }
+    Ok(())
+}
+fn check(c: &mut Command) -> Result<()> {
+    let s = c.status()?;
+    ensure!(s.success(), "Command failed: {s}");
+    Ok(())
+}
+fn doctor() -> Result<()> {
+    let mut missing = 0;
+    for path in [
+        CTR,
+        "/usr/bin/runc",
+        &format!("{TOOLS}/bin/nerdctl"),
+        &format!("{TOOLS}/libexec/cni/bridge"),
+        &format!("{TOOLS}/bin/buildkitd"),
+    ] {
+        let present = Path::new(path).exists();
+        if !present {
+            missing += 1
+        }
+        println!("{} {path}", if present { "ok" } else { "missing" });
+    }
+    for path in [
+        "/var/run/docker.sock",
+        "/run/hatch-buildkit/buildkitd.sock",
+        "/run/hatch/api.sock",
+    ] {
+        println!(
+            "{} {path}",
+            if Path::new(path).exists() {
+                "available"
+            } else {
+                "optional, offline"
+            }
+        );
+    }
+    ensure!(missing == 0, "Missing {missing} requirements");
+    check(nerd().arg("version"))
+}
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let op = args.first().map(String::as_str).unwrap_or("help");
+    match op {
+        "help" | "--help" => println!(
+            "Hatch Linux | dev NAME IMAGE PORT [IDLE_SECONDS] | watch SERVICE DIRECTORY | doctor | daemon | query inventory|native|running|tasks|metrics | builder start|stop|status | backup VOLUME SNAPSHOT | restore SNAPSHOT NEW_VOLUME | clone VOLUME NEW_VOLUME | fork PROJECT | sleep PROJECT | wake PROJECT | rebuild SERVICE | run | ps | compose | build | network | volume | images | logs | stats | exec"
+        ),
+        "dev" => dev::run(&args[1..]).await?,
+        "watch" => watch::run(&args[1..]).await?,
+        "doctor" => doctor()?,
+        "daemon" => service::daemon().await?,
+        "session" => service::session().await?,
+        "query" => service::query(&args[1..]).await?,
+        "relay" => {
+            let mut socket = UnixStream::connect(CTR).await?;
+            let mut stdio = tokio::io::join(tokio::io::stdin(), tokio::io::stdout());
+            tokio::io::copy_bidirectional(&mut stdio, &mut socket).await?;
+        }
+        "builder" | "backup" | "restore" | "clone" | "fork" | "sleep" | "wake" | "rebuild"
+        | "snapshots" | "import-docker" => projects::run(&args)?,
+        _ => {
+            supported(&args)?;
+            return Err(nerd().args(&args).exec().into());
+        }
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn scope() {
+        for a in [
+            "--namespace=moby",
+            "-nmoby",
+            "--address",
+            "--data-root=/tmp",
+        ] {
+            assert!(supported(&["ps".into(), a.into()]).is_err());
+        }
+        assert!(supported(&["namespace".into(), "remove".into()]).is_err());
+        assert!(supported(&["compose".into(), "up".into(), "-d".into()]).is_ok());
+    }
+}

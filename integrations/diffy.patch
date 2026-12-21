@@ -1,50 +1,388 @@
+diff --git a/README.md b/README.md
+index 9e0bb4e..c00c191 100644
+--- a/README.md
++++ b/README.md
+@@ -33,4 +33,4 @@ Press **Ctrl+K** on Windows or **⌘K** on macOS and choose **Review next PR**.
+ 
+ With a [coding agent](docs/guide.md#chat-and-local-agents) configured, choose **Build** on an open issue without a linked PR. The agent works in a separate Git worktree. Review the diff before you **Commit and Push**, then open a draft or ready-to-review PR.
+ 
+-[Notes](docs/guide.md#notes) · [Docker](docs/guide.md#docker) · [GitHub Actions](docs/guide.md#actions) · [Notifications](docs/guide.md#dashboard-and-notification-preferences) · [AI and data sharing](docs/guide.md#optional-ai-features)
++[Notes](docs/guide.md#notes) · [Hatch](docs/guide.md#hatch) · [GitHub Actions](docs/guide.md#actions) · [Notifications](docs/guide.md#dashboard-and-notification-preferences) · [AI and data sharing](docs/guide.md#optional-ai-features)
 diff --git a/desktop/src/native/docker.rs b/desktop/src/native/docker.rs
-index 32fe685..d7f5d01 100644
+index 32fe685..dbb87b3 100644
 --- a/desktop/src/native/docker.rs
 +++ b/desktop/src/native/docker.rs
-@@ -228,8 +228,24 @@ impl Board {
-         #[cfg(windows)]
-         if crate::config_root().is_some_and(|dir| dir.join("docker-ubuntu").is_file()) {
-             self.docker.engine = Engine::Ubuntu;
+@@ -62,10 +62,10 @@ impl Action {
+     fn warning(&self) -> &'static str {
+         match self {
+             Self::RemoveVolume(_) => {
+-                "All data in this volume will be permanently deleted. Docker will refuse if it is in use."
++                "All data in this volume will be permanently deleted. Hatch will refuse if it is in use."
+             }
+             Self::RemoveImage(_) => {
+-                "Remove this image reference locally. Docker will keep images that are still required."
++                "Remove this image reference locally. Hatch will keep images that are still required."
+             }
+             Self::Containers("rm", _) => {
+                 "The container and its writable layer will be deleted. Volumes are kept."
+@@ -74,10 +74,10 @@ impl Action {
+                 "This affects the selected existing containers. No services will be recreated."
+             }
+             Self::Browse(_) => {
+-                "List the first 300 entries in the volume root. Docker will pull busybox:1.37 if missing and run a temporary container without network access. The volume is mounted read-only."
++                "List the first 300 entries in the volume root. Hatch will pull busybox:1.37 if missing and run a temporary container without network access. The volume is mounted read-only."
+             }
+             Self::Build(_, _) => {
+-                "Docker will send this folder as build context to the selected engine and execute its Dockerfile. Only build trusted projects."
++                "Hatch will send this folder as build context to the selected engine and execute its Dockerfile. Only build trusted projects."
+             }
+             Self::Inspect(..) => "Show local metadata.",
+             Self::Pull(_) => "Download this image and update its local tag.",
+@@ -134,6 +134,7 @@ struct Cache {
+ pub(super) struct State {
+     tab: Tab,
+     engine: Engine,
++    hatch_present: bool,
+     cache: [Cache; 3],
+     history: charts::History,
+     sample: usize,
+@@ -225,12 +226,7 @@ impl Board {
+     }
+ 
+     pub(super) fn watch_docker(&mut self, cx: &mut Context<Self>) {
+-        #[cfg(windows)]
+-        if crate::config_root().is_some_and(|dir| dir.join("docker-ubuntu").is_file()) {
+-            self.docker.engine = Engine::Ubuntu;
 -            cx.background_spawn(async { Engine::Ubuntu.keep_ubuntu_running() })
 -                .detach();
-+            cx.background_spawn(async {
-+                use std::os::windows::process::CommandExt;
-+                // Optional companion shipped beside this build. Never search PATH.
-+                if let Ok(exe) = std::env::current_exe() {
-+                    let worker = exe.with_file_name("hatch.exe");
-+                    if worker.is_file() {
-+                        let _ = std::process::Command::new(worker)
-+                            .arg("daemon")
-+                            .creation_flags(0x08000000)
-+                            .stdin(std::process::Stdio::null())
-+                            .stdout(std::process::Stdio::null())
-+                            .stderr(std::process::Stdio::null())
-+                            .spawn();
-+                    }
-+                }
-+                Engine::Ubuntu.keep_ubuntu_running()
-+            })
-+            .detach();
-         }
+-        }
++        // Start Hatch lazily when the container page opens.
          let executor = cx.background_executor().clone();
          cx.spawn(async move |this, cx| {
+             loop {
+@@ -262,19 +258,10 @@ impl Board {
+         .detach();
+     }
+ 
+-    fn change_docker(&mut self, tab: Tab, engine: Engine, cx: &mut Context<Self>) {
++    fn change_docker(&mut self, tab: Tab, cx: &mut Context<Self>) {
+         if self.docker.busy.is_some() {
+             return;
+         }
+-        if self.docker.engine != engine {
+-            #[cfg(windows)]
+-            engine.keep_ubuntu_running();
+-            self.docker = State {
+-                engine,
+-                generation: self.docker.generation + 1,
+-                ..Default::default()
+-            };
+-        }
+         self.docker.switch(tab);
+         self.scroll[PAGE].set_offset(Default::default());
+         self.warm_docker(cx);
+@@ -290,6 +277,33 @@ impl Board {
+     }
+ 
+     pub(super) fn refresh_docker(&mut self, cx: &mut Context<Self>) {
++        let Some(worker) = engine::binary() else {
++            if self.docker.hatch_present {
++                self.docker = State {
++                    generation: self.docker.generation + 1,
++                    ..Default::default()
++                };
++            }
++            cx.notify();
++            return;
++        };
++        if !self.docker.hatch_present {
++            self.docker.hatch_present = true;
++            #[cfg(windows)]
++            cx.background_spawn(async move {
++                use std::os::windows::process::CommandExt;
++                let _ = std::process::Command::new(worker)
++                    .arg("daemon")
++                    .creation_flags(0x08000000)
++                    .stdin(std::process::Stdio::null())
++                    .stdout(std::process::Stdio::null())
++                    .stderr(std::process::Stdio::null())
++                    .spawn();
++            })
++            .detach();
++            #[cfg(not(windows))]
++            let _ = worker;
++        }
+         self.load_docker(self.docker.tab, cx);
+         self.warm_docker(cx);
+     }
+@@ -376,6 +390,9 @@ impl Board {
+     }
+ 
+     fn refresh_logs(&mut self, cx: &mut Context<Self>) {
++        if !self.docker.hatch_present {
++            return;
++        }
+         let d = &mut self.docker;
+         let Some(snapshot) = &d.current().snapshot else {
+             return;
+@@ -448,7 +465,7 @@ impl Board {
+                 .is_some_and(|s| s.engine == engine)
+         {
+             d.notice = Some(Err(
+-                "Docker context changed. Select the resource again.".into()
++                "Hatch is unavailable. Select the resource again.".into()
+             ));
+             cx.notify();
+             return;
 diff --git a/desktop/src/native/docker/engine.rs b/desktop/src/native/docker/engine.rs
-index 75b1f76..1e29233 100644
+index 75b1f76..a25aa52 100644
 --- a/desktop/src/native/docker/engine.rs
 +++ b/desktop/src/native/docker/engine.rs
-@@ -297,8 +297,22 @@ impl Engine {
+@@ -10,16 +10,34 @@ mod tests {
+     use super::*;
+ 
+     #[test]
+-    #[ignore = "requires a running Docker engine"]
+-    fn local_inventory() {
+-        check_inventory(Engine::Current);
++    fn only_installed_hatch_is_eligible() {
++        let root = tempfile::tempdir().unwrap();
++        let path = root.path().join("hatch.exe");
++        assert_eq!(select_binary([path.clone()]), None);
++        std::fs::write(root.path().join("docker.exe"), b"").unwrap();
++        assert_eq!(select_binary([path.clone()]), None);
++        std::fs::write(&path, b"").unwrap();
++        assert_eq!(select_binary([path.clone()]), Some(path));
+     }
+ 
+     #[cfg(windows)]
+     #[test]
+-    #[ignore = "requires Docker Engine in Ubuntu on WSL"]
+-    fn ubuntu_inventory() {
+-        check_inventory(Engine::Ubuntu);
++    #[ignore = "requires Hatch in Ubuntu"]
++    fn hatch_inventory() {
++        check_inventory(Engine::Hatch);
++        let direct = daemon_inventory().expect("Hatch not running");
++        let cli = Engine::Hatch
++            .run(&["ps", "-a", "--no-trunc", "--format", "{{json .}}"], 15)
++            .unwrap();
++        let expected = rows(&cli).unwrap();
++        assert_eq!(direct.len(), expected.len());
++        for row in direct {
++            assert!(
++                expected
++                    .iter()
++                    .any(|v| v["ID"] == row["ID"] && v["Names"] == row["Names"])
++            );
++        }
+     }
+ 
+     fn check_inventory(engine: Engine) {
+@@ -77,14 +95,14 @@ mod tests {
+ 
+     #[test]
+     fn commands_target_exact_resources_without_executing_them() {
+-        let engine = Engine::Current;
++        let engine = Engine::Hatch;
+         let mut commands = Vec::new();
+         for action in [
+             Action::Containers("start", vec!["0123456789ab".into(), "123456789abc".into()]),
+             Action::Containers("stop", vec!["123456789abc".into()]),
+             Action::Containers("restart", vec!["0123456789ab".into()]),
+             Action::Containers("rm", vec!["0123456789ab".into()]),
+-            Action::Build("demo:v1".into(), "folder with spaces".into()),
++            Action::Build("demo:v1".into(), "C:/folder with spaces".into()),
+             Action::Pull("demo:v2".into()),
+             Action::RemoveImage("demo:v1".into()),
+             Action::RemoveVolume("db".into()),
+@@ -106,7 +124,17 @@ mod tests {
+         assert_eq!(commands[3], ["container", "rm", "0123456789ab"]);
+         assert_eq!(
+             commands[4],
+-            ["build", "--tag", "demo:v1", "--", "folder with spaces"]
++            [
++                "build",
++                "--tag",
++                "demo:v1",
++                "--",
++                if cfg!(windows) {
++                    "/mnt/c/folder with spaces"
++                } else {
++                    "C:/folder with spaces"
++                }
++            ]
+         );
+         assert_eq!(commands[5], ["pull", "--", "demo:v2"]);
+         assert_eq!(commands[6], ["image", "rm", "--", "demo:v1"]);
+@@ -140,66 +168,49 @@ mod tests {
+ #[derive(Clone, Debug, Default, PartialEq)]
+ pub(super) enum Engine {
+     #[default]
+-    Current,
+-    Context(String),
+-    #[cfg(windows)]
+-    Ubuntu,
++    Hatch,
+ }
+ 
+-impl Engine {
+-    // WSL can suspend a distribution even with systemd-managed containers running.
+-    // One session per Linux user survives closing Diffy while services are in use.
++fn select_binary(
++    candidates: impl IntoIterator<Item = std::path::PathBuf>,
++) -> Option<std::path::PathBuf> {
++    candidates
++        .into_iter()
++        .find(|p| p.is_absolute() && p.is_file())
++}
++
++pub(super) fn binary() -> Option<std::path::PathBuf> {
+     #[cfg(windows)]
+-    pub(super) fn keep_ubuntu_running(&self) {
+-        use std::os::windows::process::CommandExt;
+-        if *self != Self::Ubuntu {
+-            return;
+-        }
+-        let _ = Command::new("wsl.exe")
+-            .args([
+-                "--distribution", "Ubuntu", "--cd", "~", "--exec",
+-                "/usr/bin/flock", "-n", ".diffy-docker.lock", "/bin/sh", "-c",
+-                r#"while :; do sleep 60; [ -n "$(/usr/bin/docker -H unix:///var/run/docker.sock ps -q)" ] || exit 0; done"#,
+-            ])
+-            .creation_flags(0x08000000)
+-            .stdin(Stdio::null())
+-            .stdout(Stdio::null())
+-            .stderr(Stdio::null())
+-            .spawn();
++    {
++        let adjacent = std::env::current_exe()
++            .ok()
++            .map(|p| p.with_file_name("hatch.exe"));
++        let installed = dirs::data_local_dir().map(|p| p.join("Hatch").join("hatch.exe"));
++        select_binary([adjacent, installed].into_iter().flatten())
+     }
++    #[cfg(not(windows))]
++    select_binary([std::path::PathBuf::from("/opt/hatch/hatch-linux")])
++}
+ 
++impl Engine {
+     pub fn name(&self) -> &str {
+-        match self {
+-            Self::Current => "Docker CLI",
+-            Self::Context(s) => s,
+-            #[cfg(windows)]
+-            Self::Ubuntu => "Ubuntu · WSL 2",
+-        }
++        "Hatch · containerd"
+     }
+ 
+-    fn command(&self) -> Command {
++    fn command(&self) -> Output<Command> {
++        let path = binary().ok_or_else(|| "Hatch is not installed.".to_owned())?;
+         #[cfg(windows)]
+-        if matches!(self, Self::Ubuntu) {
+-            let mut cmd = Command::new("wsl.exe");
+-            cmd.args([
+-                "--distribution",
+-                "Ubuntu",
+-                "--exec",
+-                "/usr/bin/docker",
+-                "--host",
+-                "unix:///var/run/docker.sock",
+-            ]);
+-            return cmd;
+-        }
+-        let mut cmd = Command::new("docker");
+-        if let Self::Context(name) = self {
+-            cmd.args(["--context", name]);
++        {
++            let mut cmd = Command::new(path);
++            cmd.arg("native");
++            Ok(cmd)
+         }
+-        cmd
++        #[cfg(not(windows))]
++        Ok(Command::new(path))
+     }
+ 
+     fn run(&self, args: &[&str], timeout: u64) -> Output<String> {
+-        let mut cmd = self.command();
++        let mut cmd = self.command()?;
+         #[cfg(windows)]
+         {
+             use std::os::windows::process::CommandExt;
+@@ -211,7 +222,7 @@ impl Engine {
+             .stdout(Stdio::piped())
+             .stderr(Stdio::piped())
+             .spawn()
+-            .map_err(|e| format!("Cannot start Docker CLI. {e}"))?;
++            .map_err(|e| format!("Cannot start Hatch. {e}"))?;
+         let stdout = child.stdout.take().unwrap();
+         let stderr = child.stderr.take().unwrap();
+         let out = std::thread::spawn(move || read_pipe(stdout));
+@@ -226,12 +237,12 @@ impl Engine {
+                 _ => {
+                     let _ = child.kill();
+                     let _ = child.wait();
+-                    return Err("Docker timed out. Check the engine and refresh.".into());
++                    return Err("Hatch timed out. Check the engine and refresh.".into());
+                 }
+             }
+         };
+-        let stdout = out.join().map_err(|_| "Cannot read Docker output.")??;
+-        let stderr = err.join().map_err(|_| "Cannot read Docker errors.")??;
++        let stdout = out.join().map_err(|_| "Cannot read Hatch output.")??;
++        let stderr = err.join().map_err(|_| "Cannot read Hatch errors.")??;
+         if !status.success() {
+             let reason = if stderr.trim().is_empty() {
+                 &stdout
+@@ -239,7 +250,7 @@ impl Engine {
+                 &stderr
+             };
+             return Err(format!(
+-                "Docker failed. {}",
++                "Hatch failed. {}",
+                 reason.trim().chars().take(550).collect::<String>()
+             ));
+         }
+@@ -251,23 +262,14 @@ impl Engine {
+         Ok(stdout)
+     }
+ 
+-    pub fn resolve(&self) -> Output<Self> {
+-        if *self == Self::Current {
+-            let context = self.run(&["context", "show"], 10)?;
+-            if context.trim().is_empty() {
+-                return Err("No active Docker context.".into());
+-            }
+-            // Docker's default context can also point to a DOCKER_HOST override.
+-            if context.trim() == "default" && std::env::var_os("DOCKER_HOST").is_some() {
+-                return Ok(Self::Current);
+-            }
+-            return Ok(Self::Context(context.trim().to_owned()));
+-        }
+-        Ok(self.clone())
++    fn resolve(&self) -> Output<Self> {
++        binary()
++            .map(|_| Self::Hatch)
++            .ok_or_else(|| "Hatch is not installed.".to_string())
+     }
+ 
+     fn capacity(&self) -> Capacity {
+-        // Query the actual Docker daemon (including WSL and remote contexts).
++        // Read capacity from Hatch.
+         // Cache failed lookups too so a missing field never stalls every poll.
+         let info = self
+             .run(&["info", "--format", "{{.NCPU}} {{.MemTotal}}"], 3)
+@@ -297,8 +299,18 @@ impl Engine {
          match tab {
              Tab::Containers => {
                  let format = r#"{{json .}}	{{json (.Label "com.docker.compose.project")}}	{{json (.Label "com.docker.compose.project.working_dir")}}	{{json (.Label "com.docker.compose.service")}}"#;
 -                let raw = engine.run(&["ps", "-a", "--no-trunc", "--format", format], 15)?;
 -                data.items = containers(&raw)?;
 +                #[cfg(windows)]
-+                let direct = if engine == Self::Ubuntu {
-+                    daemon_inventory()
-+                } else {
-+                    None
-+                };
++                let direct = daemon_inventory();
 +                #[cfg(not(windows))]
 +                let direct: Option<Vec<V>> = None;
 +                data.items = match direct {
@@ -58,7 +396,182 @@ index 75b1f76..1e29233 100644
                  if data.items.iter().any(running) {
                      data.capacity = cached
                          .filter(|(source, c)| {
-@@ -633,3 +647,80 @@ fn collect_mounts(data: &mut Snapshot, raw: &str) {
+@@ -344,8 +356,8 @@ impl Engine {
+             }
+             Tab::Volumes => {
+                 let raw = engine.run(&["system", "df", "-v", "--format", "{{json .}}"], 90)?;
+-                let df: V = serde_json::from_str(&raw)
+-                    .map_err(|_| "Invalid Docker disk usage response.")?;
++                let df: V =
++                    serde_json::from_str(&raw).map_err(|_| "Invalid Hatch disk usage response.")?;
+                 data.items = nodes(&df["Volumes"]).to_vec();
+                 let ids = engine.run(&["ps", "-aq", "--no-trunc"], 15)?;
+                 for batch in ids
+@@ -387,12 +399,7 @@ impl Engine {
+     }
+ 
+     pub fn execute(&self, action: &Action) -> Output<String> {
+-        let result = self.execute_with(action, |args, timeout| self.run(args, timeout));
+-        #[cfg(windows)]
+-        if matches!(action, Action::Containers("start" | "restart", _)) {
+-            self.keep_ubuntu_running();
+-        }
+-        result
++        self.execute_with(action, |args, timeout| self.run(args, timeout))
+     }
+ 
+     fn execute_with(
+@@ -423,7 +430,7 @@ impl Engine {
+                 run(&["build", "--tag", name, "--", &folder], 1800)?;
+             }
+             Action::Inspect(Tab::Images, id) => {
+-                let info = run(
++                return run(
+                     &[
+                         "image",
+                         "inspect",
+@@ -431,46 +438,24 @@ impl Engine {
+                         r#"Created: {{.Created}}
+ Platform: {{.Os}}/{{.Architecture}}
+ Tags: {{json .RepoTags}}
+-Digests: {{json .RepoDigests}}
+-Exposed ports: {{json .Config.ExposedPorts}}
+-Working directory: {{.Config.WorkingDir}}
+-Layers: {{len .RootFS.Layers}}"#,
++Size: {{.Size}}"#,
+                         id,
+                     ],
+                     15,
+-                )?;
+-                let users = run(
+-                    &[
+-                        "ps",
+-                        "-a",
+-                        "--filter",
+-                        &format!("ancestor={id}"),
+-                        "--format",
+-                        "{{.Names}}   {{.Status}}",
+-                    ],
+-                    15,
+-                )?;
+-                return Ok(format!(
+-                    "{info}\nContainers using this image or its descendants\n{}",
+-                    if users.trim().is_empty() {
+-                        "None"
+-                    } else {
+-                        &users
+-                    }
+-                ));
++                );
+             }
+             Action::Inspect(Tab::Volumes, name) => {
++                if !valid_volume(name) {
++                    return Err("Invalid volume".into());
++                }
+                 return run(
+                     &[
+                         "volume",
+                         "inspect",
+                         "--format",
+                         r#"Name: {{.Name}}
+-Created: {{.CreatedAt}}
+-Driver: {{.Driver}}
+-Scope: {{.Scope}}
+-Mount point: {{.Mountpoint}}
+-Project: {{with .Labels}}{{index . "com.docker.compose.project"}}{{end}}"#,
++Driver: local
++Mount point: {{.Mountpoint}}"#,
+                         name,
+                     ],
+                     15,
+@@ -513,15 +498,16 @@ Project: {{with .Labels}}{{index . "com.docker.compose.project"}}{{end}}"#,
+ 
+     fn build_path(&self, path: &str) -> Output<String> {
+         #[cfg(windows)]
+-        if *self == Self::Ubuntu {
++        {
+             let path = path.replace('\\', "/");
+             if let Some((drive, tail)) = path.split_once(":/")
+                 && drive.len() == 1
+             {
+                 return Ok(format!("/mnt/{}/{tail}", drive.to_ascii_lowercase()));
+             }
+-            return Err("Select a folder on a Windows drive.".into());
++            Err("Select a folder on a Windows drive.".into())
+         }
++        #[cfg(not(windows))]
+         Ok(path.to_owned())
+     }
+ 
+@@ -529,7 +515,7 @@ Project: {{with .Labels}}{{index . "com.docker.compose.project"}}{{end}}"#,
+         if !valid_id(id) {
+             return Err("Invalid container ID.".into());
+         }
+-        let docker = self.command();
++        let docker = self.command()?;
+         #[cfg(windows)]
+         let mut cmd = Command::new("wt.exe");
+         #[cfg(target_os = "linux")]
+@@ -550,7 +536,9 @@ Project: {{with .Labels}}{{index . "com.docker.compose.project"}}{{end}}"#,
+         #[cfg(not(any(windows, target_os = "linux")))]
+         {
+             let _ = docker;
+-            Err(format!("Run docker exec -it {id} /bin/sh in Terminal."))
++            Err(format!(
++                "Run hatch native exec -it {id} /bin/sh in Terminal."
++            ))
+         }
+     }
+ }
+@@ -561,7 +549,7 @@ fn read_pipe(mut pipe: impl Read) -> Output<String> {
+     loop {
+         let n = pipe
+             .read(&mut buffer)
+-            .map_err(|_| "Docker output unavailable.")?;
++            .map_err(|_| "Hatch output unavailable.")?;
+         if n == 0 {
+             break;
+         }
+@@ -586,7 +574,7 @@ fn valid_volume(name: &str) -> bool {
+ fn rows(raw: &str) -> Output<Vec<V>> {
+     raw.lines()
+         .filter(|s| !s.trim().is_empty())
+-        .map(|s| serde_json::from_str(s).map_err(|_| "Invalid Docker response.".into()))
++        .map(|s| serde_json::from_str(s).map_err(|_| "Invalid Hatch response.".into()))
+         .collect()
+ }
+ 
+@@ -596,13 +584,28 @@ fn containers(raw: &str) -> Output<Vec<V>> {
+         .map(|s| {
+             let mut parts = s.split('\t');
+             let mut row: V = serde_json::from_str(parts.next().unwrap_or_default())
+-                .map_err(|_| "Invalid Docker container response.")?;
++                .map_err(|_| "Invalid Hatch container response.")?;
+             for key in ["Project", "Folder", "Service"] {
+                 row[key] = V::String(
+                     serde_json::from_str::<String>(parts.next().unwrap_or_default())
+                         .unwrap_or_default(),
+                 );
+             }
++            if row["State"].is_null() {
++                let status = text(&row, "Status");
++                row["State"] = V::String(
++                    if status.contains("Paused") {
++                        "paused"
++                    } else if status.starts_with("Up") {
++                        "running"
++                    } else if status.starts_with("Created") {
++                        "created"
++                    } else {
++                        "exited"
++                    }
++                    .into(),
++                );
++            }
+             row["Labels"] = V::Null;
+             row["Command"] = V::Null;
+             Ok(row)
+@@ -633,3 +636,58 @@ fn collect_mounts(data: &mut Snapshot, raw: &str) {
          }
      }
  }
@@ -82,7 +595,7 @@ index 75b1f76..1e29233 100644
 +                .security_qos_flags(0x0010_0000) // SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS
 +                .open(r"\\.\pipe\wsl-inventory-v1")
 +                .ok()?;
-+            pipe.write_all(b"inventory\n").ok()?;
++            pipe.write_all(b"native\n").ok()?;
 +            let mut size = [0; 4];
 +            pipe.read_exact(&mut size).ok()?;
 +            let n = u32::from_le_bytes(size) as usize;
@@ -92,7 +605,7 @@ index 75b1f76..1e29233 100644
 +            let mut bytes = vec![0; n];
 +            pipe.read_exact(&mut bytes).ok()?;
 +            let response: V = serde_json::from_slice(&bytes).ok()?;
-+            if response["version"] != 1 || response["source"] != "Ubuntu" {
++            if response["version"] != 1 || response["source"] != "Hatch" {
 +                return None;
 +            }
 +            let items = response["items"].as_array()?;
@@ -117,25 +630,157 @@ index 75b1f76..1e29233 100644
 +        .ok()
 +        .flatten()
 +}
-+
-+#[cfg(all(test, windows))]
-+#[test]
-+#[ignore = "requires the Ubuntu inventory service"]
-+fn daemon_matches_ubuntu() {
-+    let items = daemon_inventory().expect("service unavailable");
-+    let raw = Engine::Ubuntu
-+        .run(&["ps", "-a", "--no-trunc", "--format", "{{json .}}"], 15)
-+        .unwrap();
-+    let mut expected = rows(&raw).unwrap();
-+    let mut actual = items;
-+    for list in [&mut expected, &mut actual] {
-+        list.sort_by_key(|v| text(v, "ID").to_owned());
-+    }
-+    assert_eq!(actual.len(), expected.len());
-+    for (a, b) in actual.iter().zip(&expected) {
-+        for key in ["ID", "Names", "State", "Image"] {
-+            assert_eq!(a[key], b[key]);
+diff --git a/desktop/src/native/docker/view.rs b/desktop/src/native/docker/view.rs
+index af6ccc8..ded9278 100644
+--- a/desktop/src/native/docker/view.rs
++++ b/desktop/src/native/docker/view.rs
+@@ -668,12 +668,27 @@ impl Board {
+ 
+     pub(crate) fn docker_page(&self, cx: &mut Context<Self>) -> Div {
+         let d = &self.docker;
++        if !d.hatch_present || engine::binary().is_none() {
++            return div()
++                .w_full()
++                .min_h(px(240.))
++                .flex()
++                .items_center()
++                .justify_center()
++                .child(
++                    submit("Get Hatch on GitHub ↗", self.accent, false)
++                        .id("get-hatch")
++                        .h(px(38.))
++                        .px(px(20.))
++                        .on_click(|_, _, cx| cx.open_url("https://github.com/mvriu5/hatch")),
++                );
 +        }
-+        assert!(a["Command"].is_null() && a["Labels"].is_null());
-+    }
-+}
+         let mut page = col().gap(px(16.));
+         let loading = d.current().loading && d.current().snapshot.is_none();
+         let header = row()
+             .flex_wrap()
+             .gap(px(10.))
+-            .child(heading("Docker"))
++            .child(heading("Hatch"))
+             .child(div().flex_1())
+             .child(
+                 ghost()
+@@ -697,7 +712,7 @@ impl Board {
+                     .id(name)
+                     .on_click(cx.listener(move |b, _, _, cx| {
+                         if b.docker.tab != tab {
+-                            b.change_docker(tab, b.docker.engine.clone(), cx);
++                            b.change_docker(tab, cx);
+                         }
+                     })),
+             );
+@@ -717,7 +732,7 @@ impl Board {
+                         row()
+                             .gap(px(10.))
+                             .child(sidebar_icon("docker", MUTED))
+-                            .child(heading("Docker unavailable"))
++                            .child(heading("Hatch unavailable"))
+                             .child(div().flex_1())
+                             .child(retry),
+                     )
+@@ -725,7 +740,7 @@ impl Board {
+                     .child(
+                         label(
+                             format!(
+-                                "Check that the Docker engine is running and reachable via {}.",
++                                "Check your Hatch installation and restart {}.",
+                                 d.engine.name()
+                             ),
+                             MUTED,
+@@ -926,7 +941,11 @@ fn docker_skeleton(tab: Tab) -> Div {
+ impl Board {
+     pub(crate) fn docker_inspector(&self, width: f32, cx: &mut Context<Self>) -> Option<Div> {
+         let d = &self.docker;
+-        if d.tab != Tab::Containers || d.expanded.is_empty() {
++        if !d.hatch_present
++            || engine::binary().is_none()
++            || d.tab != Tab::Containers
++            || d.expanded.is_empty()
++        {
+             return None;
+         }
+         let id = &d.expanded;
+@@ -1082,7 +1101,7 @@ impl Board {
+                             |el, logs| {
+                                 el.on_drag(
+                                     chat::flow::Source::Logs(
+-                                        "Docker logs".into(),
++                                        "Hatch logs".into(),
+                                         Arc::new(logs.to_string()),
+                                     ),
+                                     chat::flow::drag,
+diff --git a/desktop/src/native/palette.rs b/desktop/src/native/palette.rs
+index d8290ae..e45b356 100644
+--- a/desktop/src/native/palette.rs
++++ b/desktop/src/native/palette.rs
+@@ -177,7 +177,7 @@ impl Board {
+             ("Profile", Action::Section(profile::PAGE)),
+             ("Actions", Action::Section(2)),
+             ("Notes", Action::Section(5)),
+-            ("Docker", Action::Section(docker::PAGE)),
++            ("Hatch", Action::Section(docker::PAGE)),
+         ] {
+             if matches!(action, Action::Review) && self.data.reviews.is_empty() {
+                 continue;
+diff --git a/desktop/src/native/sidebar.rs b/desktop/src/native/sidebar.rs
+index 6badcbf..95be300 100644
+--- a/desktop/src/native/sidebar.rs
++++ b/desktop/src/native/sidebar.rs
+@@ -151,7 +151,7 @@ impl Board {
+             (4, "chat", "Chat"),
+             (5, "notes", "Notes"),
+             (2, "actions", "Actions"),
+-            (docker::PAGE, "docker", "Docker"),
++            (docker::PAGE, "docker", "Hatch"),
+             (3, "notifications", "Notifications"),
+             (7, "settings", "Settings"),
+             (profile::PAGE, "profile", "Profile"),
+diff --git a/docs/guide.md b/docs/guide.md
+index 065ead9..a96c13b 100644
+--- a/docs/guide.md
++++ b/docs/guide.md
+@@ -27,17 +27,16 @@ repository and runs `git merge-tree`. Git may fetch additional file contents
+ as needed. No working tree is checked out. The temporary repository is
+ removed after the check. Results are cached in memory for one minute.
+ 
+-### Docker
+-
+-Open Docker from the sidebar or the command palette. Diffy uses the active
+-Docker CLI context by default. On Windows, **Use Ubuntu (WSL)** selects the
+-Docker CLI and Unix socket inside Ubuntu, independently of Docker Desktop.
+-Create the empty file `%APPDATA%\Diffy\docker-ubuntu` to default to Ubuntu.
+-Ubuntu needs a working Docker Engine with automatic startup. When selected,
+-Diffy opens a background WSL session to keep running containers available
+-after Diffy closes. It exits when the minute check finds no running containers.
+-Switching does not install Docker, copy
+-volumes, change the global context or migrate existing containers.
++### Hatch
++
++Open **Hatch** from the sidebar or command palette. If Hatch is missing, the
++page shows a single [Get Hatch on GitHub](https://github.com/mvriu5/hatch)
++link. Diffy does not install software or change your Docker context.
++
++On Windows, follow the Hatch setup instructions for Ubuntu on WSL 2. Put
++`hatch.exe` next to Diffy or in `%LOCALAPPDATA%\Hatch`. The page uses the
++native Hatch namespace exclusively. Docker Desktop and Ubuntu Docker
++containers remain separate. Existing Docker selection files are ignored.
+ 
+ Diffy loads all three tabs together and keeps their data when switching tabs.
+ 
+@@ -46,11 +45,11 @@ Diffy loads all three tabs together and keeps their data when switching tabs.
+   row to restart, remove a stopped container or view recent logs. Terminal uses
+   Windows Terminal or a Linux terminal emulator and requires /bin/sh in the container.
+ - **Images** supports pulling by name, building from a selected folder and
+-  inspecting metadata and removing references. Builds send the folder to the selected engine.
++  inspecting metadata and removing references. Start the Hatch builder before building an image.
+ - **Volumes** shows disk usage, metadata and attached containers. Unused
+   volumes can be deleted after confirmation. After confirmation,
+   View files lists up to 300 root entries using a temporary, network-isolated
+-  BusyBox container with the volume mounted read-only. Docker pulls the image
++  BusyBox container with the volume mounted read-only. Hatch pulls the image
+   if needed.
+ 
+ ### Search and commands

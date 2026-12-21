@@ -1,0 +1,132 @@
+use anyhow::{Result, ensure};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{Request, body::Bytes, client::conn::http2};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use prost::Message;
+// Wire-compatible subset of containerd.services.tasks.v1.ListTasksResponse
+// and containerd.v1.types.Process. Omitted fields are skipped by prost.
+#[derive(Message)]
+pub struct Tasks {
+    #[prost(message, repeated, tag = "1")]
+    pub tasks: Vec<Task>,
+}
+#[derive(Message)]
+pub struct Task {
+    #[prost(string, tag = "2")]
+    pub id: String,
+    #[prost(uint32, tag = "3")]
+    pub pid: u32,
+    #[prost(int32, tag = "4")]
+    pub state: i32,
+}
+fn decode(data: &[u8]) -> Result<Tasks> {
+    ensure!(data.len() >= 5 && data[0] == 0, "Invalid gRPC frame");
+    ensure!(
+        u32::from_be_bytes(data[1..5].try_into()?) as usize == data.len() - 5,
+        "Invalid gRPC message length"
+    );
+    Ok(Tasks::decode(&data[5..])?)
+}
+#[derive(Clone)]
+pub struct Grpc(http2::SendRequest<Full<Bytes>>);
+impl Grpc {
+    pub async fn connect<
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    >(
+        s: S,
+    ) -> Result<Self> {
+        let (tx, conn) = http2::handshake(TokioExecutor::new(), TokioIo::new(s)).await?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        Ok(Self(tx))
+    }
+    #[cfg(unix)]
+    pub async fn subscribe(&mut self, revision: &std::sync::atomic::AtomicU64) -> Result<()> {
+        let req = Request::post("http://localhost/containerd.services.events.v1.Events/Subscribe")
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .body(Full::new(Bytes::from_static(&[0; 5])))?;
+        let mut res = self.0.send_request(req).await?;
+        ensure!(res.status().is_success(), "Events unavailable");
+        while let Some(frame) = res.body_mut().frame().await {
+            if frame?.is_data() {
+                revision.fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
+        }
+        Ok(())
+    }
+    #[cfg(unix)]
+    pub async fn pause_dev(&mut self, key: &str, paused: bool) -> Result<()> {
+        #[derive(Message)]
+        struct Target {
+            #[prost(string, tag = "1")]
+            container_id: String,
+        }
+        ensure!(
+            key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Invalid task ID"
+        );
+        let msg = Target {
+            container_id: key.into(),
+        }
+        .encode_to_vec();
+        let mut frame = vec![0u8];
+        frame.extend_from_slice(&(msg.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&msg);
+        let method = if paused { "Pause" } else { "Resume" };
+        let req = Request::post(format!(
+            "http://localhost/containerd.services.tasks.v1.Tasks/{method}"
+        ))
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .header("containerd-namespace", "hatch")
+        .body(Full::new(Bytes::from(frame)))?;
+        let response = self.unary(req).await?;
+        ensure!(response.as_ref() == [0; 5], "Expected empty gRPC response");
+        Ok(())
+    }
+    pub async fn list(&mut self, ns: &str) -> Result<Tasks> {
+        let req = Request::post("http://localhost/containerd.services.tasks.v1.Tasks/List")
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .header("containerd-namespace", ns)
+            .body(Full::new(Bytes::from_static(&[0; 5])))?;
+        decode(&self.unary(req).await?)
+    }
+    async fn unary(&mut self, req: Request<Full<Bytes>>) -> Result<Bytes> {
+        let res = self.0.send_request(req).await?;
+        ensure!(
+            res.status().is_success(),
+            "containerd HTTP {}",
+            res.status()
+        );
+        let (head, body) = res.into_parts();
+        let collected = Limited::new(body, 8 * 1024 * 1024)
+            .collect()
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let meta = collected.trailers().unwrap_or(&head.headers);
+        ensure!(
+            meta.get("grpc-status").is_some_and(|v| v == "0"),
+            "containerd: {:?}",
+            meta.get("grpc-message")
+        );
+        Ok(collected.to_bytes())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn frames() {
+        assert!(decode(&[0; 5]).unwrap().tasks.is_empty());
+        for bad in [&[0u8; 4][..], &[1, 0, 0, 0, 0], &[0, 0, 0, 0, 1]] {
+            assert!(decode(bad).is_err());
+        }
+        let row = &decode(&[0, 0, 0, 0, 9, 10, 7, 18, 1, 97, 24, 42, 32, 2])
+            .unwrap()
+            .tasks[0];
+        assert_eq!((&*row.id, row.pid, row.state), ("a", 42, 2));
+    }
+}

@@ -2,45 +2,40 @@
 
 # Hatch
 
-Manage Linux containers from PowerShell or [Diffy](https://github.com/mvriu5/diffy) while Docker Desktop is closed. Hatch keeps connections to Docker Engine and containerd open inside Ubuntu on WSL 2, so repeated queries can skip launching a new WSL process.
+Run Linux containers from Windows with Docker Desktop closed. The native backend uses containerd in Ubuntu on WSL 2 and works with **dockerd stopped**. A separate compatibility path is available for existing Docker projects.
 
-[Quick start](#quick-start) · [Diffy integration](#diffy-integration) · [Commands](#commands) · [Benchmarks](#benchmarks) · [Development](#development)
+[Quick start](#quick-start) · [Diffy](#diffy-integration) · [Native commands](#native-commands) · [Measurements](#measurements) · [Roadmap](docs/roadmap.md)
 
 ## Quick start
 
-Hatch is a Windows preview. You need Rust with the MSVC toolchain, PowerShell 7, and a WSL 2 distribution named **Ubuntu**. Inside Ubuntu, install Docker Engine, the Docker CLI, containerd, and Python 3. Configure Docker to start with Ubuntu. The default WSL user needs access to the Docker socket.
-
-Check the backend from PowerShell with Docker Desktop closed.
-
-~~~powershell
-wsl -d Ubuntu --exec /usr/bin/docker -H unix:///var/run/docker.sock info
-~~~
-
-If that fails, fix the Ubuntu installation before starting Hatch. Docker Desktop and Ubuntu have separate images, volumes, and containers. Hatch leaves the active Windows Docker context unchanged and does not migrate existing data.
+This preview targets Windows x64 with PowerShell 7.3+, Rust stable (MSVC), Git, and a WSL 2 distribution named **Ubuntu** with systemd, curl, tar, iptables, containerd, ctr and runc. The current version was tested on Ubuntu 24.04 with containerd 2.4.3. The native runtime does not require Docker Desktop or Python.
 
 ~~~powershell
 git clone https://github.com/mvriu5/hatch.git
 cd hatch
-cargo build --release --locked
+rustup target add x86_64-unknown-linux-musl
+.\scripts\build.ps1 -InstallUbuntu
 $hatch = (Resolve-Path .\target\release\hatch.exe).Path
-& $hatch status
-Start-Process -FilePath $hatch -ArgumentList daemon -WindowStyle Hidden
+& $hatch doctor
+& $hatch native ps -a
 ~~~
 
-Once the daemon is ready, list the Ubuntu containers and their current states.
+Review the [installer](scripts/install-tools.sh) before running it. It checks a pinned archive digest and installs nerdctl, CNI plugins, BuildKit and the Rust worker under `/opt/hatch`. No system Docker packages are replaced. The worker uses the existing containerd socket, a separate `hatch` namespace and data under `/var/lib/hatch`. Native operations run as **WSL root**. Only run trusted projects, images and build contexts. Namespaces separate inventories but share the host kernel and containerd daemon.
+
+Start a disposable web server using a free loopback port.
 
 ~~~powershell
-(& $hatch client inventory | ConvertFrom-Json).items |
-    Format-Table Names, Image, State, Project
+& $hatch pull nginx:1.31.10-alpine-otel
+& $hatch dev demo nginx:1.31.10-alpine-otel 80 30
 ~~~
 
-The daemon runs under your Windows account and can keep WSL awake. It does not register a Windows service or a login task. Run `& $hatch client shutdown` to stop it without stopping your containers.
+Open the printed address. If the browser cannot resolve the subdomain, use the printed 127.0.0.1 address. Hatch pauses the container after 30 seconds without open proxy connections and resumes it on the next connection. Pausing retains memory and stops all processes in the container, including background jobs. Ctrl+C removes the disposable container on a normal shutdown. Use this mode only for stateless development services.
 
 ## Diffy integration
 
-The [Diffy patch](integrations/diffy.patch) adds a local inventory client and an optional startup hook. It targets the Windows build with the Ubuntu backend. If your checkout already includes this integration, skip the patch.
+Diffy's container page uses **Hatch only**. Without Hatch, the page shows a single [Get Hatch on GitHub](https://github.com/mvriu5/hatch) link. There is no automatic switch to Docker Desktop, a Docker context or Ubuntu Docker. Other Diffy features stay available.
 
-From the Hatch repository, point `$diffy` to a local Diffy checkout. Check compatibility before applying the patch.
+The [integration patch](integrations/diffy.patch) targets Diffy commit `4f51fb0`. Skip it if your copy already includes Hatch support. From the Hatch checkout, run the following in PowerShell.
 
 ~~~powershell
 $diffy = '..\diffy'
@@ -49,9 +44,72 @@ git -C $diffy apply --check $patch
 if ($LASTEXITCODE -eq 0) { git -C $diffy apply $patch }
 ~~~
 
-Build Diffy using its own build instructions. Place `hatch.exe` beside the rebuilt `diffy.exe` in a trusted directory and enable Ubuntu in Diffy. The patched app looks for the `docker-ubuntu` marker in its configuration directory. On Windows this is usually `%APPDATA%\Diffy`, with `%APPDATA%\Gitboard` as a fallback for older installations.
+Build Diffy using its own instructions. Place `hatch.exe` beside `diffy.exe` or in `%LOCALAPPDATA%\Hatch`. Keep both locations trusted. On first opening the Hatch page, Diffy starts the user daemon and reads native inventory over a local named pipe. The Hatch CLI handles actions, logs, stats, images, volumes, and inventory if the pipe is unavailable. The Docker compatibility inventory is intentionally separate. To reuse a locally cached image from the Docker containerd store, run `hatch native import-docker docker.io/library/nginx:1.31.10-alpine-otel`. This copies the image reference, not running containers or volumes.
 
-Diffy reads names, states, ports, and Compose groups through Hatch. If the pipe is missing or the response takes longer than 1.2 seconds, Diffy queries the Ubuntu CLI instead. Stats, logs, images, volumes, and container actions still use Ubuntu Docker directly.
+## Native commands
+
+Run `hatch native help` for the full command list. The native CLI delegates OCI execution and Compose operations to nerdctl. This is a preview of Docker-compatible workflows, not a full Docker Engine API implementation.
+
+| Command | What it does |
+| --- | --- |
+| `hatch native run -d --name web IMAGE` | Run an image in Hatch. Standard nerdctl flags include memory and CPU limits, restart policies, health checks and port mappings. |
+| `hatch native ps -a` | List native containers. Use the same prefix for start, stop, exec, logs, stats, inspect and rm. |
+| `hatch images`, `hatch pull IMAGE` | Manage native OCI images. Use `hatch native login` for a private registry. |
+| `hatch network create NAME` | Create a CNI network for native containers. |
+| `hatch volume create NAME` | Create local storage. |
+| `hatch backup VOLUME SNAPSHOT` | Archive a local Hatch volume. Stop writers first for a consistent copy. |
+| `hatch snapshots`, `hatch restore SNAPSHOT NEW_VOLUME` | List archives or restore to a new volume. |
+| `hatch clone VOLUME NEW_VOLUME` | Copy data into a separate local volume. |
+| `hatch builder start`, `hatch build -t TAG .` | Start a transient BuildKit service and build a Dockerfile. Use `hatch builder stop` when finished. |
+| `hatch compose up -d` | Start a Compose project in the current directory. |
+| `hatch fork PROJECT` | Start the current Compose file under another project name. Explicit volume names, bind mounts and fixed ports may still overlap. |
+| `hatch sleep PROJECT`, `hatch wake PROJECT` | Stop or start that Compose project. |
+| `hatch rebuild SERVICE`, `hatch native watch SERVICE DIRECTORY` | Rebuild a service once or poll a source directory for changes and batch rebuilds. |
+| `hatch doctor` | Check binary paths, optional sockets and runtime versions. |
+
+For Linux, use the static `hatch-linux` binary directly as root without the `native` prefix. For example, `/opt/hatch/hatch-linux ps -a` lists the same namespace. To run the optional Linux socket server, use `/opt/hatch/hatch-linux daemon`. Query it from another shell with `/opt/hatch/hatch-linux query tasks`. Windows starts its own worker over stdio.
+
+## Windows service
+
+~~~powershell
+Start-Process -FilePath $hatch -ArgumentList daemon -WindowStyle Hidden
+& $hatch client native
+& $hatch client tasks
+& $hatch client metrics
+& $hatch client shutdown
+~~~
+
+The background process can keep WSL awake. The Windows pipe `wsl-inventory-v1` only accepts local connections from the current Windows user. The Linux worker subscribes to containerd events and caches inventories for up to two seconds. Read requests can retry a failed connection. Writes are never replayed automatically.
+
+## Local SDK
+
+The [Node.js module](sdk/hatch.mjs) reads Hatch over a local pipe or socket without spawning a CLI process. No npm packages are required. Run this from the repository root while the daemon is up.
+
+~~~js
+import { query } from "./sdk/hatch.mjs"
+console.table((await query("native")).items)
+~~~
+
+## Measurements
+
+Local preview results, not performance guarantees. The Linux tests used a running Ubuntu distribution. The timings do not include booting Windows or WSL.
+
+| Operation | Observed time | Method |
+| --- | ---: | --- |
+| Start containerd and the Linux service | 111.5 ms | One systemd start through the first empty native inventory |
+| Start only the Linux service | 12.34 ms | Median of 5 systemd starts through a task query |
+| Start the Windows service | 193.17 ms | Median of 5 launches through a full compatibility inventory with 18 entries |
+| List native tasks from Windows | 1.02 ms | Median of 51 named-pipe calls without launching a CLI |
+| Start a stopped native container | 167.46 ms | Median of 9 starts in Ubuntu using nerdctl |
+| Resume a paused local web server | 6.32 ms | Median of 9 loopback HTTP requests measured through the full response |
+
+The 75 ms true container start target and 50 ms Windows service start target remain open. The warm resume measurement is a separate operation. The observed Windows process working set was about 7.6 MiB plus about 2.6 MiB resident for the Linux worker. These values exclude WSL, containerd, BuildKit, the applications and their containers.
+
+Run [measure-pipe.ps1](scripts/measure-pipe.ps1) with the Windows daemon active. Run [measure-native.sh](scripts/measure-native.sh) with the Linux socket server active and [measure-wake.sh](scripts/measure-wake.sh) with the test image preloaded. The native smoke test uses a temporary Compose project and local test volumes. The older Docker measurements below refer to version 0.3.
+
+## Docker compatibility
+
+The following original Windows commands operate on **Ubuntu Docker**, independently of Diffy. They need a working Docker service in Ubuntu, the Linux Docker CLI and permission to use its Unix socket. `hatch client inventory` returns the compatibility inventory. Use `hatch client native` for Diffy's inventory.
 
 ## Commands
 
@@ -95,13 +153,7 @@ docker -H $pipe compose ls
 
 The bridge grants the current Windows user access to the **entire Ubuntu Docker API**, including containers created outside Hatch. Compose requires the Windows Compose plugin. Bind mounts must use paths the Ubuntu engine can resolve. Press Ctrl+C to close the bridge. Diffy does not need it.
 
-## How it works
-
-- **Docker Engine** provides the container inventory and handles lifecycle changes. Keeping Docker in charge of writes preserves the state Diffy and Compose expect.
-- **containerd** answers the gRPC Tasks/List request in the `moby` namespace. The client uses a Python relay running as root in Ubuntu to reach `/run/containerd/containerd.sock`. It leaves the socket permissions unchanged.
-- **Windows named pipes** carry local requests. The daemon uses `wsl-inventory-v1` and the optional bridge uses `hatch-ubuntu`. Both restrict access to the current Windows user and reject remote clients. Neither opens a TCP port.
-
-## Benchmarks
+## Version 0.3 Docker measurements
 
 A local Windows test used the same pre-created container image and command for each backend. The table shows median wall time over nine runs after one warm-up, including CLI startup.
 
@@ -125,7 +177,7 @@ cargo test --locked
 cargo build --release --locked
 ~~~
 
-The [smoke test](scripts/smoke.ps1) requires the Windows Docker CLI and Compose plugin. Close any existing `hatch serve` process first. The [benchmark](scripts/benchmark.ps1) requires the Hatch daemon. Both use a local Ubuntu image and remove their own temporary containers.
+The [smoke test](scripts/smoke.ps1) requires the Windows Docker CLI and Compose plugin. Close any existing `hatch serve` process first. The [benchmark](scripts/benchmark.ps1) requires the Hatch daemon and Ubuntu Docker. Both use a local Ubuntu image and remove their own temporary containers.
 
 ~~~powershell
 wsl -d Ubuntu --exec /usr/bin/docker -H unix:///var/run/docker.sock pull nginx:1.31.10-alpine-otel
