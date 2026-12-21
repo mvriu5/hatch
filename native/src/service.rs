@@ -188,6 +188,10 @@ impl State {
             _ if cmd.starts_with("native-start ") => {
                 let key = &cmd["native-start ".len()..];
                 ensure!(identity::full_id(key), "Expected full container ID");
+                if crate::fast::start(key).await? {
+                    self.revision.fetch_add(1, Ordering::Release);
+                    return Ok(json!({"started":key,"direct":true}));
+                }
                 let result = tokio::process::Command::from(nerd())
                     .args(["start", key])
                     .kill_on_drop(true)

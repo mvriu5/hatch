@@ -86,6 +86,25 @@ impl Grpc {
         ensure!(response.as_ref() == [0; 5], "Expected empty gRPC response");
         Ok(())
     }
+    #[cfg(unix)]
+    pub async fn hatch(&mut self, method: &str, payload: &impl Message) -> Result<Bytes> {
+        let mut data = vec![0];
+        data.extend_from_slice(&(payload.encoded_len() as u32).to_be_bytes());
+        payload.encode(&mut data)?;
+        let req = Request::post(format!("http://localhost/containerd.services.{method}"))
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .header("containerd-namespace", "hatch")
+            .body(Full::new(Bytes::from(data)))?;
+        let bytes = self.unary(req).await?;
+        ensure!(
+            bytes.len() >= 5
+                && bytes[0] == 0
+                && u32::from_be_bytes(bytes[1..5].try_into()?) as usize == bytes.len() - 5,
+            "Invalid RPC response"
+        );
+        Ok(bytes.slice(5..))
+    }
     pub async fn list(&mut self, ns: &str) -> Result<Tasks> {
         let req = Request::post("http://localhost/containerd.services.tasks.v1.Tasks/List")
             .header("content-type", "application/grpc")

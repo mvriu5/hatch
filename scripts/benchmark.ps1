@@ -62,7 +62,8 @@ $rows | Export-Csv -LiteralPath (Join-Path $PSScriptRoot "timings-$([DateTime]::
 
 
 if ($PublishResults) {
-    $report = @{date=Get-Date -Format yyyy-MM-dd; image=$image; digest=$hash; samples=$rows}
+    $memory = @(& (Join-Path $PSScriptRoot 'measure-memory.ps1'))
+    $report = @{memoryKiB=$memory; date=Get-Date -Format yyyy-MM-dd; image=$image; digest=$hash; samples=$rows}
     $report | ConvertTo-Json -Depth 4 | node (Join-Path $PSScriptRoot 'chart.mjs') --update
     if ($LASTEXITCODE) { throw 'Chart refresh failed' }
 }

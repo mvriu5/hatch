@@ -8,7 +8,7 @@ Use PowerShell 7.3+ and Node.js 20+ from the repository root. Build and install 
 docker --context desktop-linux pull nginx:1.31.10-alpine-otel
 wsl -d Ubuntu --exec /usr/bin/docker pull nginx:1.31.10-alpine-otel
 .\target\release\hatch.exe pull nginx:1.31.10-alpine-otel
-.\scripts\benchmark.ps1 -CompareDesktop -PublishResults
+.\scripts\benchmark.ps1 -CompareDesktop -Rounds 21 -PublishResults
 node scripts/chart.mjs --check
 ~~~
 
@@ -20,9 +20,26 @@ Commit [the samples](benchmarks.json) and [the SVG](images/benchmarks.svg) toget
 
 The Windows CLI routes a single full container ID through the resident worker for both `hatch native start ID` and `hatch native container start ID`. Names, multiple IDs and commands with flags keep the direct WSL path. If the pipe cannot be opened, the CLI can still launch WSL. After sending a request it never retries a start. Check `hatch native ps -a` after an ambiguous failure. Restart the daemon after upgrading both binaries.
 
-On the same Windows machine the median native start dropped from [303.77 ms](https://github.com/mvriu5/hatch/blob/868e900/docs/benchmarks.json) to 211.41 ms in the first nine-round comparison after this change. Both runs include CLI launch. The worker still invokes nerdctl to preserve container lifecycle behavior.
+On the same Windows machine the median native start dropped from [303.77 ms](https://github.com/mvriu5/hatch/blob/868e900/docs/benchmarks.json) to 211.41 ms in the first nine-round comparison after this change. Both runs include CLI launch. The next revision calls containerd's task service directly for supported detached starts. It reads the stored overlayfs mounts, keeps OCI hooks and updates the explicitly-stopped label. Its Rust logger handles the default JSON file format. TTYs, restart policies, health checks, custom log configurations and shared namespace paths retain the nerdctl implementation. Use the pinned nerdctl build. A different state directory disables the optimization. For very long lines the logger emits bounded chunks around 64 KiB.
 
-## Measurements
+### Run-to-run variation
+
+On 2026-12-21 the [first nine rounds](initial-starts.json) gave median Windows CLI starts of 247.72 ms for Hatch native and 233.43 ms for Docker Desktop. A longer run with the same build and 21 rounds gave 175.90 ms and 188.69 ms respectively. The ranges overlap. The chart uses the longer run. The order can change with host load.
+
+## Service memory
+
+After all benchmark containers are removed, [measure-memory.ps1](../scripts/measure-memory.ps1) takes five samples on the same machine. Each bar shows the median sum for one service group in MiB. Raw values are recorded in KiB. No engines are stopped between samples.
+
+| Path | Linux RSS | Windows working set |
+| --- | --- | --- |
+| Hatch native | Ubuntu containerd and hatch-linux workers | hatch.exe |
+| Hatch + Docker | Ubuntu containerd, dockerd and hatch-linux workers | hatch.exe |
+| Docker Desktop | Desktop containerd and dockerd | Docker Desktop UI, com.docker.backend and com.docker.build |
+| Docker in WSL 2 | Ubuntu containerd and dockerd | No persistent Windows CLI |
+
+Each Ubuntu row includes the full shared containerd RSS. The rows overlap and cannot be added together. Shared pages can appear in several processes. Windows and Linux use different memory accounting. The chart excludes WSL infrastructure, VM memory, unrelated services, the Linux page cache outside these processes, and application containers. Desktop's Windows figure includes its UI. These are process footprints after a test, not system-wide savings or peak RAM. Inventory sizes and daemon history differ across engines.
+
+## Earlier component measurements
 
 Local preview results, not performance guarantees. The Linux tests used a running Ubuntu distribution. The timings do not include booting Windows or WSL.
 

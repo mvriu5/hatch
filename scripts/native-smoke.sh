@@ -43,4 +43,18 @@ fi
 "$h" start "$key"
 "$h" exec "$key" echo restarted
 "$h" rm -f "$key"
+# Exercise the same direct start RPC used by the Windows daemon.
+id=$("$h" create --pull=never --name "$key" --network none --read-only "$img" sh -c 'echo ready; printf last >&2')
+for round in 1 2; do
+ result=$(printf 'native-start %s\n' "$id" | "$h" session | tail -c +5)
+ [[ "$result" == *'"direct":true'* && "$result" == *"$id"* ]]
+ for _ in {1..40}; do
+   logs=$("$h" logs "$id" 2>&1)
+   if [[ "$logs" == *ready* && "$logs" == *last* ]] && [[ $(grep -o last <<<"$logs" | wc -l) -eq $round ]]; then break; fi
+   sleep .1
+ done
+ [[ $(grep -o last <<<"$logs" | wc -l) -eq $round ]]
+ [[ $(grep -o ready <<<"$logs" | wc -l) -eq $round ]]
+done
+"$h" rm -f "$id"
 echo 'Native runtime checks passed.'

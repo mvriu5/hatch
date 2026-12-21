@@ -8,8 +8,10 @@ mod grpc;
 mod identity;
 use identity::id;
 mod dev;
+mod fast;
 #[path = "../../src/inventory.rs"]
 mod inventory;
+mod logger;
 mod projects;
 mod service;
 mod watch;
@@ -150,8 +152,14 @@ fn doctor() -> Result<()> {
     ensure!(missing == 0, "Missing {missing} requirements");
     check(nerd().arg("version"))
 }
+fn main() -> Result<()> {
+    if std::env::args_os().len() == 1 && std::env::var_os("CONTAINER_ID").is_some() {
+        return logger::run();
+    }
+    cli()
+}
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+async fn cli() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let op = args.first().map(String::as_str).unwrap_or("help");
     match op {
