@@ -69,7 +69,7 @@ ram.forEach(([name,...values],i)=>{
     svg.push(`<text x="${x+402}" y="${y+8}" font-size="22" fill="${color}" text-anchor="end">${v===null?"N/A":v.toFixed(1)}</text>`)
   })
 })
-svg.push('<text x="48" y="792">Median of 5   /   Separate scales   /   Excludes VM and workload memory</text>')
+svg.push(`<text x="48" y="771" font-size="18">Median of 5   /   Separate scales   /   Excludes VM and workload memory</text>\n<text x="48" y="802" font-size="18" fill="#79ffb4">NATIVE LINUX   /   Shared containerd ${mib("UbuntuContainerd").toFixed(1)} MiB   /   Hatch worker ${mib("HatchWorker").toFixed(1)} MiB</text>`)
 svg.push('<path stroke="#34403f" d="M48 822H1152"/><text x="48" y="869" fill="#79ffb4" letter-spacing="2">KILL (ms)</text>')
 Object.entries(names).forEach(([id,label],i)=>{
   const rows=samples.filter(r=>r.Backend===id)

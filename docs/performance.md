@@ -78,6 +78,12 @@ After all benchmark containers are removed, [measure-memory.ps1](../scripts/meas
 
 Each Ubuntu row includes the full shared containerd RSS. The rows overlap and cannot be added together. Shared pages can appear in several processes. Windows and Linux use different memory accounting. The chart excludes WSL infrastructure, VM memory, unrelated services, the Linux page cache outside these processes, and application containers. Desktop's Windows figure includes its UI. These are process footprints after a test, not system-wide savings or peak RAM. Inventory sizes and daemon history differ across engines.
 
+## Burst reads and idle resume
+
+The Windows daemon reuses a single successful native inventory, Docker inventory or native task response for up to 10 ms, with a 256 KiB limit. A write through the daemon invalidates it before dispatch. A change from another client can take up to this additional interval to appear. Run `scripts/measure-pipe.ps1 -Rounds 101` to measure bursts. The chart instead includes a new CLI process and a query immediately after each start.
+
+On hosts with the pinned crun binary and AppArmor disabled, disposable `hatch dev` containers use crun with cgroupfs. Other hosts keep the default runtime. Wake includes the HTTP response over Linux loopback. Nine requests took 3.850, 4.953, 4.114, 4.389, 4.039, 4.128, 4.325, 5.568 and 5.852 ms (median 4.325 ms). These measurements cover a paused nginx container on a warm host.
+
 ## Earlier component measurements
 
 Local preview results, not performance guarantees. The Linux tests used a running Ubuntu distribution. The timings do not include booting Windows or WSL.
@@ -91,7 +97,7 @@ Local preview results, not performance guarantees. The Linux tests used a runnin
 | Start a stopped native container | 167.46 ms | Median of 9 starts in Ubuntu using nerdctl |
 | Resume a paused local web server | 6.32 ms | Median of 9 loopback HTTP requests measured through the full response |
 
-The Windows service startup target is 50 ms. The 75 ms container start target applies to the median Windows CLI latency in the chart. The warm resume measurement is a separate operation. The observed Windows process working set was about 7.6 MiB plus about 2.6 MiB resident for the Linux worker. These values exclude WSL, containerd, BuildKit, the applications and their containers.
+The Windows service startup target is 50 ms. The current native container start goals are under 50 ms by ID and under 55 ms by name, including Windows CLI launch. The warm resume measurement is a separate operation. The observed Windows process working set was about 7.6 MiB plus about 2.6 MiB resident for the Linux worker. These values exclude WSL, containerd, BuildKit, the applications and their containers.
 
 Run [measure-pipe.ps1](../scripts/measure-pipe.ps1) with the Windows daemon active. Run [measure-native.sh](../scripts/measure-native.sh) with the Linux socket server active and [measure-wake.sh](../scripts/measure-wake.sh) with the test image preloaded. The native smoke test uses a temporary Compose project and local test volumes.
 

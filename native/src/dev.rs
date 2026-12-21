@@ -57,9 +57,19 @@ pub async fn run(a: &[String]) -> Result<()> {
     let public = listener.local_addr()?.port();
     let mut term = signal(SignalKind::terminate())?;
     let mut ints = signal(SignalKind::interrupt())?;
-    let out = nerd()
-        .args([
+    let mut launch = nerd();
+    if isolated::crun_available() {
+        launch.args([
+            "--cgroup-manager=cgroupfs",
             "run",
+            "--runtime",
+            isolated::CRUN,
+        ]);
+    } else {
+        launch.arg("run");
+    }
+    let out = launch
+        .args([
             "--pull=never",
             "--name",
             &format!("hatch-dev-{n}"),

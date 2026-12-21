@@ -56,11 +56,11 @@ pub async fn create(args: &[String]) -> Result<()> {
     std::io::stdout().write_all(&result.stdout)?;
     Ok(())
 }
+pub fn crun_available() -> bool {
+    Path::new(CRUN).is_file() && no_apparmor()
+}
 pub fn available(args: &[String]) -> bool {
-    candidate(args)
-        && !args.iter().any(|arg| arg.starts_with("--runtime"))
-        && Path::new(CRUN).is_file()
-        && no_apparmor()
+    candidate(args) && !args.iter().any(|arg| arg.starts_with("--runtime")) && crun_available()
 }
 
 pub fn replace(spec: &mut Value) -> bool {

@@ -19,6 +19,7 @@ prost = "0.14"
 
 
 [profile.release]
-lto = "thin"
+lto = "fat"
+opt-level = "s"
 codegen-units = 1
 strip = "symbols"

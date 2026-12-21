@@ -6,7 +6,30 @@ use tokio::sync::{Mutex, Semaphore};
 const NAME: &str = r"\\.\pipe\wsl-inventory-v1";
 const LIMIT: usize = 16 * 1024 * 1024;
 
+// Coalesce bursts from concurrent UI readers. Never retain errors or large frames.
+#[derive(Default)]
+struct Burst(Option<(String, Instant, Arc<Vec<u8>>)>);
+impl Burst {
+    fn lookup(&mut self, cmd: &str) -> Option<Arc<Vec<u8>>> {
+        if !read_only(cmd) {
+            self.0 = None;
+        }
+        let (key, when, frame) = self.0.as_ref()?;
+        (key == cmd && when.elapsed() < Duration::from_millis(10)).then(|| frame.clone())
+    }
+    fn remember(&mut self, cmd: &str, frame: &Arc<Vec<u8>>) {
+        if matches!(cmd, "tasks" | "native" | "inventory")
+            && frame.len() <= 256 * 1024
+            && frame.get(4..).is_some_and(|data| {
+                data.starts_with(br#"{"tasks":"#) || data.starts_with(br#"{"items":"#)
+            })
+        {
+            self.0 = Some((cmd.to_owned(), Instant::now(), frame.clone()));
+        }
+    }
+}
 struct Session {
+    burst: Burst,
     _worker: Child,
     input: tokio::process::ChildStdin,
     output: tokio::process::ChildStdout,
@@ -20,6 +43,7 @@ impl Session {
             .kill_on_drop(true)
             .spawn()?;
         let mut instance = Self {
+            burst: Burst::default(),
             input: child.stdin.take().unwrap(),
             output: child.stdout.take().unwrap(),
             _worker: child,
@@ -31,7 +55,12 @@ impl Session {
         );
         Ok(instance)
     }
-    async fn request(&mut self, cmd: &str) -> Result<Vec<u8>> {
+    async fn request(&mut self, cmd: &str) -> Result<Arc<Vec<u8>>> {
+        if let Some(hit) = self.burst.lookup(cmd)
+            && self._worker.try_wait()?.is_none()
+        {
+            return Ok(hit);
+        }
         ensure!(!cmd.contains(['\r', '\n']), "Invalid request");
         self.input.write_all(format!("{cmd}\n").as_bytes()).await?;
         let size = self.output.read_u32_le().await? as usize;
@@ -39,7 +68,9 @@ impl Session {
         let mut raw = vec![0; size + 4];
         raw[..4].copy_from_slice(&(size as u32).to_le_bytes());
         self.output.read_exact(&mut raw[4..]).await?;
-        Ok(raw)
+        let frame = Arc::new(raw);
+        self.burst.remember(cmd, &frame);
+        Ok(frame)
     }
 }
 
@@ -50,7 +81,7 @@ fn read_only(cmd: &str) -> bool {
         "ping" | "inventory" | "running" | "native" | "metrics" | "tasks"
     )
 }
-async fn request(session: &Mutex<Option<Session>>, cmd: &str) -> Result<Vec<u8>> {
+async fn request(session: &Mutex<Option<Session>>, cmd: &str) -> Result<Arc<Vec<u8>>> {
     let mut guard = session.lock().await;
     let mut active = match guard.take() {
         Some(s) => s,
@@ -195,6 +226,21 @@ async fn exchange(mut stream: Pipe, cmd: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bursts_are_bounded() {
+        let mut cache = Burst::default();
+        let data = Arc::new(br#"xxxx{"tasks":[]}"#.to_vec());
+        cache.remember("tasks", &data);
+        assert!(cache.lookup("tasks").is_some());
+        assert!(cache.lookup("native").is_none());
+        cache.lookup("native-start x");
+        assert!(cache.lookup("tasks").is_none());
+        cache.remember("tasks", &data);
+        cache.0.as_mut().unwrap().1 -= Duration::from_secs(1);
+        assert!(cache.lookup("tasks").is_none());
+        cache.remember("tasks", &Arc::new(br#"xxxx{"error":"offline"}"#.to_vec()));
+        assert!(cache.lookup("tasks").is_none());
+    }
     #[test]
     fn never_replay_mutations() {
         for op in [
