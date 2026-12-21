@@ -60,7 +60,12 @@ done
 # An explicit stop frees the isolated task without losing status or logs.
 id=$("$h" create --name "$key" --network none --pull=never --read-only --cap-drop ALL --security-opt no-new-privileges=true --memory 64m "$img" sh -c 'echo alive; exec sleep 60')
 for action in kill stop; do
- result=$(printf 'native-start %s\n' "$id" | "$h" session | tail -c +5)
+ if [ "$action" = stop ]; then
+   result=$(printf 'native-start-name %s\n' "$key" | "$h" session | tail -c +5)
+   [[ "$result" == *"$id"* ]]
+ else
+   result=$(printf 'native-start %s\n' "$id" | "$h" session | tail -c +5)
+ fi
  [[ "$result" == *'"started"'* ]]
  "$h" exec "$id" grep -q '^NoNewPrivs:.*1' /proc/self/status
  "$h" exec "$id" grep -q '^Seccomp:.*2' /proc/self/status
@@ -76,6 +81,11 @@ for action in kill stop; do
  "$h" logs "$id" | grep -q alive
  [[ $("$h" inspect --format '{{.State.Status}}' "$key") == exited ]]
  "$h" ps -a --no-trunc --format '{{json .}}' | grep -F "$id" | grep -q 'Exited'
+ [[ $("$h" inspect --format='{{.State.Status}}' "$id") == exited ]]
+ "$h" ps -a | grep -F "$key" | grep -q Exited
+ "$h" ps --filter=status=exited --no-trunc -q | grep -Fxq "$id"
+ if "$h" ps --filter status=created -q --no-trunc | grep -Fxq "$id"; then exit 1; fi
+ "$h" ps -a --format '{{.Names}} {{.Status}}' | grep -Fq "$key Exited"
  if [ "$action" = kill ]; then
    [[ $("$h" wait "$id") == 137 ]]
    [[ $("$h" inspect --format '{{.State.ExitCode}}' "$id") == 137 ]]

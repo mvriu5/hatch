@@ -113,22 +113,46 @@ fn eligible(c: &Container) -> bool {
             .is_some_and(|ns| ns.iter().all(|x| x["path"].is_null()))
 }
 
+// Task.Get avoids listing every unrelated task in the namespace.
+async fn task(rpc: &mut Grpc, key: &Key) -> Result<Option<crate::grpc::Task>> {
+    #[derive(Message)]
+    struct Response {
+        #[prost(message, optional, tag = "1")]
+        process: Option<crate::grpc::Task>,
+    }
+    let bytes = match rpc.hatch("tasks.v1.Tasks/Get", key).await {
+        Ok(bytes) => bytes,
+        Err(e) if e.is::<crate::grpc::NotFound>() => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let process = Response::decode(bytes)?
+        .process
+        .context("Missing process")?;
+    ensure!(process.id == key.id, "Mismatched task ID");
+    Ok(Some(process))
+}
+
 // A false result is only possible before the first mutation. Never retry
 // creation after a disconnect, including when the start reply was lost.
-pub async fn start(mut rpc: Grpc, id: &str) -> Result<bool> {
+pub async fn start(mut rpc: Grpc, id: &str, expected_name: Option<&str>) -> Result<bool> {
     let _guard = crate::exited::lock(id)?;
     let begin = std::time::Instant::now();
     let key = Key { id: id.into() };
     let mut tasks = rpc.clone();
-    let (info, active) = tokio::try_join!(
+    let (info, old) = tokio::try_join!(
         rpc.hatch("containers.v1.Containers/Get", &key),
-        tasks.list("hatch")
+        task(&mut tasks, &key)
     )?;
     let entry = Record::decode(info)?.container.context("No container")?;
+    if let Some(name) = expected_name {
+        ensure!(
+            entry.labels.get("nerdctl/name").is_some_and(|v| v == name),
+            "Container name changed before start"
+        );
+    }
     if entry.id != id || !eligible(&entry) {
         return Ok(false);
     }
-    let old = active.tasks.into_iter().find(|t| t.id == id);
     if old.as_ref().is_some_and(|t| t.state != 3) {
         return Ok(false);
     }
@@ -214,12 +238,7 @@ pub async fn kill(mut rpc: Grpc, id: &str) -> Result<bool> {
         || c.labels
             .get("nerdctl/networks")
             .is_none_or(|s| s != r#"["none"]"#)
-        || !rpc
-            .list("hatch")
-            .await?
-            .tasks
-            .iter()
-            .any(|t| t.id == id && t.state == 2)
+        || task(&mut rpc, &key).await?.is_none_or(|t| t.state != 2)
     {
         return Ok(false);
     }
@@ -230,22 +249,19 @@ pub async fn kill(mut rpc: Grpc, id: &str) -> Result<bool> {
     };
     rpc.hatch("tasks.v1.Tasks/Kill", &sig).await?;
     // Never fall back once Kill was submitted.
-    crate::exited::reap(id)
+    crate::exited::reap(id, Some(rpc))
         .await
         .context("Signal sent but cleanup failed")?;
     Ok(true)
 }
 
-pub async fn release(id: &str) -> Result<()> {
-    let mut rpc = Grpc::connect(UnixStream::connect(CTR).await?).await?;
+pub async fn release(id: &str, connection: Option<Grpc>) -> Result<()> {
+    let mut rpc = match connection {
+        Some(c) => c,
+        None => Grpc::connect(UnixStream::connect(CTR).await?).await?,
+    };
     let key = Key { id: id.into() };
-    if rpc
-        .list("hatch")
-        .await?
-        .tasks
-        .iter()
-        .any(|t| t.id == id && t.state == 3)
-    {
+    if task(&mut rpc, &key).await?.is_some_and(|t| t.state == 3) {
         rpc.hatch("tasks.v1.Tasks/Delete", &key).await?;
     }
     Ok(())

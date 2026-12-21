@@ -17,6 +17,7 @@ mod grpc;
 mod identity;
 mod pipe;
 mod runtime;
+mod wire;
 use identity::id;
 
 const LABEL: &str = "io.mvriu5.hatch.managed";
@@ -39,7 +40,9 @@ fn single_start(args: &[String]) -> Option<&str> {
         other => other,
     };
     match args {
-        [op, key] if op == "start" && identity::full_id(key) => Some(key),
+        [op, key] if op == "start" && (identity::full_id(key) || identity::routable_name(key)) => {
+            Some(key)
+        }
         _ => None,
     }
 }
@@ -54,6 +57,10 @@ fn select_native_start() {
             .collect::<Vec<_>>();
         assert_eq!(single_start(&args), Some(key.as_str()));
     }
+    assert_eq!(
+        single_start(&["start".into(), "nginx".into()]),
+        Some("nginx")
+    );
     assert!(single_start(&["start".into(), "abc".into()]).is_none());
     assert!(single_start(&["start".into(), key.clone(), key.clone()]).is_none());
     assert!(single_start(&["restart".into(), key]).is_none());

@@ -2,11 +2,14 @@
 
 ## Native commands
 
-Run `hatch native help` for the full command list. The native CLI delegates OCI execution and Compose operations to nerdctl. This is a preview of Docker-compatible workflows, not a full Docker Engine API implementation.
+Run `hatch native help` for the full command list. The daemon handles eligible lifecycle requests through containerd. Other commands, including Compose, use nerdctl. This is a preview of Docker-compatible workflows, not a full Docker Engine API implementation.
 
 | Command | What it does |
 | --- | --- |
 | `hatch native run -d --name web IMAGE` | Run an image in Hatch. Standard nerdctl flags include memory and CPU limits, restart policies, health checks and port mappings. |
+| `hatch native start web` | Resolve a single container name through the worker and check its label against the reservation before starting it. Ambiguous hexadecimal names stay on the CLI path. |
+| `hatch native ps --filter status=exited -q` | Show exited IDs, including containers whose stopped tasks have already been released. |
+| `hatch native inspect --format='{{.State.Status}}' web db` | Print each container's state in argument order. |
 | `hatch native ps -a` | List native containers. Use the same prefix for start, stop, exec, logs, stats, inspect and rm. |
 | `hatch images`, `hatch pull IMAGE` | Manage native OCI images. Use `hatch native login` for a private registry. |
 | `hatch network create NAME` | Create a CNI network for native containers. |

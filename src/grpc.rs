@@ -27,6 +27,18 @@ fn decode(data: &[u8]) -> Result<Tasks> {
     );
     Ok(Tasks::decode(&data[5..])?)
 }
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct NotFound;
+#[cfg(unix)]
+impl std::fmt::Display for NotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("containerd resource not found")
+    }
+}
+#[cfg(unix)]
+impl std::error::Error for NotFound {}
+
 #[derive(Clone)]
 pub struct Grpc(http2::SendRequest<Full<Bytes>>);
 impl Grpc {
@@ -126,6 +138,10 @@ impl Grpc {
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         let meta = collected.trailers().unwrap_or(&head.headers);
+        #[cfg(unix)]
+        if meta.get("grpc-status").is_some_and(|v| v == "5") {
+            return Err(NotFound.into());
+        }
         ensure!(
             meta.get("grpc-status").is_some_and(|v| v == "0"),
             "containerd: {:?}",

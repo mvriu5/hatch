@@ -208,10 +208,28 @@ impl State {
                     Ok(json!({"unsupported":true}))
                 }
             }
+            _ if cmd.starts_with("native-start-name ") => {
+                let name = &cmd["native-start-name ".len()..];
+                ensure!(identity::routable_name(name), "Invalid native name");
+                let Ok(id) = std::fs::read_to_string(Path::new(crate::isolated::NAMES).join(name))
+                else {
+                    return Ok(json!({"unsupported":true}));
+                };
+                ensure!(identity::full_id(&id), "Invalid name reservation");
+                let result = crate::fast::start(self.connection().await?, &id, Some(name)).await;
+                if result.is_err() {
+                    *self.grpc.lock().await = None;
+                }
+                if !result? {
+                    return Ok(json!({"unsupported":true}));
+                }
+                self.revision.fetch_add(1, Ordering::Release);
+                Ok(json!({"started":name,"id":id,"direct":true}))
+            }
             _ if cmd.starts_with("native-start ") => {
                 let key = &cmd["native-start ".len()..];
                 ensure!(identity::full_id(key), "Expected full container ID");
-                let result = crate::fast::start(self.connection().await?, key).await;
+                let result = crate::fast::start(self.connection().await?, key, None).await;
                 if result.is_err() {
                     *self.grpc.lock().await = None;
                 }
@@ -266,34 +284,22 @@ async fn events(revision: Arc<AtomicU64>) {
     }
 }
 async fn stream<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
-    mut r: R,
+    r: R,
     mut w: W,
     state: Arc<State>,
 ) -> Result<()> {
-    loop {
-        let mut line = Vec::new();
-        loop {
-            let Ok(b) = r.read_u8().await else {
-                return Ok(());
-            };
-            if b == b'\n' {
-                break;
-            }
-            ensure!(line.len() < 96, "Invalid request");
-            line.push(b);
-        }
+    let mut reader = tokio::io::BufReader::with_capacity(256, r);
+    let mut line = Vec::with_capacity(97);
+    while wire::command(&mut reader, &mut line).await? {
         let cmd = std::str::from_utf8(&line)?;
         let response = match timeout(Duration::from_secs(25), state.handle(cmd)).await {
             Ok(Ok(data)) => data,
             Ok(Err(e)) => json!({"error":e.to_string()}),
             Err(_) => json!({"error":"Request timeout"}),
         };
-        let raw = serde_json::to_vec(&response)?;
-        ensure!(raw.len() <= LIMIT, "Response too large");
-        w.write_u32_le(raw.len() as u32).await?;
-        w.write_all(&raw).await?;
-        w.flush().await?;
+        wire::reply(&mut w, &response, LIMIT).await?;
     }
+    Ok(())
 }
 pub async fn session() -> Result<()> {
     stream(tokio::io::stdin(), tokio::io::stdout(), State::new()).await

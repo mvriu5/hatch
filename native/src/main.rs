@@ -17,6 +17,8 @@ mod logger;
 mod projects;
 mod service;
 mod watch;
+#[path = "../../src/wire.rs"]
+mod wire;
 
 const TOOLS: &str = "/opt/hatch/tools-2.4.4";
 const CTR: &str = "/run/containerd/containerd.sock";

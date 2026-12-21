@@ -22,3 +22,32 @@ fn validate_full_id() {
         assert!(!full_id(&bad));
     }
 }
+
+// Leave ambiguous ID prefixes and oversized commands to nerdctl.
+pub fn routable_name(value: &str) -> bool {
+    value.len() <= 78
+        && value
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && !value.bytes().all(|c| c.is_ascii_hexdigit())
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+}
+#[test]
+fn names_are_unambiguous() {
+    assert!(routable_name("stack_db-1.local"));
+    assert!(routable_name(&"w".repeat(78)));
+    for bad in [
+        "",
+        "abc",
+        "--help",
+        "../web",
+        "a\nb",
+        "web 2",
+        &"w".repeat(79),
+    ] {
+        assert!(!routable_name(bad))
+    }
+}

@@ -71,14 +71,10 @@ async fn process(
     session: Arc<Mutex<Option<Session>>>,
     stop: tokio::sync::mpsc::Sender<()>,
 ) -> Result<()> {
-    let mut buf = Vec::new();
-    loop {
-        let byte = pipe.read_u8().await?;
-        if byte == b'\n' {
-            break;
-        }
-        ensure!(buf.len() < 96, "Request too long");
-        buf.push(byte);
+    let mut buf = Vec::with_capacity(97);
+    let mut reader = tokio::io::BufReader::with_capacity(97, &mut pipe);
+    if !wire::command(&mut reader, &mut buf).await? {
+        return Ok(());
     }
     let cmd = std::str::from_utf8(&buf)?;
     let result = if cmd == "shutdown" {
@@ -89,10 +85,7 @@ async fn process(
             Err(e) => json!({"error":e.to_string()}),
         }
     };
-    let raw = serde_json::to_vec(&result)?;
-    ensure!(raw.len() <= LIMIT, "Response too large");
-    pipe.write_u32_le(raw.len() as u32).await?;
-    pipe.write_all(&raw).await?;
+    wire::reply(&mut pipe, &result, LIMIT).await?;
     // Wait for the client to consume the reply before dropping the pipe.
     let _ = timeout(Duration::from_secs(2), pipe.read_u8()).await;
     if cmd == "shutdown" {
@@ -153,7 +146,16 @@ pub async fn try_start(key: &str) -> Result<bool> {
     let Ok(stream) = connect() else {
         return Ok(false);
     };
-    let reply = exchange(stream, &format!("native-start {key}")).await?;
+    let by_name = identity::routable_name(key);
+    let op = if by_name {
+        "native-start-name"
+    } else {
+        "native-start"
+    };
+    let reply = exchange(stream, &format!("{op} {key}")).await?;
+    if by_name && reply["unsupported"] == true {
+        return Ok(false);
+    }
     ensure!(reply["started"] == key, "Unexpected native start reply");
     println!("{key}");
     Ok(true)
@@ -197,6 +199,7 @@ mod tests {
         for op in [
             "native-kill abc",
             "native-start abc",
+            "native-start-name web",
             "start abc",
             "stop",
             "shutdown",
