@@ -1,0 +1,10 @@
+/target/
+*.exe
+*.pdb
+*.log
+*.csv
+.env
+.env.*
+.vscode/
+.idea/
+Thumbs.db

@@ -1,0 +1,18 @@
+[package]
+name = "hatch"
+version = "0.3.0"
+edition = "2024"
+description = "A Windows container service for Docker Engine and containerd in Ubuntu on WSL 2"
+repository = "https://github.com/mvriu5/hatch"
+publish = false
+
+[dependencies]
+anyhow = "1"
+serde_json = "1"
+tokio = { version = "1", features = ["io-util","net","process","rt","macros","time","signal","sync"] }
+windows-sys = {version="0.61", features=["Win32_Foundation","Win32_Security_Authorization","Win32_System_Threading","Win32_System_Memory"]}
+hyper = {version="1",features=["client","http1","http2"]}
+hyper-util = {version="0.1",features=["tokio"]}
+http-body-util = "0.1"
+
+prost = "0.14"

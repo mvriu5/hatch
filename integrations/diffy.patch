@@ -1,0 +1,141 @@
+diff --git a/desktop/src/native/docker.rs b/desktop/src/native/docker.rs
+index 32fe685..d7f5d01 100644
+--- a/desktop/src/native/docker.rs
++++ b/desktop/src/native/docker.rs
+@@ -228,8 +228,24 @@ impl Board {
+         #[cfg(windows)]
+         if crate::config_root().is_some_and(|dir| dir.join("docker-ubuntu").is_file()) {
+             self.docker.engine = Engine::Ubuntu;
+-            cx.background_spawn(async { Engine::Ubuntu.keep_ubuntu_running() })
+-                .detach();
++            cx.background_spawn(async {
++                use std::os::windows::process::CommandExt;
++                // Optional companion shipped beside this build. Never search PATH.
++                if let Ok(exe) = std::env::current_exe() {
++                    let worker = exe.with_file_name("hatch.exe");
++                    if worker.is_file() {
++                        let _ = std::process::Command::new(worker)
++                            .arg("daemon")
++                            .creation_flags(0x08000000)
++                            .stdin(std::process::Stdio::null())
++                            .stdout(std::process::Stdio::null())
++                            .stderr(std::process::Stdio::null())
++                            .spawn();
++                    }
++                }
++                Engine::Ubuntu.keep_ubuntu_running()
++            })
++            .detach();
+         }
+         let executor = cx.background_executor().clone();
+         cx.spawn(async move |this, cx| {
+diff --git a/desktop/src/native/docker/engine.rs b/desktop/src/native/docker/engine.rs
+index 75b1f76..1e29233 100644
+--- a/desktop/src/native/docker/engine.rs
++++ b/desktop/src/native/docker/engine.rs
+@@ -297,8 +297,22 @@ impl Engine {
+         match tab {
+             Tab::Containers => {
+                 let format = r#"{{json .}}	{{json (.Label "com.docker.compose.project")}}	{{json (.Label "com.docker.compose.project.working_dir")}}	{{json (.Label "com.docker.compose.service")}}"#;
+-                let raw = engine.run(&["ps", "-a", "--no-trunc", "--format", format], 15)?;
+-                data.items = containers(&raw)?;
++                #[cfg(windows)]
++                let direct = if engine == Self::Ubuntu {
++                    daemon_inventory()
++                } else {
++                    None
++                };
++                #[cfg(not(windows))]
++                let direct: Option<Vec<V>> = None;
++                data.items = match direct {
++                    Some(items) => items,
++                    None => {
++                        let raw =
++                            engine.run(&["ps", "-a", "--no-trunc", "--format", format], 15)?;
++                        containers(&raw)?
++                    }
++                };
+                 if data.items.iter().any(running) {
+                     data.capacity = cached
+                         .filter(|(source, c)| {
+@@ -633,3 +647,80 @@ fn collect_mounts(data: &mut Snapshot, raw: &str) {
+         }
+     }
+ }
++
++#[cfg(windows)]
++fn daemon_inventory() -> Option<Vec<V>> {
++    use std::io::Write;
++    use std::os::windows::fs::OpenOptionsExt;
++    use std::sync::atomic::{AtomicBool, Ordering};
++    static BUSY: AtomicBool = AtomicBool::new(false);
++    // Never block the refresh loop on an unresponsive local service.
++    if BUSY.swap(true, Ordering::AcqRel) {
++        return None;
++    }
++    let (send, recv) = std::sync::mpsc::sync_channel(1);
++    std::thread::spawn(move || {
++        let result = (|| {
++            let mut pipe = std::fs::OpenOptions::new()
++                .read(true)
++                .write(true)
++                .security_qos_flags(0x0010_0000) // SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS
++                .open(r"\\.\pipe\wsl-inventory-v1")
++                .ok()?;
++            pipe.write_all(b"inventory\n").ok()?;
++            let mut size = [0; 4];
++            pipe.read_exact(&mut size).ok()?;
++            let n = u32::from_le_bytes(size) as usize;
++            if !(1..=16 * 1024 * 1024).contains(&n) {
++                return None;
++            }
++            let mut bytes = vec![0; n];
++            pipe.read_exact(&mut bytes).ok()?;
++            let response: V = serde_json::from_slice(&bytes).ok()?;
++            if response["version"] != 1 || response["source"] != "Ubuntu" {
++                return None;
++            }
++            let items = response["items"].as_array()?;
++            if !items.iter().all(|v| {
++                valid_id(text(v, "ID"))
++                    && text(v, "ID").len() == 64
++                    && [
++                        "Names", "State", "Image", "Status", "Ports", "Project", "Folder",
++                        "Service",
++                    ]
++                    .iter()
++                    .all(|k| v[*k].is_string())
++            }) {
++                return None;
++            }
++            Some(items.clone())
++        })();
++        BUSY.store(false, Ordering::Release);
++        let _ = send.send(result);
++    });
++    recv.recv_timeout(Duration::from_millis(1200))
++        .ok()
++        .flatten()
++}
++
++#[cfg(all(test, windows))]
++#[test]
++#[ignore = "requires the Ubuntu inventory service"]
++fn daemon_matches_ubuntu() {
++    let items = daemon_inventory().expect("service unavailable");
++    let raw = Engine::Ubuntu
++        .run(&["ps", "-a", "--no-trunc", "--format", "{{json .}}"], 15)
++        .unwrap();
++    let mut expected = rows(&raw).unwrap();
++    let mut actual = items;
++    for list in [&mut expected, &mut actual] {
++        list.sort_by_key(|v| text(v, "ID").to_owned());
++    }
++    assert_eq!(actual.len(), expected.len());
++    for (a, b) in actual.iter().zip(&expected) {
++        for key in ["ID", "Names", "State", "Image"] {
++            assert_eq!(a[key], b[key]);
++        }
++        assert!(a["Command"].is_null() && a["Labels"].is_null());
++    }
++}
