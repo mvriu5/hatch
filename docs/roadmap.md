@@ -4,7 +4,7 @@ The preview is split into a native containerd namespace and a compatibility path
 
 | Area | Available in this preview | Remaining work |
 | --- | --- | --- |
-| Runtime | Rust worker, gRPC task queries, event invalidation, direct pause and resume, nerdctl lifecycle and limits | Lower true start latency, rootless deployment, fault and load testing |
+| Runtime | Rust worker, gRPC task queries, event invalidation, direct pause and resume, resident worker for single-ID starts, nerdctl lifecycle and limits | Lower true start latency, rootless deployment, fault and load testing |
 | Storage | OCI images, named volumes, tar snapshots and offline clones | Consistent live database snapshots, incremental backup, disk usage and retention controls |
 | Networking | CNI networks, loopback proxy, automatic port selection, idle pause and wake | Managed DNS, local HTTPS, authenticated sharing, multi-service routing |
 | Builds | BuildKit, Compose, per-service rebuild and file watcher | Full compatibility matrix, Windows bind mount optimization, dependency-aware scheduling |

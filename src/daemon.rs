@@ -129,9 +129,37 @@ pub async fn serve() -> Result<()> {
 pub async fn client(args: &[String]) -> Result<()> {
     let cmd = args.join(" ");
     ensure!(!cmd.contains(['\r', '\n']), "Invalid command");
-    let mut stream = ClientOptions::new()
+    let response = exchange(connect()?, &cmd).await?;
+    if cmd == "running" {
+        for key in response["ids"].as_array().context("Missing IDs")? {
+            println!("{}", key.as_str().context("Missing ID")?);
+        }
+    } else {
+        println!("{response}")
+    }
+    Ok(())
+}
+
+type Pipe = tokio::net::windows::named_pipe::NamedPipeClient;
+fn connect() -> std::io::Result<Pipe> {
+    ClientOptions::new()
         .security_qos_flags(0x00100000)
-        .open(NAME)?;
+        .open(NAME)
+}
+
+// Fall back only before sending any bytes. A disconnected reply may mean
+// the operation succeeded, so the caller must never replay it.
+pub async fn try_start(key: &str) -> Result<bool> {
+    let Ok(stream) = connect() else {
+        return Ok(false);
+    };
+    let reply = exchange(stream, &format!("native-start {key}")).await?;
+    ensure!(reply["started"] == key, "Unexpected native start reply");
+    println!("{key}");
+    Ok(true)
+}
+
+async fn exchange(mut stream: Pipe, cmd: &str) -> Result<Value> {
     let response = timeout(Duration::from_secs(40), async {
         stream.write_all(format!("{cmd}\n").as_bytes()).await?;
         let len = stream.read_u32_le().await? as usize;
@@ -144,14 +172,7 @@ pub async fn client(args: &[String]) -> Result<()> {
     if let Some(e) = response["error"].as_str() {
         bail!("{e}")
     }
-    if cmd == "running" {
-        for key in response["ids"].as_array().context("Missing IDs")? {
-            println!("{}", key.as_str().context("Missing ID")?);
-        }
-    } else {
-        println!("{response}")
-    }
-    Ok(())
+    Ok(response)
 }
 
 #[cfg(test)]
@@ -159,7 +180,13 @@ mod tests {
     use super::*;
     #[test]
     fn never_replay_mutations() {
-        for op in ["start abc", "stop", "shutdown", "anything"] {
+        for op in [
+            "native-start abc",
+            "start abc",
+            "stop",
+            "shutdown",
+            "anything",
+        ] {
             assert!(!read_only(op));
         }
         for op in ["inventory", "tasks", "running", "native"] {

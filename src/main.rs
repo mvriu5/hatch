@@ -33,7 +33,38 @@ fn linux() -> Command {
     c.args(["-d", "Ubuntu", "-u", "root"]);
     c
 }
+fn single_start(args: &[String]) -> Option<&str> {
+    let args = match args {
+        [prefix, rest @ ..] if prefix == "container" => rest,
+        other => other,
+    };
+    match args {
+        [op, key] if op == "start" && identity::full_id(key) => Some(key),
+        _ => None,
+    }
+}
+
+#[test]
+fn select_native_start() {
+    let key = "a".repeat(64);
+    for prefix in ["start", "container start"] {
+        let args = format!("{prefix} {key}")
+            .split_whitespace()
+            .map(String::from)
+            .collect::<Vec<_>>();
+        assert_eq!(single_start(&args), Some(key.as_str()));
+    }
+    assert!(single_start(&["start".into(), "abc".into()]).is_none());
+    assert!(single_start(&["start".into(), key.clone(), key.clone()]).is_none());
+    assert!(single_start(&["restart".into(), key]).is_none());
+}
+
 async fn native(args: &[String]) -> Result<()> {
+    if let Some(key) = single_start(args)
+        && daemon::try_start(key).await?
+    {
+        return Ok(());
+    }
     let code = linux().args(["--exec", LINUX]).args(args).status().await?;
     ensure!(code.success(), "Native command failed ({code})");
     Ok(())

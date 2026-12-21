@@ -16,6 +16,12 @@ The script checks the repository digest and architecture, rotates the order ever
 
 Commit [the samples](benchmarks.json) and [the SVG](images/benchmarks.svg) together. CI checks that the image matches the samples. Measurements run on the Windows test machine, never on a shared CI runner.
 
+## Native start path
+
+The Windows CLI routes a single full container ID through the resident worker for both `hatch native start ID` and `hatch native container start ID`. Names, multiple IDs and commands with flags keep the direct WSL path. If the pipe cannot be opened, the CLI can still launch WSL. After sending a request it never retries a start. Check `hatch native ps -a` after an ambiguous failure. Restart the daemon after upgrading both binaries.
+
+On the same Windows machine the median native start dropped from [303.77 ms](https://github.com/mvriu5/hatch/blob/868e900/docs/benchmarks.json) to 211.41 ms in the first nine-round comparison after this change. Both runs include CLI launch. The worker still invokes nerdctl to preserve container lifecycle behavior.
+
 ## Measurements
 
 Local preview results, not performance guarantees. The Linux tests used a running Ubuntu distribution. The timings do not include booting Windows or WSL.

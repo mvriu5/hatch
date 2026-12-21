@@ -185,12 +185,25 @@ impl State {
             "metrics" => Ok(
                 json!({"requests":self.requests.load(Ordering::Relaxed),"hits":self.hits.load(Ordering::Relaxed),"revision":self.revision.load(Ordering::Relaxed)}),
             ),
+            _ if cmd.starts_with("native-start ") => {
+                let key = &cmd["native-start ".len()..];
+                ensure!(identity::full_id(key), "Expected full container ID");
+                let result = tokio::process::Command::from(nerd())
+                    .args(["start", key])
+                    .kill_on_drop(true)
+                    .output()
+                    .await?;
+                self.revision.fetch_add(1, Ordering::Release);
+                ensure!(
+                    result.status.success(),
+                    "Native start failed: {}",
+                    String::from_utf8_lossy(&result.stderr).trim()
+                );
+                Ok(json!({"started":key}))
+            }
             _ => {
                 let key = cmd.strip_prefix("start ").context("Unknown command")?;
-                ensure!(
-                    key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()),
-                    "Expected full container ID"
-                );
+                ensure!(identity::full_id(key), "Expected full container ID");
                 let obj = self
                     .docker("GET", &format!("/containers/{key}/json"))
                     .await?;
