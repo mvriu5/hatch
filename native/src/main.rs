@@ -10,6 +10,7 @@ use identity::id;
 mod dev;
 mod exited;
 mod fast;
+mod gateway;
 #[path = "../../src/inventory.rs"]
 mod inventory;
 mod isolated;
@@ -124,38 +125,6 @@ fn check(c: &mut Command) -> Result<()> {
     ensure!(s.success(), "Command failed: {s}");
     Ok(())
 }
-fn doctor() -> Result<()> {
-    let mut missing = 0;
-    for path in [
-        CTR,
-        "/usr/bin/runc",
-        &format!("{TOOLS}/bin/nerdctl"),
-        &format!("{TOOLS}/libexec/cni/bridge"),
-        &format!("{TOOLS}/bin/buildkitd"),
-    ] {
-        let present = Path::new(path).exists();
-        if !present {
-            missing += 1
-        }
-        println!("{} {path}", if present { "ok" } else { "missing" });
-    }
-    for path in [
-        "/var/run/docker.sock",
-        "/run/hatch-buildkit/buildkitd.sock",
-        "/run/hatch/api.sock",
-    ] {
-        println!(
-            "{} {path}",
-            if Path::new(path).exists() {
-                "available"
-            } else {
-                "optional, offline"
-            }
-        );
-    }
-    ensure!(missing == 0, "Missing {missing} requirements");
-    check(nerd().arg("version"))
-}
 fn main() -> Result<()> {
     if std::env::args_os().len() == 1 && std::env::var_os("CONTAINER_ID").is_some() {
         return logger::run();
@@ -198,6 +167,9 @@ async fn cli() -> Result<()> {
             }
         }
     }
+    if gateway::dispatch(&args).await? {
+        return Ok(());
+    }
     match op {
         "help" | "--help" => println!(
             "Hatch Linux | dev NAME IMAGE PORT [IDLE_SECONDS] | watch SERVICE DIRECTORY | doctor | daemon | query inventory|native|running|tasks|metrics | builder start|stop|status | backup VOLUME SNAPSHOT | restore SNAPSHOT NEW_VOLUME | clone VOLUME NEW_VOLUME | fork PROJECT | sleep PROJECT | wake PROJECT | rebuild SERVICE | run | ps | compose | build | network | volume | images | logs | stats | exec"
@@ -205,7 +177,6 @@ async fn cli() -> Result<()> {
         "create" if isolated::available(&args) => isolated::create(&args).await?,
         "dev" => dev::run(&args[1..]).await?,
         "watch" => watch::run(&args[1..]).await?,
-        "doctor" => doctor()?,
         "daemon" => service::daemon().await?,
         "session" => service::session().await?,
         "query" => service::query(&args[1..]).await?,
