@@ -11,7 +11,7 @@ Build images and run Linux containers from Windows with Docker Desktop closed. H
 | `hatch native ps -a` | Hatch's own containerd namespace | No |
 | `hatch ps` and `hatch client inventory` | Ubuntu Docker | Yes |
 
-Existing Docker containers stay in their original engine. Hatch supports common Docker workflows. Some Engine API and Compose features are still missing.
+Existing Docker containers stay in their original engine. Use `hatch serve` and `hatch docker compose up -d` for Docker API clients backed by Ubuntu Docker. Native projects use a separate namespace. See [parallel starts, event streams, Docker clients and migration](docs/compatibility.md).
 
 ## Windows benchmarks
 

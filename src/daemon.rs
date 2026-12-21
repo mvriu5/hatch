@@ -25,19 +25,21 @@ impl Session {
             _worker: child,
         };
         ensure!(
-            instance.request("ping").await?["ready"] == true,
+            serde_json::from_slice::<Value>(&instance.request("ping").await?[4..])?["ready"]
+                == true,
             "Linux worker unavailable"
         );
         Ok(instance)
     }
-    async fn request(&mut self, cmd: &str) -> Result<Value> {
+    async fn request(&mut self, cmd: &str) -> Result<Vec<u8>> {
         ensure!(!cmd.contains(['\r', '\n']), "Invalid request");
         self.input.write_all(format!("{cmd}\n").as_bytes()).await?;
         let size = self.output.read_u32_le().await? as usize;
         ensure!(size <= LIMIT, "Invalid response");
-        let mut raw = vec![0; size];
-        self.output.read_exact(&mut raw).await?;
-        Ok(serde_json::from_slice(&raw)?)
+        let mut raw = vec![0; size + 4];
+        raw[..4].copy_from_slice(&(size as u32).to_le_bytes());
+        self.output.read_exact(&mut raw[4..]).await?;
+        Ok(raw)
     }
 }
 
@@ -48,7 +50,7 @@ fn read_only(cmd: &str) -> bool {
         "ping" | "inventory" | "running" | "native" | "metrics" | "tasks"
     )
 }
-async fn request(session: &Mutex<Option<Session>>, cmd: &str) -> Result<Value> {
+async fn request(session: &Mutex<Option<Session>>, cmd: &str) -> Result<Vec<u8>> {
     let mut guard = session.lock().await;
     let mut active = match guard.take() {
         Some(s) => s,
@@ -77,15 +79,14 @@ async fn process(
         return Ok(());
     }
     let cmd = std::str::from_utf8(&buf)?;
-    let result = if cmd == "shutdown" {
-        json!({"stopped":true})
+    if cmd == "shutdown" {
+        wire::reply(&mut pipe, &json!({"stopped":true}), LIMIT).await?;
     } else {
         match request(&session, cmd).await {
-            Ok(v) => v,
-            Err(e) => json!({"error":e.to_string()}),
+            Ok(frame) => pipe.write_all(&frame).await?,
+            Err(e) => wire::reply(&mut pipe, &json!({"error":e.to_string()}), LIMIT).await?,
         }
-    };
-    wire::reply(&mut pipe, &result, LIMIT).await?;
+    }
     // Wait for the client to consume the reply before dropping the pipe.
     let _ = timeout(Duration::from_secs(2), pipe.read_u8()).await;
     if cmd == "shutdown" {

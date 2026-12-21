@@ -22,7 +22,7 @@ const LIMIT: usize = 16 * 1024 * 1024;
 type Tx = http1::SendRequest<Full<Bytes>>;
 #[derive(Default)]
 struct Cache {
-    entry: Option<(Instant, u64, Value)>,
+    entry: Option<(Instant, u64, Arc<Vec<u8>>)>,
 }
 #[derive(Default)]
 struct State {
@@ -30,6 +30,7 @@ struct State {
     grpc: Mutex<Option<Grpc>>,
     inventory: Mutex<Cache>,
     native: Mutex<Cache>,
+    task_cache: Mutex<Cache>,
     revision: Arc<AtomicU64>,
     hits: AtomicU64,
     requests: AtomicU64,
@@ -74,7 +75,7 @@ fn native_row(line: &str) -> Result<Value> {
 impl State {
     fn new() -> Arc<Self> {
         let state = Arc::new(Self::default());
-        tokio::spawn(events(state.revision.clone()));
+        tokio::spawn(events(state.revision.clone(), None));
         state
     }
     async fn docker(&self, method: &str, path: &str) -> Result<Value> {
@@ -134,7 +135,27 @@ impl State {
             }
         }
     }
-    async fn inventory(&self, native: bool) -> Result<Value> {
+    async fn snapshot(&self, cmd: &str) -> Result<Arc<Vec<u8>>> {
+        if cmd != "tasks" {
+            return self.inventory(cmd == "native").await;
+        }
+        let mut cache = self.task_cache.lock().await;
+        let generation = self.revision.load(Ordering::Acquire);
+        if let Some((time, g, value)) = &cache.entry
+            && *g == generation
+            && time.elapsed() < Duration::from_millis(100)
+        {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(value.clone());
+        }
+        let data = json!({"tasks":self.tasks("hatch").await?});
+        let mut bytes = Vec::new();
+        wire::reply(&mut bytes, &data, LIMIT).await?;
+        let frame = Arc::new(bytes);
+        cache.entry = Some((Instant::now(), generation, frame.clone()));
+        Ok(frame)
+    }
+    async fn inventory(&self, native: bool) -> Result<Arc<Vec<u8>>> {
         let mut cache = if native {
             self.native.lock().await
         } else {
@@ -170,12 +191,15 @@ impl State {
                 .collect::<Result<Vec<_>>>()?;
             json!({"version":1,"source":"Ubuntu","items":items})
         };
+        let mut bytes = Vec::new();
+        wire::reply(&mut bytes, &data, LIMIT).await?;
+        let data = Arc::new(bytes);
         cache.entry = Some((Instant::now(), generation, data.clone()));
         Ok(data)
     }
     async fn handle(&self, cmd: &str) -> Result<Value> {
         let result = self.once(cmd).await;
-        if result.is_err() && matches!(cmd, "tasks" | "running" | "inventory") {
+        if result.is_err() && cmd == "running" {
             // The backing daemon may have restarted with an existing transport.
             sleep(Duration::from_millis(25)).await;
             return self.once(cmd).await;
@@ -186,11 +210,11 @@ impl State {
         self.requests.fetch_add(1, Ordering::Relaxed);
         match cmd {
             "ping" => Ok(json!({"version":1,"ready":true})),
-            "inventory" | "native" => self.inventory(cmd == "native").await,
+
             "running" => Ok(
                 json!({"ids":self.tasks("moby").await?.iter().filter(|v|v["status"]==2).map(|v|v["id"].clone()).collect::<Vec<_>>()}),
             ),
-            "tasks" => Ok(json!({"tasks":self.tasks("hatch").await?})),
+
             "metrics" => Ok(
                 json!({"requests":self.requests.load(Ordering::Relaxed),"hits":self.hits.load(Ordering::Relaxed),"revision":self.revision.load(Ordering::Relaxed)}),
             ),
@@ -272,14 +296,24 @@ impl State {
     }
 }
 // A dropped event stream invalidates the cache. TTL also covers Docker-only renames.
-async fn events(revision: Arc<AtomicU64>) {
+async fn events(revision: Arc<AtomicU64>, notify: Option<Arc<tokio::sync::Notify>>) {
     loop {
         if let Ok(socket) = UnixStream::connect(CTR).await
             && let Ok(mut grpc) = Grpc::connect(socket).await
         {
-            let _ = grpc.subscribe(&revision).await;
+            let _ = grpc
+                .subscribe(|| {
+                    revision.fetch_add(1, Ordering::Release);
+                    if let Some(n) = &notify {
+                        n.notify_one();
+                    }
+                })
+                .await;
         }
         revision.fetch_add(1, Ordering::Release);
+        if let Some(n) = &notify {
+            n.notify_one();
+        }
         sleep(Duration::from_secs(2)).await;
     }
 }
@@ -292,6 +326,27 @@ async fn stream<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     let mut line = Vec::with_capacity(97);
     while wire::command(&mut reader, &mut line).await? {
         let cmd = std::str::from_utf8(&line)?;
+        if matches!(cmd, "inventory" | "native" | "tasks") {
+            state.requests.fetch_add(1, Ordering::Relaxed);
+            let data = timeout(Duration::from_secs(25), async {
+                let result = state.snapshot(cmd).await;
+                if result.is_err() && cmd != "native" {
+                    sleep(Duration::from_millis(25)).await;
+                    return state.snapshot(cmd).await;
+                }
+                result
+            })
+            .await;
+            match data {
+                Ok(Ok(frame)) => {
+                    w.write_all(&frame).await?;
+                    w.flush().await?;
+                }
+                Ok(Err(e)) => wire::reply(&mut w, &json!({"error":e.to_string()}), LIMIT).await?,
+                Err(_) => wire::reply(&mut w, &json!({"error":"Request timeout"}), LIMIT).await?,
+            }
+            continue;
+        }
         let response = match timeout(Duration::from_secs(25), state.handle(cmd)).await {
             Ok(Ok(data)) => data,
             Ok(Err(e)) => json!({"error":e.to_string()}),
@@ -351,6 +406,83 @@ pub async fn query(args: &[String]) -> Result<()> {
         anyhow::bail!("{err}")
     }
     println!("{data}");
+    Ok(())
+}
+
+pub async fn follow() -> Result<()> {
+    let state = State::default();
+    let changed = Arc::new(tokio::sync::Notify::new());
+    tokio::spawn(events(state.revision.clone(), Some(changed.clone())));
+    let mut last: Option<Arc<Vec<u8>>> = None;
+    let mut out = tokio::io::stdout();
+    loop {
+        let frame = state.inventory(true).await?;
+        if last.as_ref() != Some(&frame) {
+            out.write_all(&frame[4..]).await?;
+            out.write_all(b"\n").await?;
+            out.flush().await?;
+            last = Some(frame);
+        }
+        let _ = timeout(Duration::from_secs(30), changed.notified()).await;
+        sleep(Duration::from_millis(60)).await;
+    }
+}
+pub async fn parallel(args: &[String]) -> Result<()> {
+    ensure!(
+        args.len() >= 2 && !args[0].is_empty(),
+        "Expected PROJECT SERVICE [SERVICE ...]"
+    );
+    let state = Arc::new(State::default());
+    let snapshot: Value = serde_json::from_slice(&state.inventory(true).await?[4..])?;
+    let rows = snapshot["items"].as_array().context("Missing items")?;
+    let mut ids = std::collections::BTreeSet::new();
+    for name in &args[1..] {
+        let matches = rows
+            .iter()
+            .filter(|r| r["Project"] == args[0] && r["Service"] == *name)
+            .collect::<Vec<_>>();
+        ensure!(
+            !name.is_empty() && !matches.is_empty(),
+            "Missing service {name}"
+        );
+        for row in matches {
+            if row["State"] == "running" {
+                continue;
+            }
+            ensure!(
+                row["State"] == "created" || row["State"] == "exited",
+                "Cannot start {name}"
+            );
+            ids.insert(row["ID"].as_str().context("Missing ID")?.to_owned());
+        }
+    }
+    let mut jobs = tokio::task::JoinSet::new();
+    let mut failed = false;
+    let mut pending = ids.into_iter();
+    loop {
+        while !failed && jobs.len() < 4 {
+            let Some(id) = pending.next() else { break };
+            let s = state.clone();
+            jobs.spawn(async move {
+                let result = s.handle(&format!("native-start {id}")).await;
+                (id, result)
+            });
+        }
+        let Some(result) = jobs.join_next().await else {
+            break;
+        };
+        match result? {
+            (_, Ok(v)) => println!("{v}"),
+            (id, Err(e)) => {
+                failed = true;
+                eprintln!("{id}: {e}");
+            }
+        }
+    }
+    ensure!(
+        !failed,
+        "Partial start. Inspect the project before retrying."
+    );
     Ok(())
 }
 
