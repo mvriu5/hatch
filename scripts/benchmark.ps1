@@ -1,14 +1,20 @@
-param([switch]$CompareDesktop, [int]$Rounds=9)
+param([switch]$CompareDesktop, [ValidateRange(3,999)][int]$Rounds=9, [switch]$PublishResults)
 $ErrorActionPreference='Stop'
 $exe=Join-Path $PSScriptRoot '..\target\release\hatch.exe'
 $image='nginx:1.31.10-alpine-otel'
-$targets=@('Ubuntu','Rust','Daemon')
+if ($PublishResults -and !$CompareDesktop) { throw 'Include -CompareDesktop to refresh the chart' }
+$targets=@('Ubuntu','Native','Daemon')
 if ($CompareDesktop) { $targets=@('Desktop')+$targets }
 function Invoke-Backend($target,$params) {
     switch ($target) {
         Desktop {docker.exe --context desktop-linux @params}
         Ubuntu {wsl.exe -d Ubuntu --exec /usr/bin/docker -H unix:///var/run/docker.sock @params}
-        Rust {& $exe @params}
+        Native {
+            if (@($params)[0] -eq 'running') {
+                $reply = & $exe client tasks | ConvertFrom-Json
+                $reply.tasks | Where-Object status -eq 2 | ForEach-Object id
+            } else { & $exe native @params }
+        }
         Daemon {& $exe client @params}
     }
     if ($LASTEXITCODE) { throw "$target $params failed" }
@@ -18,8 +24,10 @@ $allocated=@{}
 $hash=$null
 try {
     foreach($target in $targets) {
-        $worker=if($target -eq 'Desktop'){'Desktop'}else{'Ubuntu'}
-        $digest=Invoke-Backend $worker @('image','inspect',$image,'--format','{{.Id}}')
+        $worker=if($target -ne 'Daemon'){$target}else{'Ubuntu'}
+        $info=Invoke-Backend $worker @('image','inspect',$image) | ConvertFrom-Json
+        $digest=$info[0].RepoDigests[0].Split('@')[-1]
+        if($digest -notmatch '^sha256:[a-f0-9]{64}$' -or $info[0].Architecture -ne 'amd64'){throw 'Unexpected image'}
         if($hash -and $hash -ne $digest){throw 'Image mismatch'}
         $hash=$digest
         $name='hatch-bench-'+[guid]::NewGuid().ToString('N')
@@ -32,7 +40,7 @@ try {
             $target=$targets[($r+$i)%$targets.Count]
             $entry=$allocated[$target]
             $id=$entry.id
-            $list=if ($target -in 'Rust','Daemon'){'running'}else{@('ps','-q','--no-trunc')}
+            $list=if ($target -in 'Native','Daemon'){'running'}else{@('ps','-q','--no-trunc')}
             $watch=[Diagnostics.Stopwatch]::StartNew()
             $null=Invoke-Backend $target @('start',$id)
             $start=$watch.Elapsed.TotalMilliseconds
@@ -51,3 +59,10 @@ try {
 }
 $rows | Format-Table
 $rows | Export-Csv -LiteralPath (Join-Path $PSScriptRoot "timings-$([DateTime]::Now.ToString('yyyyMMdd-HHmmss')).csv")
+
+
+if ($PublishResults) {
+    $report = @{date=Get-Date -Format yyyy-MM-dd; image=$image; digest=$hash; samples=$rows}
+    $report | ConvertTo-Json -Depth 4 | node (Join-Path $PSScriptRoot 'chart.mjs') --update
+    if ($LASTEXITCODE) { throw 'Chart refresh failed' }
+}

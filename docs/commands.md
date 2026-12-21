@@ -1,0 +1,91 @@
+# Command reference
+
+## Native commands
+
+Run `hatch native help` for the full command list. The native CLI delegates OCI execution and Compose operations to nerdctl. This is a preview of Docker-compatible workflows, not a full Docker Engine API implementation.
+
+| Command | What it does |
+| --- | --- |
+| `hatch native run -d --name web IMAGE` | Run an image in Hatch. Standard nerdctl flags include memory and CPU limits, restart policies, health checks and port mappings. |
+| `hatch native ps -a` | List native containers. Use the same prefix for start, stop, exec, logs, stats, inspect and rm. |
+| `hatch images`, `hatch pull IMAGE` | Manage native OCI images. Use `hatch native login` for a private registry. |
+| `hatch network create NAME` | Create a CNI network for native containers. |
+| `hatch volume create NAME` | Create local storage. |
+| `hatch backup VOLUME SNAPSHOT` | Archive a local Hatch volume. Stop writers first for a consistent copy. |
+| `hatch snapshots`, `hatch restore SNAPSHOT NEW_VOLUME` | List archives or restore to a new volume. |
+| `hatch clone VOLUME NEW_VOLUME` | Copy data into a separate local volume. |
+| `hatch builder start`, `hatch build -t TAG .` | Start a transient BuildKit service and build a Dockerfile. Use `hatch builder stop` when finished. |
+| `hatch compose up -d` | Start a Compose project in the current directory. |
+| `hatch fork PROJECT` | Start the current Compose file under another project name. Explicit volume names, bind mounts and fixed ports may still overlap. |
+| `hatch sleep PROJECT`, `hatch wake PROJECT` | Stop or start that Compose project. |
+| `hatch rebuild SERVICE`, `hatch native watch SERVICE DIRECTORY` | Rebuild a service once or poll a source directory for changes and batch rebuilds. |
+| `hatch doctor` | Check binary paths, optional sockets and runtime versions. |
+
+For Linux, use the static `hatch-linux` binary directly as root without the `native` prefix. For example, `/opt/hatch/hatch-linux ps -a` lists the same namespace. To run the optional Linux socket server, use `/opt/hatch/hatch-linux daemon`. Query it from another shell with `/opt/hatch/hatch-linux query tasks`. Windows starts its own worker over stdio.
+
+## Windows service
+
+~~~powershell
+Start-Process -FilePath $hatch -ArgumentList daemon -WindowStyle Hidden
+& $hatch client native
+& $hatch client tasks
+& $hatch client metrics
+& $hatch client shutdown
+~~~
+
+The background process can keep WSL awake. The Windows pipe `wsl-inventory-v1` only accepts local connections from the current Windows user. The Linux worker subscribes to containerd events and caches inventories for up to two seconds. Read requests can retry a failed connection. Writes are never replayed automatically.
+
+## Local SDK
+
+The [Node.js module](../sdk/hatch.mjs) reads Hatch over a local pipe or socket without spawning a CLI process. No npm packages are required. Run this from the repository root while the daemon is up.
+
+~~~js
+import { query } from "./sdk/hatch.mjs"
+console.table((await query("native")).items)
+~~~
+
+## Docker compatibility
+
+The following original Windows commands operate on **Ubuntu Docker**, independently of Diffy. They need a working Docker service in Ubuntu, the Linux Docker CLI and permission to use its Unix socket. `hatch client inventory` returns the compatibility inventory. Use `hatch client native` for Diffy's inventory.
+
+### Compatibility commands
+
+Run these with `hatch.exe` on your PATH or use the PowerShell variable from the quick start.
+
+| Command | Purpose |
+| --- | --- |
+| `hatch status` | Check the Ubuntu engine and report connection time. |
+| `hatch daemon` | Keep Docker and containerd connections open until shutdown. |
+| `hatch client inventory` | Return a JSON inventory of all Ubuntu Docker containers. |
+| `hatch client running` | List running task IDs through the daemon. |
+| `hatch client start ID` | Start a Hatch-managed container by its full 64-character ID. |
+| `hatch client shutdown` | Stop the background process. |
+| `hatch tasks` / `hatch running` | Query containerd directly for task details or running IDs. |
+| `hatch watch` | Refresh task details every two seconds until Ctrl+C. |
+| `hatch ps` | List Hatch-managed containers, including stopped ones. |
+| `hatch run NAME IMAGE [COMMAND ...]` | Create and start a restricted test container from a local image. |
+| `hatch start NAME` / `hatch stop NAME` / `hatch rm NAME` | Manage a container created by Hatch. Stop it before removal. |
+
+### Try a disposable container
+
+~~~powershell
+wsl -d Ubuntu --exec /usr/bin/docker -H unix:///var/run/docker.sock pull alpine:3.22
+& $hatch run hatch-demo alpine:3.22 sleep 60
+& $hatch ps
+& $hatch stop hatch-demo
+& $hatch rm hatch-demo
+~~~
+
+Hatch preserves the image entrypoint. The test container has no network, a read-only root filesystem, no Linux capabilities, and no new privileges. Volumes declared by the image can persist after removal. Management commands recognize the Hatch label and the original preview label. Labels are an ownership convention, not an access control mechanism.
+
+### Optional Windows Docker CLI bridge
+
+Run `hatch serve` in a separate terminal. With a Windows Docker CLI installed, use an explicit endpoint for each command.
+
+~~~powershell
+$pipe = 'npipe:////./pipe/hatch-ubuntu'
+docker -H $pipe ps -a
+docker -H $pipe compose ls
+~~~
+
+The bridge grants the current Windows user access to the **entire Ubuntu Docker API**, including containers created outside Hatch. Compose requires the Windows Compose plugin. Bind mounts must use paths the Ubuntu engine can resolve. Press Ctrl+C to close the bridge. Diffy does not need it.

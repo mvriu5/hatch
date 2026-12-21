@@ -1,0 +1,223 @@
+{
+  "digest": "sha256:3698aa4676418f0f576371ede2c2b04b18290db1c1d2e80c1af0173bfd129805",
+  "image": "nginx:1.31.10-alpine-otel",
+  "samples": [
+    {
+      "Backend": "Ubuntu",
+      "Round": 1,
+      "Start_ms": 263.13,
+      "RunningIDs_ms": 150.52
+    },
+    {
+      "Backend": "Native",
+      "Round": 1,
+      "Start_ms": 280.96,
+      "RunningIDs_ms": 21.04
+    },
+    {
+      "Backend": "Daemon",
+      "Round": 1,
+      "Start_ms": 150.03,
+      "RunningIDs_ms": 19.5
+    },
+    {
+      "Backend": "Desktop",
+      "Round": 1,
+      "Start_ms": 190.87,
+      "RunningIDs_ms": 88.05
+    },
+    {
+      "Backend": "Native",
+      "Round": 2,
+      "Start_ms": 296.83,
+      "RunningIDs_ms": 21.52
+    },
+    {
+      "Backend": "Daemon",
+      "Round": 2,
+      "Start_ms": 135.32,
+      "RunningIDs_ms": 18.04
+    },
+    {
+      "Backend": "Desktop",
+      "Round": 2,
+      "Start_ms": 180.96,
+      "RunningIDs_ms": 87.73
+    },
+    {
+      "Backend": "Ubuntu",
+      "Round": 2,
+      "Start_ms": 218.21,
+      "RunningIDs_ms": 145.92
+    },
+    {
+      "Backend": "Daemon",
+      "Round": 3,
+      "Start_ms": 135.59,
+      "RunningIDs_ms": 18.45
+    },
+    {
+      "Backend": "Desktop",
+      "Round": 3,
+      "Start_ms": 174.36,
+      "RunningIDs_ms": 85.78
+    },
+    {
+      "Backend": "Ubuntu",
+      "Round": 3,
+      "Start_ms": 265.08,
+      "RunningIDs_ms": 153.89
+    },
+    {
+      "Backend": "Native",
+      "Round": 3,
+      "Start_ms": 298.01,
+      "RunningIDs_ms": 19.51
+    },
+    {
+      "Backend": "Desktop",
+      "Round": 4,
+      "Start_ms": 188.04,
+      "RunningIDs_ms": 84.22
+    },
+    {
+      "Backend": "Ubuntu",
+      "Round": 4,
+      "Start_ms": 247.88,
+      "RunningIDs_ms": 172.62
+    },
+    {
+      "Backend": "Native",
+      "Round": 4,
+      "Start_ms": 303.77,
+      "RunningIDs_ms": 19.33
+    },
+    {
+      "Backend": "Daemon",
+      "Round": 4,
+      "Start_ms": 128.2,
+      "RunningIDs_ms": 19.18
+    },
+    {
+      "Backend": "Ubuntu",
+      "Round": 5,
+      "Start_ms": 236.87,
+      "RunningIDs_ms": 151.54
+    },
+    {
+      "Backend": "Native",
+      "Round": 5,
+      "Start_ms": 274.57,
+      "RunningIDs_ms": 19.35
+    },
+    {
+      "Backend": "Daemon",
+      "Round": 5,
+      "Start_ms": 151.93,
+      "RunningIDs_ms": 18.96
+    },
+    {
+      "Backend": "Desktop",
+      "Round": 5,
+      "Start_ms": 183.97,
+      "RunningIDs_ms": 85.75
+    },
+    {
+      "Backend": "Native",
+      "Round": 6,
+      "Start_ms": 324.41,
+      "RunningIDs_ms": 19.31
+    },
+    {
+      "Backend": "Daemon",
+      "Round": 6,
+      "Start_ms": 144.11,
+      "RunningIDs_ms": 18.16
+    },
+    {
+      "Backend": "Desktop",
+      "Round": 6,
+      "Start_ms": 185.03,
+      "RunningIDs_ms": 90.86
+    },
+    {
+      "Backend": "Ubuntu",
+      "Round": 6,
+      "Start_ms": 243.8,
+      "RunningIDs_ms": 151.15
+    },
+    {
+      "Backend": "Daemon",
+      "Round": 7,
+      "Start_ms": 129.96,
+      "RunningIDs_ms": 17.47
+    },
+    {
+      "Backend": "Desktop",
+      "Round": 7,
+      "Start_ms": 189.92,
+      "RunningIDs_ms": 82.91
+    },
+    {
+      "Backend": "Ubuntu",
+      "Round": 7,
+      "Start_ms": 243.91,
+      "RunningIDs_ms": 153.07
+    },
+    {
+      "Backend": "Native",
+      "Round": 7,
+      "Start_ms": 327.85,
+      "RunningIDs_ms": 19.72
+    },
+    {
+      "Backend": "Desktop",
+      "Round": 8,
+      "Start_ms": 185.83,
+      "RunningIDs_ms": 94.09
+    },
+    {
+      "Backend": "Ubuntu",
+      "Round": 8,
+      "Start_ms": 236.33,
+      "RunningIDs_ms": 149.58
+    },
+    {
+      "Backend": "Native",
+      "Round": 8,
+      "Start_ms": 310.05,
+      "RunningIDs_ms": 19.22
+    },
+    {
+      "Backend": "Daemon",
+      "Round": 8,
+      "Start_ms": 160.01,
+      "RunningIDs_ms": 18.54
+    },
+    {
+      "Backend": "Ubuntu",
+      "Round": 9,
+      "Start_ms": 231.34,
+      "RunningIDs_ms": 147.29
+    },
+    {
+      "Backend": "Native",
+      "Round": 9,
+      "Start_ms": 328,
+      "RunningIDs_ms": 19.75
+    },
+    {
+      "Backend": "Daemon",
+      "Round": 9,
+      "Start_ms": 144.35,
+      "RunningIDs_ms": 19.12
+    },
+    {
+      "Backend": "Desktop",
+      "Round": 9,
+      "Start_ms": 188.19,
+      "RunningIDs_ms": 85.95
+    }
+  ],
+  "date": "2026-12-21"
+}
