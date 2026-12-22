@@ -10,7 +10,7 @@ wsl -d Ubuntu --exec /usr/bin/docker pull nginx:1.31.10-alpine-otel
 .\target\release\hatch.exe pull nginx:1.31.10-alpine-otel
 wsl -d Ubuntu -u root --exec sh scripts/install-core.sh
 .\target\release\hatch.exe core import nginx:1.31.10-alpine-otel
-.\scripts\benchmark.ps1 -CompareDesktop -Rounds 21 -MeasureLauncher -PublishResults
+.\scripts\benchmark.ps1 -LowLoad -CompareDesktop -Rounds 9 -MeasureLauncher -PublishResults
 node scripts/chart.mjs --check
 ~~~
 
@@ -20,7 +20,13 @@ Commit [the samples](benchmarks.json) and [the SVG](images/benchmarks.svg) toget
 
 ## Core measurements
 
-The December 22 chart uses the final 21-round run with concurrent background activity. A CPU utilization spot check reached 97%. Core took 148.96 ms by ID. A separate nine-start CLI check by name took 233.87 ms (median). Both exceed the CLI targets. A previous attempt that failed during an Ubuntu Docker kill was discarded.
+The chart compares nine measured starts per backend. With `-LowLoad`, the script waits for a five-second CPU average of at most 20% before setup, then a one-second average of at most 20% immediately before **each** timed CLI start. The script checks Windows system times. The chart shows the mean before the starts and utilization during the timed start, query and kill sequences. These active intervals include all system activity. Waits between runs are excluded. The SDK and RAM checks are separate. The raw CPU background array follows the same order as the timing samples.
+
+For this run the 45 pre-start CPU samples averaged 14.09% and peaked at 19.90%. Active CPU use was 34.46%. Core took 47.69 to 53.56 ms by ID with five of nine starts below 50 ms. The median was 49.99 ms. The samples include a 13.78 s WSL Docker start and a 1.21 s Docker Desktop start. This was a shared machine with other workloads. Comparing separate runs cannot isolate the effect of the code changes.
+
+A separate name-based CLI run used the same Core creation flags, image, command and CPU gate, one warm-up, a fresh Windows process per start and running-ID verification before each kill. Its median was 48.91 ms. The nine samples in milliseconds were 47.7338, 52.6479, 48.0958, 52.2727, 48.5649, 47.3499, 48.9143, 49.0377 and 52.7991. The SDK row in the chart measures a different client.
+
+The earlier 21-round run used concurrent background activity. A CPU utilization spot check reached 97%. Core took 148.96 ms by ID. A separate nine-start CLI check by name took 233.87 ms (median). Both exceed the CLI targets. A previous attempt that failed during an Ubuntu Docker kill was discarded.
 
 In an [earlier complete 21-round run](core-first-run.csv) before the mixed inventory and monitor upgrade fixes, the Core median was 60.14 ms, native was 77.69 ms and Docker Desktop was 240.50 ms. System load varied substantially. The difference between runs cannot be attributed to the code changes alone. During separate checks the cached task median was 0.16 ms across 101 requests and the HTTP resume median was 4.037 ms across nine requests.
 

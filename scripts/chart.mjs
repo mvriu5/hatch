@@ -19,6 +19,11 @@ const series = Object.entries(names).map(([id,label])=>{
   assert(rows.length === n && rows.every((r,i)=>r.Round===i+1))
   return [label, median(rows,"Start_ms"), median(rows,"RunningIDs_ms")]
 })
+if (report.cpuPercent) {
+  const {rounds,average,background}=report.cpuPercent
+  if (background) assert(background.length===samples.length && background.every(x=>Number.isFinite(x)&&x>=0&&x<=20))
+  assert(rounds.length===n && [...rounds,average].every(x=>Number.isFinite(x)&&x>=0&&x<=100))
+}
 const max = Math.max(...series.flatMap(row=>row.slice(1)))
 const height=report.launcherMs ? 1142 : 1010
 const svg = [`<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="${height}" viewBox="0 0 1200 ${height}" role="img" aria-labelledby="title">
@@ -27,7 +32,7 @@ const svg = [`<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="${hei
 <g font-family="Consolas,monospace" fill="#a6b9b6" font-size="19">
 <path d="M60 36h14L60 63H46ZM82 36h14L82 63H68Z" fill="#79ffb4"/>
 <text x="112" y="57" letter-spacing="2" fill="#79ffb4">WINDOWS CLI</text>
-<text x="1150" y="57" text-anchor="end">${date}  /  MEDIAN OF ${n}  /  LOWER IS BETTER</text>
+<text x="1150" y="57" text-anchor="end">${date}  /  MEDIAN OF ${n}  /  ${report.cpuPercent ? `CPU ${report.cpuPercent.background ? (report.cpuPercent.background.reduce((a,b)=>a+b,0)/samples.length).toFixed(1)+"% BEFORE / " : ""}${report.cpuPercent.average.toFixed(1)}% ACTIVE` : "LOWER IS BETTER"}</text>
 <path stroke="#34403f" d="M48 88H1152M48 372H1152"/>
 <text x="48" y="132">BACKEND</text><text x="304" y="132">START CONTAINER (ms)</text><text x="748" y="132">LIST RUNNING IDs (ms)</text>`]
 series.forEach(([name,...values],i)=>{

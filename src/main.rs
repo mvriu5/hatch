@@ -74,20 +74,23 @@ fn select_native_start() {
     assert!(single_start(&["restart".into(), key]).is_none());
 }
 
-async fn native(args: &[String]) -> Result<()> {
+fn fast_native(args: &[String]) -> Result<bool> {
     if let Some(key) = single_start(args)
-        && daemon::try_start(key).await?
+        && daemon::try_start(key)?
     {
-        return Ok(());
+        return Ok(true);
     }
     let plain = args.strip_prefix(&["container".to_owned()]).unwrap_or(args);
     if let [op, key] = plain
         && op == "kill"
         && identity::full_id(key)
-        && daemon::try_kill(key).await?
+        && daemon::try_kill(key)?
     {
-        return Ok(());
+        return Ok(true);
     }
+    Ok(false)
+}
+async fn native(args: &[String]) -> Result<()> {
     let code = linux().args(["--exec", &LINUX]).args(args).status().await?;
     ensure!(code.success(), "Native command failed ({code})");
     Ok(())
@@ -264,6 +267,12 @@ fn main() -> Result<()> {
     {
         return Ok(());
     }
+    if let [prefix, rest @ ..] = args.as_slice()
+        && prefix == "native"
+        && fast_native(rest)?
+    {
+        return Ok(());
+    }
     cli(args)
 }
 #[tokio::main(flavor = "current_thread")]
@@ -301,7 +310,7 @@ async fn cli(args: Vec<String>) -> Result<()> {
                 "Gateway: hatch gateway | domains | sleep | wake | https | insights | doctor. See docs/gateway.md."
             );
             println!(
-                "hatch core load|import|create|start|ps|stop|rm | docker COMMAND | native help | dev NAME IMAGE PORT [IDLE_SECONDS] | doctor | compose | build | network | volume | daemon | client inventory|running|native|tasks|metrics|start ID|shutdown | status | tasks | watch | bench | running | ps | serve | run NAME IMAGE [COMMAND ...] | start NAME | stop NAME | rm NAME"
+                "hatch core load|import|create|start|ps|stop|rm|network|volume | docker COMMAND | native help | dev NAME IMAGE PORT [IDLE_SECONDS] | doctor | compose | build | network | volume | daemon | client inventory|running|native|tasks|metrics|start ID|shutdown | status | tasks | watch | bench | running | ps | serve | run NAME IMAGE [COMMAND ...] | start NAME | stop NAME | rm NAME"
             );
             return Ok(());
         }

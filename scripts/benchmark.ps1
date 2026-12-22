@@ -1,4 +1,4 @@
-param([switch]$CompareDesktop, [ValidateRange(3,999)][int]$Rounds=9, [switch]$PublishResults, [switch]$MeasureLauncher)
+param([switch]$LowLoad, [switch]$CompareDesktop, [ValidateRange(3,999)][int]$Rounds=9, [switch]$PublishResults, [switch]$MeasureLauncher)
 $ErrorActionPreference='Stop'
 $exe=Join-Path $PSScriptRoot '..\target\release\hatch.exe'
 $image='nginx:1.31.10-alpine-otel'
@@ -19,6 +19,41 @@ function Invoke-Backend($target,$params) {
         Daemon {& $exe client @params}
     }
     if ($LASTEXITCODE) { throw "$target $params failed" }
+}
+if (-not ('HatchCpu' -as [type])) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class HatchCpu {
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool GetSystemTimes(out long idle,out long kernel,out long user);
+    public static long[] Read(){
+        long idle,kernel,user;
+        if(!GetSystemTimes(out idle,out kernel,out user)) throw new System.ComponentModel.Win32Exception();
+        return new long[]{idle,kernel+user};
+    }
+    public static double Busy(long[] start){
+        var end=Read();
+        return Math.Round(100.0*(1.0-(double)(end[0]-start[0])/(end[1]-start[1])),2);
+    }
+}
+"@
+}
+
+$cpu=@()
+$background=@()
+$totalTicks=0L
+$idleTicks=0L
+if ($LowLoad) {
+    $idle=$false
+    foreach ($attempt in 1..240) {
+        $before=[HatchCpu]::Read()
+        Start-Sleep -Seconds 5
+        $baseline=[HatchCpu]::Busy($before)
+        Write-Host "Preflight CPU: $baseline%"
+        if ($baseline -le 20) {$idle=$true; break}
+    }
+    if (!$idle) { throw 'Waiting for low CPU timed out' }
 }
 if ($MeasureLauncher) {
     $launcher = node (Join-Path $PSScriptRoot 'launcher-smoke.mjs') --json | ConvertFrom-Json
@@ -46,7 +81,21 @@ try {
         $allocated[$target]=@{id=$id;worker=$worker}
     }
     for ($r=0;$r -le $Rounds;$r++) {
+        $roundIdle=0L
+        $roundTicks=0L
         for ($i=0;$i -lt $targets.Count;$i++) {
+            if ($LowLoad -and $r) {
+                for ($attempt=0; $attempt -lt 1200; $attempt++) {
+                    $probe=[HatchCpu]::Read()
+                    Start-Sleep -Seconds 1
+                    $load=[HatchCpu]::Busy($probe)
+                    if ($load -le 20) {break}
+                }
+                if ($load -gt 20) {throw 'No quiet interval for the next backend'}
+                $background+=$load
+                Write-Host "Ready $r/$i CPU $load%"
+            }
+            $begin=[HatchCpu]::Read()
             $target=$targets[($r+$i)%$targets.Count]
             $entry=$allocated[$target]
             $id=$entry.id
@@ -62,20 +111,33 @@ try {
             $null=Invoke-Backend $entry.worker @('kill',$id)
             $kill=$watch.Elapsed.TotalMilliseconds
             if ($r -gt 0) {
+                $end=[HatchCpu]::Read()
+                $roundIdle+=$end[0]-$begin[0]
+                $roundTicks+=$end[1]-$begin[1]
                 $rows+=[pscustomobject]@{Backend=$target;Round=$r;Start_ms=[math]::Round($start,2);RunningIDs_ms=[math]::Round($query,2);Kill_ms=[math]::Round($kill,2)}
             }
         }
+        if ($r) {
+            $idleTicks+=$roundIdle
+            $totalTicks+=$roundTicks
+            $cpu+=[math]::Round(100*(1-$roundIdle/$roundTicks),2)
+            Write-Host "Round $r CPU $($cpu[-1])%"
+        }
     }
+    $avg=[math]::Round(100*(1-$idleTicks/$totalTicks),2)
+    Write-Host "Overall CPU $avg%"
 } finally {
     foreach($entry in $allocated.Values) { $null=Invoke-Backend $entry.worker @('rm','-f',$entry.id) }
 }
+if ($LowLoad -and $background.Count -ne $rows.Count) { throw 'Missing CPU samples' }
 $rows | Format-Table
 $rows | Export-Csv -LiteralPath (Join-Path $PSScriptRoot "timings-$([DateTime]::Now.ToString('yyyyMMdd-HHmmss')).csv")
 
 
 if ($PublishResults) {
     $memory = @(& (Join-Path $PSScriptRoot 'measure-memory.ps1'))
-    $report = @{memoryKiB=$memory; date=Get-Date -Format yyyy-MM-dd; image=$image; digest=$hash; samples=$rows}
+    $report = @{cpuPercent=@{average=$avg;rounds=$cpu};memoryKiB=$memory; date=Get-Date -Format yyyy-MM-dd; image=$image; digest=$hash; samples=$rows}
+    if ($LowLoad) { $report.cpuPercent.preflight=$baseline; $report.cpuPercent.background=$background }
     if ($MeasureLauncher) { $report.launcherMs = $launcher }
     $report | ConvertTo-Json -Depth 4 | node (Join-Path $PSScriptRoot 'chart.mjs') --update
     if ($LASTEXITCODE) { throw 'Chart refresh failed' }

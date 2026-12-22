@@ -12,6 +12,8 @@ use std::{
 mod cli;
 #[path = "core_image.rs"]
 mod image;
+#[path = "core_resources.rs"]
+mod resources;
 pub use cli::{dispatch, run};
 const ROOT: &str = "/var/lib/hatch/core";
 const BASE: &str = "/var/lib/hatch/core/containers";
@@ -201,6 +203,7 @@ fn start(id: &str, dir: &Path) -> Result<()> {
     mkdir(Path::new(LIVE))?;
     let prev = state(dir)?;
     ensure!(prev["Running"] != true, "Already running");
+    resources::prepare(dir)?;
     let old = runstate(id)?;
     if !old.is_null() {
         ensure!(old["status"] == "stopped", "Task still active");
@@ -241,21 +244,27 @@ fn start(id: &str, dir: &Path) -> Result<()> {
         .process_group(0)
         .spawn()?;
     let begin = Instant::now();
-    while !pidfile.exists() && begin.elapsed() < Duration::from_secs(5) {
-        if failed.exists() || child.try_wait()?.is_some() {
-            break;
+    // crun publishes the PID near the end of setup. Do not accept an empty
+    // file or pay a full millisecond tick after the init process is ready.
+    let pid = loop {
+        if let Ok(raw) = fs::read_to_string(&pidfile)
+            && let Ok(n) = raw.trim().parse::<u32>()
+            && n > 1
+        {
+            break Some(n);
         }
-        sleep()
-    }
+        if begin.elapsed() >= Duration::from_secs(5)
+            || failed.exists()
+            || child.try_wait()?.is_some()
+        {
+            break None;
+        }
+        std::thread::sleep(Duration::from_micros(250));
+    };
     std::thread::spawn(move || {
         let _ = child.wait();
     });
-    ensure!(
-        pidfile.exists(),
-        "Core launch failed. See hatch core logs {id}"
-    );
-    let pid = fs::read_to_string(&pidfile)?.trim().parse::<u32>()?;
-    ensure!(pid > 1, "Missing init process");
+    let pid = pid.with_context(|| format!("Core launch failed. See hatch core logs {id}"))?;
     write(
         &dir.join("state"),
         &json!({"Status":"running","Running":true,"Pid":pid,"StartedAt":time,"Token":token,"ExitCode":0}),

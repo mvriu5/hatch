@@ -1,0 +1,279 @@
+//! Named resources for trusted Core workloads. Changes are serialized by catalog().
+use super::*;
+
+const VOLUME: &str = "volume";
+const NETWORK: &str = "network";
+
+fn base(kind: &str) -> PathBuf {
+    Path::new(ROOT).join(format!("{kind}s"))
+}
+fn valid(name: &str) -> bool {
+    name.starts_with("core-") && identity::routable_name(name)
+}
+fn resource(kind: &str, name: &str) -> Result<PathBuf> {
+    ensure!(valid(name), "Use a resource name starting with core-");
+    Ok(base(kind).join(name))
+}
+fn ip(args: &[&str]) -> Result<()> {
+    check(Command::new("/usr/sbin/ip").args(args))
+}
+fn net_id(dir: &Path) -> Result<String> {
+    let id = fs::read_to_string(dir.join("id"))?;
+    ensure!(identity::full_id(&id), "Invalid network identity");
+    Ok(format!("hatch-{id}"))
+}
+fn net_path(id: &str) -> PathBuf {
+    Path::new("/run/netns").join(id)
+}
+fn ensure_network(dir: &Path) -> Result<PathBuf> {
+    let id = net_id(dir)?;
+    let path = net_path(&id);
+    if !path.try_exists()? {
+        ip(&["netns", "add", &id])?;
+        if let Err(e) = ip(&["-n", &id, "link", "set", "lo", "up"]) {
+            let _ = ip(&["netns", "delete", &id]);
+            return Err(e);
+        }
+    }
+    Ok(path)
+}
+pub fn prepare(dir: &Path) -> Result<()> {
+    // Named namespaces disappear at WSL shutdown. Only named networks need a lock.
+    if dir.join("network").try_exists()? {
+        let name = fs::read_to_string(dir.join("network"))?;
+        let _lock = catalog()?;
+        ensure_network(&resource(NETWORK, &name)?)?;
+    }
+    Ok(())
+}
+pub fn mounts(meta: &Value) -> &[Value] {
+    meta["Mounts"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+fn references(kind: &str, name: &str) -> Result<Vec<String>> {
+    let mut refs = vec![];
+    for d in dirs(BASE)? {
+        let m = read(&d.join("meta"))?;
+        if (kind == NETWORK && m["NetworkMode"] == name)
+            || (kind == VOLUME && mounts(&m).iter().any(|v| v["Name"] == name))
+        {
+            refs.push(m["id"].as_str().context("Invalid container")?.to_string());
+        }
+    }
+    Ok(refs)
+}
+fn names(kind: &str) -> Result<Vec<String>> {
+    let mut out = vec![];
+    if base(kind).try_exists()? {
+        for entry in fs::read_dir(base(kind))? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if valid(&name) && entry.file_type()?.is_dir() {
+                out.push(name)
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+fn info(kind: &str, name: &str) -> Result<Value> {
+    let dir = resource(kind, name)?;
+    ensure!(dir.is_dir(), "Unknown Core {kind} {name}");
+    let refs = references(kind, name)?;
+    Ok(if kind == NETWORK {
+        json!({"Name":name,"Id":net_id(&dir)?,"Driver":"hatch-loopback","Internal":true,"Containers":refs})
+    } else {
+        let usage = Command::new("/usr/bin/du")
+            .args(["--summarize", "--one-file-system", "--block-size=1", "--"])
+            .arg(dir.join("data"))
+            .output()?;
+        let size = if usage.status.success() {
+            let count = std::str::from_utf8(&usage.stdout)?
+                .split_whitespace()
+                .next()
+                .context("Missing volume usage")?
+                .parse::<u64>()?;
+            format!("{count}B")
+        } else {
+            "N/A".to_owned()
+        };
+        json!({"Name":name,"Size":size,"Driver":"hatch-core","Mountpoint":dir.join("data"),"Scope":"local","Links":refs.len().to_string(),"Containers":refs})
+    })
+}
+pub fn run(kind: &str, args: &[String]) -> Result<()> {
+    let _lock = catalog()?;
+    mkdir(&base(kind))?;
+    match args {
+        [op] if op == "ls" => {
+            for name in names(kind)? {
+                println!("{name}")
+            }
+        }
+        [op, name] if op == "inspect" => println!("{}", json!([info(kind, name)?])),
+        [op, name] if op == "create" => {
+            let dest = resource(kind, name)?;
+            ensure!(!dest.try_exists()?, "Resource already exists");
+            let stage = Stage::new(base(kind).to_str().unwrap())?;
+            if kind == NETWORK {
+                fs::write(stage.0.join("id"), random_id()?)?;
+            } else {
+                fs::create_dir(stage.0.join("data"))?;
+            }
+            fs::rename(&stage.0, &dest)?;
+            println!("{name}");
+        }
+        [op, name] if op == "rm" => {
+            let dir = resource(kind, name)?;
+            ensure!(references(kind, name)?.is_empty(), "Resource in use");
+            if kind == NETWORK {
+                let id = net_id(&dir)?;
+                if net_path(&id).try_exists()? {
+                    ip(&["netns", "delete", &id])?
+                }
+            }
+            let trash = Stage(base(kind).join(format!(".removed-{}", random_id()?)));
+            fs::rename(dir, &trash.0)?;
+            fs::remove_dir_all(&trash.0)?;
+            println!("{name}");
+        }
+        _ => anyhow::bail!("Expected create NAME | inspect NAME | ls | rm NAME"),
+    }
+    Ok(())
+}
+fn target(root: &Path, dest: &str) -> Result<()> {
+    let mut path = root.to_path_buf();
+    let tail = dest
+        .strip_prefix('/')
+        .context("Absolute volume destination required")?;
+    ensure!(
+        !matches!(
+            tail.split('/').next(),
+            Some("proc" | "sys" | "dev" | "run" | "etc" | "bin" | "sbin" | "lib" | "lib64" | "usr")
+        ),
+        "Protected destination"
+    );
+    for part in tail.split('/') {
+        ensure!(
+            !matches!(part, "" | "." | "..")
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+            "Invalid volume destination"
+        );
+        path.push(part);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => ensure!(meta.is_dir(), "Destination must be a real directory"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&path)?,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+pub fn attach(stage: &Path, spec: &mut Value, net: &str, vols: &[&str]) -> Result<Vec<Value>> {
+    let mut result: Vec<Value> = vec![];
+    for v in vols {
+        let mut parts = v.split(':');
+        let name = parts.next().unwrap();
+        let dest = parts.next().context("Use NAME:/destination[:ro]")?;
+        let mode = parts.next().unwrap_or("rw");
+        ensure!(
+            matches!(mode, "ro" | "rw") && parts.next().is_none(),
+            "Expected ro or rw"
+        );
+        let src = resource(VOLUME, name)?.join("data");
+        ensure!(src.is_dir(), "Create the named volume first");
+        for m in &result {
+            let prev = Path::new(m["Destination"].as_str().unwrap());
+            ensure!(
+                !prev.starts_with(dest) && !Path::new(dest).starts_with(prev),
+                "Overlapping mounts"
+            );
+        }
+        target(&stage.join("rootfs"), dest)?;
+        spec["mounts"].as_array_mut().context("Missing mounts")?.push(json!({"destination":dest,"type":"bind","source":src,"options":["bind","nosuid","nodev","noexec",mode]}));
+        result.push(json!({"Type":"volume","Name":name,"Source":src,"Destination":dest,"Driver":"hatch-core","Mode":mode,"RW":mode=="rw"}));
+    }
+    if net != "none" {
+        let path = ensure_network(&resource(NETWORK, net)?)?;
+        let ns = spec["linux"]["namespaces"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|v| v["type"] == "network")
+            .context("Missing network namespace")?;
+        ns["path"] = json!(path);
+        fs::write(stage.join("network"), net)?;
+    }
+    Ok(result)
+}
+pub fn inventory(args: &[String]) -> Result<bool> {
+    if args == ["system", "df", "-v", "--format", "{{json .}}"] && !names(VOLUME)?.is_empty() {
+        let mut df = if Path::new(CTR).exists() {
+            let output = nerd().args(args).output()?;
+            ensure!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            serde_json::from_slice(&output.stdout)?
+        } else {
+            json!({"Volumes":[]})
+        };
+        if df["Volumes"].is_null() {
+            df["Volumes"] = json!([])
+        }
+        let list = df["Volumes"]
+            .as_array_mut()
+            .context("Invalid volume list")?;
+        for n in names(VOLUME)? {
+            if !list.iter().any(|v| v["Name"] == n) {
+                list.push(info(VOLUME, &n)?);
+            }
+        }
+        println!("{df}");
+        return Ok(true);
+    }
+    if let [kind, op, keys @ ..] = args
+        && matches!(kind.as_str(), NETWORK | VOLUME)
+        && op == "rm"
+    {
+        for n in keys {
+            if valid(n) && resource(kind, n)?.is_dir() {
+                anyhow::bail!("Use hatch core {kind} rm {n} for Core resources")
+            }
+        }
+    }
+    if let [kind, op, n] = args
+        && matches!(kind.as_str(), NETWORK | VOLUME)
+        && op == "inspect"
+        && valid(n)
+        && resource(kind, n)?.is_dir()
+    {
+        run(kind, &args[1..])?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn check_paths() {
+        for v in ["../x", "core-../x", "/tmp", "core-a:b"] {
+            assert!(!valid(v))
+        }
+        for d in [
+            "/proc",
+            "/sys/fs",
+            "/dev/null",
+            "/../x",
+            "/",
+            "relative",
+            "/etc/passwd",
+        ] {
+            assert!(target(Path::new("/"), d).is_err())
+        }
+    }
+}
