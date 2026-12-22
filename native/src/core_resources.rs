@@ -10,7 +10,7 @@ fn base(kind: &str) -> PathBuf {
     Path::new(ROOT).join(format!("{kind}s"))
 }
 fn valid(name: &str) -> bool {
-    name.starts_with("core-") && identity::routable_name(name)
+    (standalone() || name.starts_with("core-")) && identity::routable_name(name)
 }
 fn resource(kind: &str, name: &str) -> Result<PathBuf> {
     ensure!(valid(name), "Use a resource name starting with core-");
@@ -130,10 +130,20 @@ pub fn run(kind: &str, args: &[String]) -> Result<()> {
             fs::rename(&stage.0, dest)?;
             println!("{name}");
         }
-        [op] if op == "ls" => {
+        [op] | [op, _] if op == "ls" && (args.len() == 1 || args[1] == "-q") => {
             for name in names(kind)? {
                 println!("{name}")
             }
+        }
+        [op, flag, fmt, name] if op == "inspect" && flag == "--format" && kind == VOLUME => {
+            let data = info(kind, name)?;
+            println!(
+                "{}",
+                fmt.replace("{{.Name}}", name).replace(
+                    "{{.Mountpoint}}",
+                    data["Mountpoint"].as_str().unwrap_or_default()
+                )
+            );
         }
         [op, name] if op == "inspect" => println!("{}", json!([info(kind, name)?])),
         [op, name] if op == "create" => {
@@ -283,7 +293,8 @@ pub fn inventory(args: &[String]) -> Result<bool> {
         println!("{df}");
         return Ok(true);
     }
-    if let [kind, op, keys @ ..] = args
+    if !standalone()
+        && let [kind, op, keys @ ..] = args
         && matches!(kind.as_str(), NETWORK | VOLUME)
         && op == "rm"
     {

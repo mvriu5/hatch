@@ -312,7 +312,7 @@ pub fn create_for(args: &[String], project: Option<(&str, &str, &Path)>) -> Resu
     let default_name = format!("core-{}", &id[..12]);
     let name = name.unwrap_or(&default_name);
     ensure!(
-        identity::routable_name(name) && name.starts_with("core-"),
+        identity::routable_name(name) && (standalone() || name.starts_with("core-")),
         "Use a name starting with core-"
     );
     ensure!(

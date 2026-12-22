@@ -10,13 +10,47 @@ use tokio::{
     task::JoinSet,
     time::{sleep, timeout},
 };
-struct Container(String);
-impl Drop for Container {
+struct Legacy(String);
+impl Drop for Legacy {
     fn drop(&mut self) {
         let _ = nerd()
             .args(["rm", "-f", &self.0])
             .stdout(std::process::Stdio::null())
             .status();
+    }
+}
+enum Instance {
+    Core(Container),
+    Existing(Legacy, grpc::Grpc),
+}
+impl Instance {
+    async fn pause(&self, paused: bool) -> Result<()> {
+        match self {
+            Self::Core(c) => core::mutate(
+                if paused { "pause" } else { "unpause" },
+                c.id.as_deref().context("Missing container")?,
+            ),
+            Self::Existing(c, client) => {
+                timeout(
+                    Duration::from_secs(3),
+                    client.clone().pause_dev(&c.0, paused),
+                )
+                .await??;
+                Ok(())
+            }
+        }
+    }
+}
+struct Container {
+    network: String,
+    id: Option<String>,
+}
+impl Drop for Container {
+    fn drop(&mut self) {
+        if let Some(id) = &self.id {
+            let _ = core::mutate("force-rm", id);
+        }
+        let _ = core::run(&["network".into(), "rm".into(), self.network.clone()]);
     }
 }
 fn name(s: &str) -> bool {
@@ -57,58 +91,95 @@ pub async fn run(a: &[String]) -> Result<()> {
     let public = listener.local_addr()?.port();
     let mut term = signal(SignalKind::terminate())?;
     let mut ints = signal(SignalKind::interrupt())?;
-    let mut launch = nerd();
-    if isolated::crun_available() {
-        launch.args([
-            "--cgroup-manager=cgroupfs",
-            "run",
-            "--runtime",
-            isolated::CRUN,
-        ]);
+    let (instance, target) = if compat_available() {
+        let mut launch = nerd();
+        if isolated::crun_available() {
+            launch.args([
+                "--cgroup-manager=cgroupfs",
+                "run",
+                "--runtime",
+                isolated::CRUN,
+            ]);
+        } else {
+            launch.arg("run");
+        }
+        let out = launch
+            .args([
+                "--pull=never",
+                "--name",
+                &format!("hatch-dev-{n}"),
+                "-d",
+                "-p",
+                &format!("127.0.0.1::{port}"),
+                image,
+            ])
+            .output()?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let id = String::from_utf8(out.stdout)?.trim().to_string();
+        ensure!(
+            id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Missing container ID"
+        );
+        let c = Legacy(id);
+        let out = nerd().args(["port", &c.0, &port.to_string()]).output()?;
+        let target = String::from_utf8(out.stdout)?
+            .trim()
+            .parse::<SocketAddr>()?;
+        ensure!(
+            out.status.success() && target.ip().is_loopback(),
+            "Expected a loopback port"
+        );
+
+        (
+            Instance::Existing(
+                c,
+                grpc::Grpc::connect(UnixStream::connect(CTR).await?).await?,
+            ),
+            target,
+        )
     } else {
-        launch.arg("run");
-    }
-    let out = launch
-        .args([
-            "--pull=never",
-            "--name",
-            &format!("hatch-dev-{n}"),
-            "-d",
-            "-p",
-            &format!("127.0.0.1::{port}"),
+        let network = format!("core-dev-{}-{n}", std::process::id());
+        let endpoint = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let target = endpoint.local_addr()?;
+        core::run(&[
+            "network".into(),
+            "create".into(),
+            "--driver".into(),
+            "outbound".into(),
+            network.clone(),
+        ])?;
+        let mut c = Container { network, id: None };
+        let id = core::dev_create(
             image,
-        ])
-        .output()?;
-    ensure!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let id = String::from_utf8(out.stdout)?.trim().to_string();
-    ensure!(
-        id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
-        "Missing container ID"
-    );
-    let c = Container(id);
-    let out = nerd().args(["port", &c.0, &port.to_string()]).output()?;
-    let target = String::from_utf8(out.stdout)?
-        .trim()
-        .parse::<SocketAddr>()?;
-    ensure!(
-        out.status.success() && target.ip().is_loopback(),
-        "Expected a loopback port"
-    );
+            &[
+                "--name".into(),
+                format!("core-dev-{n}"),
+                "--network".into(),
+                c.network.clone(),
+                "-p".into(),
+                format!("{}:{port}", target.port()),
+                image.clone(),
+            ],
+        )?;
+        c.id = Some(id.clone());
+        drop(endpoint);
+        core::mutate("start", &id)?;
+        (Instance::Core(c), target)
+    };
     println!("http://{n}.hatch.localhost:{public} (127.0.0.1:{public})");
     let mut connections = JoinSet::new();
     let mut paused = false;
-    let mut grpc = grpc::Grpc::connect(UnixStream::connect(CTR).await?).await?;
     loop {
         tokio::select! {
         _=ints.recv()=>break,
         _=term.recv()=>break,
         _=connections.join_next(),if !connections.is_empty()=>{},
         _=sleep(Duration::from_secs(idle)),if connections.is_empty() && !paused=>{
-        timeout(Duration::from_secs(3),grpc.pause_dev(&c.0,true)).await??;
+        instance.pause(true).await?;
         paused=true;
         eprintln!("idle: paused {n}");
         }
@@ -116,7 +187,7 @@ pub async fn run(a: &[String]) -> Result<()> {
         let(client,_)=pair?;
         if paused{
         let start=Instant::now();
-        timeout(Duration::from_secs(3),grpc.pause_dev(&c.0,false)).await??;
+        instance.pause(false).await?;
         paused=false;
         eprintln!("resumed {n} in {:?}",start.elapsed());
         }

@@ -343,13 +343,58 @@ pub fn dispatch(args: &[String], sub: &[String]) -> Result<bool> {
             | "logs" | "wait",
         ) => {
             supported(args)?;
-            action(sub, true)
+            action(sub, !standalone())
         }
         _ => Ok(false),
     }
 }
 pub fn run(args: &[String]) -> Result<()> {
     match args {
+        [op, flag] if op == "system" && flag == "df" => {
+            resources::inventory(&[
+                "system".into(),
+                "df".into(),
+                "-v".into(),
+                "--format".into(),
+                "{{json .}}".into(),
+            ])?;
+        }
+        [op, verb, sep, key] if op == "volume" && verb == "rm" && sep == "--" => {
+            resources::run(op, &[verb.clone(), key.clone()])?
+        }
+        [op, verb, sep, key] if op == "image" && verb == "rm" && sep == "--" => {
+            run(&["rmi".into(), key.clone()])?
+        }
+        [op, sep, key] if op == "pull" && sep == "--" => image::pull(key)?,
+        [op, flag, tag, sep, dir] if op == "build" && flag == "--tag" && sep == "--" => {
+            builder::build(tag, &compose::path_arg(dir)?)?
+        }
+        [op, flag, rest @ ..] if op == "run" && flag == "--rm" => once::run(rest)?,
+        [op, flag, tag, dir] if op == "build" && matches!(flag.as_str(), "-t" | "--tag") => {
+            builder::build(tag, &compose::path_arg(dir)?)?
+        }
+        [op, flag, rest @ ..] if op == "run" && matches!(flag.as_str(), "-d" | "--detach") => {
+            let id = image::create_for(rest, None)?;
+            if let Err(e) = mutate("start", &id) {
+                let _ = mutate("rm", &id);
+                return Err(e);
+            }
+            println!("{id}");
+        }
+        [op, key] if op == "port" => {
+            let id = resolve(key)?.context("Unknown container")?;
+            for p in read(&Path::new(BASE).join(id).join("meta"))?["Publish"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                println!("{}/tcp -> 127.0.0.1:{}", p[1], p[0]);
+            }
+        }
+        [op, rest @ ..] if matches!(op.as_str(), "backup" | "clone" | "restore" | "snapshots") => {
+            ensure!(rest.iter().all(|v| !v.starts_with('-')), "Invalid argument");
+            projects::core_run(args)?;
+        }
         [op, rest @ ..] if op == "compose" => compose::run(rest)?,
         [kind, rest @ ..] if matches!(kind.as_str(), "volume" | "network") => {
             resources::run(kind, rest)?
@@ -357,8 +402,45 @@ pub fn run(args: &[String]) -> Result<()> {
         [op, img] if op == "pull" => image::pull(img)?,
         [op, img] if op == "import" => image::import(img, None)?,
         [op, img, path, tag] if op == "load" => image::import(img, Some((path, tag)))?,
-        [op, verb, img] if op == "image" && verb == "inspect" => {
-            println!("{}", read(&image::find(img)?.join("image"))?["info"])
+        [op, verb, rest @ ..] if op == "image" && verb == "inspect" => {
+            let (key, format) = match rest {
+                [img] => (img, None),
+                [flag, fmt, img] if flag == "--format" => (img, Some(fmt)),
+                _ => anyhow::bail!("Expected image inspect [--format FORMAT] IMAGE"),
+            };
+            let mut found = None;
+            for dir in dirs(IMAGES)? {
+                let image = read(&dir.join("image"))?;
+                if image["ref"] == *key || image["info"][0]["Id"] == *key {
+                    found = Some((dir, image));
+                    break;
+                }
+            }
+            let (dir, image) = found.context("Unknown Core image")?;
+            if let Some(fmt) = format {
+                let info = &image["info"][0];
+                let size = Command::new("/usr/bin/du")
+                    .args(["-sb", "--"])
+                    .arg(dir.join("rootfs"))
+                    .output()?;
+                ensure!(size.status.success(), "Image size unavailable");
+                let size = String::from_utf8(size.stdout)?;
+                let display = fmt
+                    .replace(
+                        "{{.Created}}",
+                        info["Created"].as_str().unwrap_or("unknown"),
+                    )
+                    .replace("{{.Os}}", "linux")
+                    .replace("{{.Architecture}}", "amd64")
+                    .replace("{{json .RepoTags}}", &json!([image["ref"]]).to_string())
+                    .replace(
+                        "{{.Size}}",
+                        size.split_whitespace().next().context("Missing size")?,
+                    );
+                println!("{display}");
+            } else {
+                println!("{}", image["info"]);
+            }
         }
         [op, img] if op == "rmi" => {
             let _guard = catalog()?;

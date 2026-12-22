@@ -74,7 +74,13 @@ fn select_native_start() {
     assert!(single_start(&["restart".into(), key]).is_none());
 }
 
+pub(crate) fn standalone() -> bool {
+    std::env::var_os("HATCH_CORE_ONLY").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
 fn fast_native(args: &[String]) -> Result<bool> {
+    if standalone() {
+        return Ok(false);
+    }
     if let Some(key) = single_start(args)
         && daemon::try_start(key)?
     {
@@ -91,7 +97,12 @@ fn fast_native(args: &[String]) -> Result<bool> {
     Ok(false)
 }
 async fn native(args: &[String]) -> Result<()> {
-    let code = linux().args(["--exec", &LINUX]).args(args).status().await?;
+    let mut cmd = linux();
+    cmd.args(["--exec", &LINUX]);
+    if standalone() {
+        cmd.arg("--core-only");
+    }
+    let code = cmd.args(args).status().await?;
     ensure!(code.success(), "Native command failed ({code})");
     Ok(())
 }
@@ -279,15 +290,7 @@ fn main() -> Result<()> {
 async fn cli(args: Vec<String>) -> Result<()> {
     let op = args.first().map(String::as_str).unwrap_or("help");
     match (op, args.len()) {
-        ("core", _) => {
-            let status = linux()
-                .args(["--exec", &LINUX])
-                .args(&args)
-                .status()
-                .await?;
-            ensure!(status.success(), "Core command failed ({status})");
-            return Ok(());
-        }
+        ("core", _) => return native(&args).await,
         ("docker", _) => return docker::run(&args[1..]).await,
         ("native", _) => return native(&args[1..]).await,
         ("doctor", _) => return host::doctor(&args[1..]).await,
@@ -311,7 +314,7 @@ async fn cli(args: Vec<String>) -> Result<()> {
                 "Gateway: hatch gateway | domains | sleep | wake | https | insights | doctor. See docs/gateway.md."
             );
             println!(
-                "hatch core pull|load|import|create|start|ps|stop|rm|network|volume | docker COMMAND | native help | dev NAME IMAGE PORT [IDLE_SECONDS] | doctor | compose | build | network | volume | daemon [--core-only] | client inventory|running|native|tasks|metrics|start ID|shutdown | status | tasks | watch | bench | running | ps | serve | run NAME IMAGE [COMMAND ...] | start NAME | stop NAME | rm NAME"
+                "hatch core pull|load|import|build|create|run|start|ps|stop|rm|network|volume|compose|backup|clone|restore | docker COMMAND | native help | dev NAME IMAGE PORT [IDLE_SECONDS] | doctor | compose | build | network | volume | daemon [--core-only] | client inventory|running|native|tasks|metrics|start ID|shutdown | status | tasks | watch | bench | running | ps | serve | run NAME IMAGE [COMMAND ...] | start NAME | stop NAME | rm NAME"
             );
             return Ok(());
         }

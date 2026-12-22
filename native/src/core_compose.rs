@@ -48,6 +48,7 @@ struct Service {
     args: Vec<String>,
     deps: Vec<String>,
     image: String,
+    build: Option<PathBuf>,
 }
 struct Plan {
     name: String,
@@ -67,7 +68,8 @@ fn plan(raw: &str, project: Option<&str>, fallback: &str) -> Result<Plan> {
             "name", "version", "services", "volumes", "networks", "x-hatch",
         ],
     )?;
-    let name = project.or(root["name"].as_str()).unwrap_or(fallback);
+    let fallback = fallback.to_ascii_lowercase();
+    let name = project.or(root["name"].as_str()).unwrap_or(&fallback);
     key(name)?;
     let mut driver = "bridge";
     if !root["networks"].is_badvalue() {
@@ -109,6 +111,8 @@ fn plan(raw: &str, project: Option<&str>, fallback: &str) -> Result<Plan> {
             v,
             &[
                 "image",
+                "container_name",
+                "build",
                 "command",
                 "environment",
                 "depends_on",
@@ -121,12 +125,37 @@ fn plan(raw: &str, project: Option<&str>, fallback: &str) -> Result<Plan> {
                 "security_opt",
             ],
         )?;
-        let image = string(&v["image"]).context("Each service needs an image")?;
+        let build = if v["build"].is_badvalue() {
+            None
+        } else {
+            let context = if v["build"].as_hash().is_some() {
+                only(&v["build"], &["context"])?;
+                string(&v["build"]["context"])?
+            } else {
+                string(&v["build"])?
+            };
+            Some(path_arg(&context)?)
+        };
+        let image = if v["image"].is_badvalue() && build.is_some() {
+            format!("{name}-{svc}:latest")
+        } else {
+            string(&v["image"]).context("Each service needs an image or build")?
+        };
         ensure!(
             !image.is_empty() && !image.starts_with('-') && !image.contains(char::is_whitespace),
             "Invalid image"
         );
-        let mut args = vec!["--name".into(), format!("core-{name}-{svc}-1")];
+        let container = if v["container_name"].is_badvalue() {
+            format!("core-{name}-{svc}-1")
+        } else {
+            let n = string(&v["container_name"])?;
+            ensure!(
+                identity::routable_name(&n) && (standalone() || n.starts_with("core-")),
+                "Invalid Core container name"
+            );
+            n
+        };
+        let mut args = vec!["--name".into(), container];
         if !v["network_mode"].is_badvalue() {
             ensure!(
                 v["network_mode"].as_str() == Some("none") && v["ports"].is_badvalue(),
@@ -197,7 +226,15 @@ fn plan(raw: &str, project: Option<&str>, fallback: &str) -> Result<Plan> {
         } else {
             list(&v["depends_on"])?
         };
-        services.insert(svc, Service { args, deps, image });
+        services.insert(
+            svc,
+            Service {
+                args,
+                deps,
+                image,
+                build,
+            },
+        );
     }
     ensure!(
         !services.is_empty() && services.len() <= 128,
@@ -224,7 +261,7 @@ fn plan(raw: &str, project: Option<&str>, fallback: &str) -> Result<Plan> {
         driver: driver.into(),
     })
 }
-fn path_arg(raw: &str) -> Result<PathBuf> {
+pub(super) fn path_arg(raw: &str) -> Result<PathBuf> {
     if raw.as_bytes().get(1) == Some(&b':') {
         let out = Command::new("/usr/bin/wslpath")
             .args(["-a", raw])
@@ -236,10 +273,17 @@ fn path_arg(raw: &str) -> Result<PathBuf> {
 }
 fn source(args: &[String]) -> Result<(PathBuf, Option<&str>, usize)> {
     let mut file = None;
+    let mut directory = None;
     let mut project = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--project-directory" => {
+                directory = Some(
+                    path_arg(args.get(i + 1).context("Missing project directory")?)?
+                        .canonicalize()?,
+                )
+            }
             "-f" | "--file" => {
                 ensure!(file.is_none(), "Only one Compose file supported");
                 file = Some(path_arg(args.get(i + 1).context("Missing file")?)?)
@@ -268,7 +312,12 @@ fn source(args: &[String]) -> Result<(PathBuf, Option<&str>, usize)> {
         file.is_file() && fs::metadata(&file)?.len() <= 1024 * 1024,
         "Expected Compose file up to 1 MiB"
     );
-    Ok((file.canonicalize()?, project, i))
+    let file = file.canonicalize()?;
+    ensure!(
+        directory.is_none() || directory.as_deref() == file.parent(),
+        "Use the Compose file directory"
+    );
+    Ok((file, project, i))
 }
 pub fn opted_in(args: &[String]) -> bool {
     if !compat_available() {
@@ -283,7 +332,11 @@ fn apply(project: &Plan, folder: &Path, manifest: &Path, record: &mut Value) -> 
     let net = format!("core-{}-default", project.name);
     for service in project.services.values() {
         if image::find(&service.image).is_err() {
-            image::pull(&service.image)?
+            if let Some(path) = &service.build {
+                builder::build(&service.image, &folder.join(path))?
+            } else {
+                image::pull(&service.image)?
+            }
         }
     }
     for vol in &project.volumes {
@@ -514,6 +567,20 @@ mod tests {
         .unwrap();
         assert_eq!(p.order, ["db", "worker", "api"]);
         assert_eq!(p.layers[0], ["db", "worker"]);
+    }
+    #[test]
+    fn compose_build() {
+        let p = plan("services: {web: {build: {context: ./web}}}", None, "demo").unwrap();
+        assert_eq!(p.services["web"].image, "demo-web:latest");
+        assert_eq!(p.services["web"].build.as_deref(), Some(Path::new("./web")));
+        assert!(
+            plan(
+                "services: {web: {build: {context: ., args: {x: y}}}}",
+                None,
+                "demo"
+            )
+            .is_err()
+        );
     }
     #[test]
     fn invalid() {

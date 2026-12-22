@@ -8,12 +8,18 @@ use std::{
     process::Stdio,
     time::{Duration, Instant},
 };
+#[path = "core_build.rs"]
+mod builder;
 #[path = "core_cli.rs"]
 mod cli;
 #[path = "core_compose.rs"]
 pub mod compose;
+#[path = "core_device_cache.rs"]
+pub mod device_cache;
 #[path = "core_image.rs"]
 mod image;
+#[path = "core_once.rs"]
+mod once;
 #[path = "core_resources.rs"]
 mod resources;
 pub use cli::{dispatch, run};
@@ -21,6 +27,37 @@ const ROOT: &str = "/var/lib/hatch/core";
 const BASE: &str = "/var/lib/hatch/core/containers";
 const IMAGES: &str = "/var/lib/hatch/core/images";
 const LIVE: &str = "/run/hatch-core";
+pub fn dev_create(reference: &str, args: &[String]) -> Result<String> {
+    ensure!(
+        image::find(reference).is_ok(),
+        "Run hatch core pull IMAGE before starting a development service"
+    );
+    image::create_for(args, None)
+}
+pub fn restore_volume(name: &str, archive: &Path) -> Result<()> {
+    ensure!(
+        (standalone() || name.starts_with("core-")) && identity::routable_name(name),
+        "Use a Core volume name"
+    );
+    let _guard = catalog()?;
+    let base = Path::new(ROOT).join("volumes");
+    mkdir(&base)?;
+    let dest = base.join(name);
+    ensure!(!dest.try_exists()?, "Volume already exists");
+    let tmp = Stage::new(base.to_str().unwrap())?;
+    let data = tmp.0.join("data");
+    fs::create_dir(&data)?;
+    check(
+        Command::new("/usr/bin/tar")
+            .args(["--keep-old-files", "-C"])
+            .arg(data)
+            .arg("-xf")
+            .arg(archive),
+    )?;
+    fs::rename(&tmp.0, dest)?;
+    println!("{name}");
+    Ok(())
+}
 pub fn stamp() -> Option<std::time::SystemTime> {
     fs::metadata(BASE).ok()?.modified().ok()
 }
@@ -84,7 +121,7 @@ fn write(file: &Path, data: &Value) -> Result<()> {
         .create_new(true)
         .mode(0o600)
         .open(&tmp)?;
-    serde_json::to_writer(&mut f, data)?;
+    std::io::Write::write_all(&mut f, &serde_json::to_vec(data)?)?;
     fs::rename(tmp, file)?;
     if file.file_name().is_some_and(|n| n == "state") {
         File::open(BASE)?.set_modified(std::time::SystemTime::now())?;
@@ -95,7 +132,7 @@ pub fn resolve(key: &str) -> Result<Option<String>> {
     if identity::full_id(key) {
         return Ok(Path::new(BASE).join(key).is_dir().then(|| key.to_owned()));
     }
-    if !key.starts_with("core-") || !identity::routable_name(key) {
+    if (!standalone() && !key.starts_with("core-")) || !identity::routable_name(key) {
         return Ok(None);
     }
     for dir in dirs(BASE)? {
@@ -247,7 +284,11 @@ fn start(id: &str, dir: &Path) -> Result<()> {
         &json!({"Status":"starting","Running":false,"Pid":0,"StartedAt":time,"Token":token}),
     )?;
     // Keep the worker's exact binary even after an atomic upgrade replaces its path.
-    let mut child = Command::new("/proc/self/exe")
+    let mut monitor = Command::new("/proc/self/exe");
+    if !dir.join("network").try_exists()? {
+        device_cache::attach(&mut monitor);
+    }
+    let mut child = monitor
         .args(["core-monitor", id, &token])
         .current_dir(dir)
         .stdin(Stdio::null())

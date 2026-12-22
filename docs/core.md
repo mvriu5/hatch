@@ -1,10 +1,10 @@
 # Hatch Core
 
-Core is an opt-in Rust backend for isolated, read-only workloads. Hatch manages the image catalog, container filesystems, lifecycle, logs and exit state. It calls crun for OCI execution. Loading a local OCI image and running it require neither Docker Desktop nor containerd.
+Fresh installations use Hatch Core, a Rust backend for isolated workloads with read-only root filesystems. Hatch manages the image catalog, container filesystems, lifecycle, logs and exit state. It calls crun for OCI execution. Loading a local OCI image and running it require neither Docker Desktop nor containerd.
 
 ## Standalone installation
 
-On Windows x64 with Ubuntu amd64 in WSL 2, use the Rust MSVC toolchain, Git, PowerShell 7.3+, curl, iproute2 and Ubuntu package indexes. Run these commands in the repository. The installer sets up the Rust worker, crun, umoci and Skopeo without downloading nerdctl, CNI or the containerd shim. It leaves any installed compatibility backend in place.
+On Windows x64 with Ubuntu amd64 in WSL 2, use the Rust MSVC toolchain, Git, PowerShell 7.3+, curl, iproute2 and Ubuntu package indexes. Run these commands in the repository. The default installer sets up the Rust worker, crun, umoci and Skopeo without downloading nerdctl, CNI or the containerd shim. It leaves any installed compatibility backend in place.
 
 ```powershell
 rustup target add x86_64-unknown-linux-musl
@@ -16,7 +16,26 @@ $h = (Resolve-Path .\target\release\hatch.exe).Path
 
 Short image names resolve against Docker Hub. Use a fully qualified reference for other public registries. The pull uses Skopeo with anonymous access, verified HTTPS and Linux amd64 selection. It stores the converted OCI layout in a private temporary directory and imports the unpacked image under the supplied name. The recorded digest describes the OCI copy. Registry manifest conversion can change that digest. Use trusted images. Only the pull step needs registry access.
 
-For a dedicated inventory session run `hatch daemon --core-only` in the foreground with the regular daemon stopped. Check `hatch client metrics` for `coreOnly: true`. This worker skips containerd event subscriptions and lists only Core workloads on the native inventory and task endpoints. Docker requests and the compatibility gateway need the default daemon. Standalone CLI commands outside this pipe can still invoke other installed engines. Use the default daemon for mixed projects and the full desktop integration.
+For a dedicated inventory session run `hatch daemon --core-only` in the foreground with the regular daemon stopped. Check `hatch client metrics` for `coreOnly: true`. This worker skips containerd event subscriptions and lists only Core workloads on the native inventory and task endpoints. Docker requests and the compatibility gateway need the default daemon. On mixed installations, launch the daemon and Diffy with `HATCH_CORE_ONLY=1` in their environment to route native CLI operations and the inventory to Core together. Setting it in one shell does not change running processes. Clear the variable and restart both for the combined inventory. The Docker CLI bridge remains separate. Existing containers and volumes are never migrated implicitly.
+
+The standalone CLI supports detached `run -d` and synchronous, network-disabled `run --rm` jobs. Diffy can use these for file listings and TAR transfers. Only a single regular Windows archive file under `/mnt` can be staged at `/archive.tar`. Export requires an empty file. Core supports `backup VOLUME SNAPSHOT`, `clone VOLUME NEW_VOLUME` and `restore SNAPSHOT NEW_VOLUME`. Stop writers before copying. Use trusted local snapshots.
+
+Core development services must work with a read-only root and no capabilities. For example, the standard nginx configuration writes to `/var/cache/nginx` and fails in this mode. Existing mixed installations keep the original `dev` implementation. Use `-Legacy` on the installer only when you need the older containerd integration. Its dependencies include nerdctl. See the [migration limits](roadmap.md#legacy-compatibility).
+
+## Local builds
+
+Install `buildkitd` and `buildctl` under `/usr/bin`, `/usr/local/bin` or `/opt/hatch/buildkit/bin`. The existing compatibility bundle also provides both executables. They are optional and the Core installer does not fetch them.
+
+```powershell
+hatch core build -t demo:v1 .
+hatch core run -d --name core-demo demo:v1
+hatch core logs core-demo
+hatch core rm -f core-demo
+```
+
+Use a fresh tag and a local directory containing a Dockerfile. Hatch starts a temporary BuildKit OCI worker with crun, exports Linux amd64 to an OCI layout and imports the result directly. The worker and its temporary cache are removed after the build. BuildKit may use host networking during builds. Only use trusted build contexts and Dockerfiles. Runtime network policy applies to the resulting containers.
+
+Compose accepts a local `build: ./directory` or `build.context` and builds missing images. Existing tags are reused. Choose a new tag after edits. Custom Dockerfile paths, build arguments and automatic rebuilds remain outside this subset. Use `bash scripts/core-build.sh` as WSL root for a local scratch build and volume clone test.
 
 ## Adding Core to an existing installation
 
@@ -111,7 +130,7 @@ hatch core compose down
 
 Core pulls missing images anonymously. It starts up to four services at a time in dependency order. Dependencies wait for process start, without application readiness checks. Service names resolve through a generated hosts file. Repeating `up -d` reuses containers. Use `down` before applying changes to the file. This removes project containers and their bridge and preserves named volumes such as `core-demo-site`.
 
-Use `-f FILE` and `-p PROJECT` before the verb. Other verbs are `start`, `restart`, `stop` and `logs`. The preview accepts one file, a list-form command, environment values, named volumes, loopback TCP ports, memory limits and simple dependencies. Roots are read-only and capabilities are dropped. Builds, interpolation, profiles, custom networks and health-based dependencies require the compatibility backend. Project names must be unique. Keep the file available for lifecycle commands.
+Use `-f FILE` and `-p PROJECT` before the verb. Other verbs are `start`, `restart`, `stop` and `logs`. The preview accepts one file, a list-form command, environment values, named volumes, loopback TCP ports, memory limits and simple dependencies. Roots are read-only and capabilities are dropped. Advanced builds, interpolation, profiles, custom networks and health-based dependencies require the compatibility backend. Project names must be unique. Keep the file available for lifecycle commands.
 
 ## Outbound traffic
 

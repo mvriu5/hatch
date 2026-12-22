@@ -14,7 +14,7 @@ if [ ! -x "$base/crun-1.32" ]; then
     mv -T "$tmp_crun" "$base/crun-1.32"
     trap - EXIT
 fi
-if [ "${1:-}" = --core-only ]; then
+if [ "${1:-}" != --legacy ]; then
     test -x /usr/sbin/ip
     "$base/crun-1.32" --version
     exit 0

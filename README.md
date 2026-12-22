@@ -2,7 +2,7 @@
 
 # Hatch
 
-Build images and run Linux containers from Windows with Docker Desktop closed. Hatch connects a Windows CLI to a Rust worker in Ubuntu on WSL 2. Hatch Core manages isolated containers directly with crun. The compatibility backend uses containerd, nerdctl, CNI and BuildKit.
+Build images and run Linux containers from Windows with Docker Desktop closed. Hatch connects a Windows CLI to a Rust worker in Ubuntu on WSL 2. Hatch Core manages isolated containers directly with crun. New installations use Core. Existing installations can keep the legacy containerd backend.
 
 **Preview** · [Install](#quick-start) · [Benchmarks](#windows-benchmarks) · [CLI reference](docs/commands.md) · [Roadmap](docs/roadmap.md)
 
@@ -20,11 +20,11 @@ Run a supported multi-service project with `hatch core compose up -d`. Core sche
 
 ![Windows container starts, running ID queries, service memory and kill latency for Hatch, Docker Desktop and Docker in WSL 2](docs/images/benchmarks.svg)
 
-Each measured CLI start follows a one-second interval with at most 20% average system CPU use. The chart separates background load from CPU use during the test. See [the earlier comparison and test conditions](docs/performance.md#core-measurements) for context.
+**High-load comparison.** System CPU usage averaged 99.89% during the measured operations. The table covers nine rounds per backend on a busy Windows machine. The [earlier low-load run](docs/performance.md#earlier-measurements) used different conditions. Use this chart to compare backends within this run.
 
 Each round starts a stopped container with networking disabled, verifies its ID and kills it. Hatch releases the stopped task during shutdown. The chart includes that cost in the kill measurement. CLI times include Windows process launch and end when each command returns. Engines are warm. The separate Hatch SDK row measures a start from an already running client over the Windows named pipe. Application readiness and WSL boot are outside this test.
 
-**Hatch Core** uses Rust and crun for the full lifecycle of a pre-created, read-only container with networking disabled. **Hatch native** uses containerd in the Hatch namespace. **Hatch + Docker** uses the Hatch daemon with Ubuntu Docker. **Docker in WSL 2** invokes the Linux Docker CLI through wsl.exe. Docker Desktop uses its Windows CLI with the desktop-linux context.
+**Hatch Core** reuses crun’s device filter program inside a private mount namespace after warm-up. It uses Rust and crun for the full lifecycle of a pre-created, read-only container with networking disabled. **Hatch native** uses containerd in the Hatch namespace. **Hatch + Docker** uses the Hatch daemon with Ubuntu Docker. **Docker in WSL 2** invokes the Linux Docker CLI through wsl.exe. Docker Desktop uses its Windows CLI with the desktop-linux context.
 
 The memory chart shows Linux service RSS and Windows working sets separately after the test containers have been removed. The Core row counts the idle Hatch worker. The other rows include their respective containerd processes. The compatibility services can remain active alongside Core. Docker Desktop's Windows figure includes its UI. These figures exclude the VM and application workloads.
 
@@ -32,9 +32,11 @@ The memory chart shows Linux service RSS and Windows working sets separately aft
 
 ## Quick start
 
-For Core alone, follow the [standalone setup](docs/core.md#standalone-installation). Run `./scripts/build.ps1 -InstallUbuntu -CoreOnly` to skip the compatibility tooling. A Core-only daemon can manage the Rust catalog without a containerd socket.
+For the [default setup](docs/core.md#standalone-installation), run `./scripts/build.ps1 -InstallUbuntu`. Core runs without Docker Desktop, containerd or nerdctl. Local Dockerfile builds need the BuildKit executables. [Learn how to build an image](docs/core.md#local-builds).
 
-### Full installation
+Upgrades keep existing stores separate. Set `$env:HATCH_CORE_ONLY = '1'` before starting the daemon and its clients to use only Core on a mixed installation. Existing legacy projects stay on disk and are hidden in this mode.
+
+### Optional legacy installation
 
 This preview targets Windows x64 with PowerShell 7.3+, Rust stable (MSVC), Git, and a WSL 2 distribution named **Ubuntu** with systemd, curl, tar, iptables, containerd, ctr and runc. The current version was tested on Ubuntu 24.04 with containerd 2.4.3. The native runtime does not require Docker Desktop or Python.
 
@@ -42,7 +44,7 @@ This preview targets Windows x64 with PowerShell 7.3+, Rust stable (MSVC), Git, 
 git clone https://github.com/mvriu5/hatch.git
 cd hatch
 rustup target add x86_64-unknown-linux-musl
-.\scripts\build.ps1 -InstallUbuntu
+.\scripts\build.ps1 -InstallUbuntu -Legacy
 $hatch = (Resolve-Path .\target\release\hatch.exe).Path
 & $hatch doctor
 & $hatch native ps -a

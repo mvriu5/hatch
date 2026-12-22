@@ -13,27 +13,25 @@ fn valid(s: &str) -> Result<&str> {
     Ok(s)
 }
 fn volume(name: &str) -> Result<String> {
-    let output = nerd().args(["volume", "inspect", valid(name)?]).output()?;
-    ensure!(output.status.success(), "Volume not found");
-    let data: Value = serde_json::from_slice(&output.stdout)?;
-    let path = data[0]["Mountpoint"]
-        .as_str()
-        .context("Volume path missing")?;
-    let dir = fs::canonicalize(path)?;
+    let base = Path::new("/var/lib/hatch/nerdctl/1935db59/volumes/hatch");
+    let path = base.join(valid(name)?).join("_data");
+    let dir = fs::canonicalize(&path)?;
     ensure!(
-        dir.starts_with("/var/lib/hatch/nerdctl") && dir.ends_with("_data"),
+        dir == path && dir.is_dir(),
         "Only local Hatch volumes supported"
     );
     Ok(dir.to_str().context("Invalid volume path")?.into())
 }
 fn backup(name: &str, snap: &str) -> Result<()> {
-    let mount = volume(name)?;
+    save(&volume(name)?, snap)
+}
+fn save(mount: &str, snap: &str) -> Result<()> {
     let path = format!("{STORE}/{}.tar", valid(snap)?);
     let temp = format!("{path}.partial");
     let file = fs::File::create_new(&temp)?;
     let result = check(
         Command::new("/usr/bin/tar")
-            .args(["-C", &mount, "-cf", "-", "."])
+            .args(["-C", mount, "-cf", "-", "."])
             .stdout(file),
     );
     let complete = result.and_then(|_| Ok(fs::hard_link(&temp, &path)?));
@@ -60,6 +58,50 @@ fn restore(snap: &str, new: &str) -> Result<()> {
     );
     check(Command::new("/usr/bin/tar").args(["--keep-old-files", "-C", &dest, "-xf", &path]))
 }
+pub fn core_run(a: &[String]) -> Result<()> {
+    let args = a.iter().map(String::as_str).collect::<Vec<_>>();
+    if args.as_slice() == ["snapshots"] {
+        return run(a);
+    }
+    let source = |n: &str| -> Result<String> {
+        ensure!(
+            valid(n)?.starts_with("core-") || standalone(),
+            "Use a Core volume name"
+        );
+        let path = Path::new("/var/lib/hatch/core/volumes")
+            .join(n)
+            .join("data");
+        ensure!(
+            path.is_dir() && path.canonicalize()? == path,
+            "Invalid Core volume"
+        );
+        Ok(path.to_str().unwrap().to_string())
+    };
+    let load = |snap: &str, new: &str| -> Result<()> {
+        let path = format!("{STORE}/{}.tar", valid(snap)?);
+        ensure!(Path::new(&path).is_file(), "Snapshot missing");
+        core::restore_volume(new, Path::new(&path))
+    };
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(STORE)?;
+    match args.as_slice() {
+        ["backup", n, snap] => save(&source(n)?, snap),
+        ["restore", snap, n] => load(snap, n),
+        ["clone", n, new] => {
+            let snap = format!("core-clone-{}", std::process::id());
+            save(&source(n)?, &snap)?;
+            let result = load(&snap, new);
+            fs::remove_file(format!("{STORE}/{snap}.tar"))?;
+            result
+        }
+        _ => anyhow::bail!(
+            "Expected backup VOLUME SNAPSHOT | restore SNAPSHOT NEW_VOLUME | clone VOLUME NEW_VOLUME | snapshots"
+        ),
+    }
+}
 pub fn run(a: &[String]) -> Result<()> {
     let args = a.iter().map(String::as_str).collect::<Vec<_>>();
     if matches!(args[0], "backup" | "restore" | "snapshots" | "clone") {
@@ -67,6 +109,17 @@ pub fn run(a: &[String]) -> Result<()> {
         let mut perms = fs::metadata(STORE)?.permissions();
         std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o700);
         fs::set_permissions(STORE, perms)?;
+    }
+    if let [verb @ ("fork" | "sleep" | "wake"), project] = args.as_slice()
+        && core::compose::opted_in(&[])
+    {
+        let mut a = vec!["-p".into(), valid(project)?.into()];
+        match *verb {
+            "fork" => a.extend(["up".into(), "-d".into()]),
+            "sleep" => a.push("stop".into()),
+            _ => a.push("start".into()),
+        }
+        return core::compose::run(&a);
     }
     match args.as_slice() {
         ["builder", "start"] => check(
@@ -137,7 +190,21 @@ pub fn run(a: &[String]) -> Result<()> {
                 ])
                 .stdout(Stdio::piped())
                 .spawn()?;
-            let load = check(nerd().arg("load").stdin(export.stdout.take().unwrap()));
+            let load = check(
+                Command::new("/usr/bin/ctr")
+                    .args([
+                        "--address",
+                        CTR,
+                        "-n",
+                        "hatch",
+                        "images",
+                        "import",
+                        "--platform",
+                        "linux/amd64",
+                        "-",
+                    ])
+                    .stdin(export.stdout.take().unwrap()),
+            );
             ensure!(export.wait()?.success(), "Image export failed");
             load
         }

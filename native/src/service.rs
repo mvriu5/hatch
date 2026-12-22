@@ -37,45 +37,16 @@ struct State {
     hits: AtomicU64,
     requests: AtomicU64,
 }
-fn native_row(line: &str) -> Result<Value> {
-    let mut parts = line.split('\t');
-    let v: Value = serde_json::from_str(parts.next().context("Missing row")?)?;
-    let mut label = || {
-        parts
-            .next()
-            .and_then(|s| serde_json::from_str::<String>(s).ok())
-            .unwrap_or_default()
-    };
-    let (project, folder, service) = (label(), label(), label());
-    let status = v["Status"].as_str().unwrap_or("");
-    let state = if status.contains("Paused") {
-        "paused"
-    } else if status.starts_with("Up") {
-        "running"
-    } else if status.starts_with("Created") {
-        "created"
-    } else {
-        "exited"
-    };
-    let key = v["ID"].as_str().context("Missing ID")?;
-    ensure!(
-        key.len() == 64 && key.bytes().all(|c| c.is_ascii_hexdigit()),
-        "Bad ID"
-    );
-    let recovered = (state == "created")
-        .then(|| crate::exited::status(key))
-        .flatten();
-    let (state, status) = if let Some(saved) = &recovered {
-        ("exited", saved.as_str())
-    } else {
-        (state, status)
-    };
-    Ok(
-        json!({"ID":key,"Names":v["Names"],"Image":v["Image"],"State":state,"Status":status,"Ports":v["Ports"],"Project":project,"Folder":folder,"Service":service}),
-    )
-}
+#[path = "native_catalog.rs"]
+mod catalog;
 impl State {
     fn new() -> Arc<Self> {
+        if standalone() {
+            return Arc::new(Self {
+                core_only: true,
+                ..Self::default()
+            });
+        }
         let state = Arc::new(Self::default());
         tokio::spawn(events(state.revision.clone(), None));
         state
@@ -164,7 +135,7 @@ impl State {
             return Ok(value.clone());
         }
         let mut tasks = core::tasks()?;
-        if !self.core_only && compat_available() {
+        if !self.core_only && Path::new(CTR).exists() {
             tasks.extend(self.tasks("hatch").await?);
         }
         let data = json!({"tasks":tasks});
@@ -190,19 +161,15 @@ impl State {
         }
         let data = if native {
             let mut items = core::rows()?;
-            if !self.core_only && compat_available() {
-                let result = tokio::process::Command::from(nerd())
-                .args(["ps", "-a", "--no-trunc", "--format", r#"{{json .}}	{{json (.Label "com.docker.compose.project")}}	{{json (.Label "com.docker.compose.project.working_dir")}}	{{json (.Label "com.docker.compose.service")}}"#])
-                .kill_on_drop(true)
-                .output()
-                .await?;
-                ensure!(result.status.success(), "nerdctl ps failed");
-                items.extend(
-                    String::from_utf8(result.stdout)?
-                        .lines()
-                        .map(native_row)
-                        .collect::<Result<Vec<_>>>()?,
-                );
+            if !self.core_only && Path::new(CTR).exists() {
+                let rpc = self.connection().await?;
+                match catalog::rows(rpc).await {
+                    Ok(rows) => items.extend(rows),
+                    Err(_) => {
+                        *self.grpc.lock().await = None;
+                        items.extend(catalog::rows(self.connection().await?).await?);
+                    }
+                }
             }
             json!({"version":1,"source":"Hatch","items":items})
         } else {
@@ -420,6 +387,7 @@ async fn stream<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     Ok(())
 }
 pub async fn session(core_only: bool) -> Result<()> {
+    core::device_cache::init();
     let state = if core_only {
         Arc::new(State {
             core_only: true,
@@ -431,6 +399,7 @@ pub async fn session(core_only: bool) -> Result<()> {
     stream(tokio::io::stdin(), tokio::io::stdout(), state).await
 }
 pub async fn daemon() -> Result<()> {
+    core::device_cache::init();
     use std::os::unix::fs::DirBuilderExt;
     if !Path::new("/run/hatch").exists() {
         std::fs::DirBuilder::new()
@@ -503,7 +472,10 @@ pub async fn parallel(args: &[String]) -> Result<()> {
         args.len() >= 2 && !args[0].is_empty(),
         "Expected PROJECT SERVICE [SERVICE ...]"
     );
-    let state = Arc::new(State::default());
+    let state = Arc::new(State {
+        core_only: standalone(),
+        ..State::default()
+    });
     let snapshot: Value = serde_json::from_slice(&state.inventory(true).await?[4..])?;
     let rows = snapshot["items"].as_array().context("Missing items")?;
     let mut ids = std::collections::BTreeSet::new();
@@ -555,22 +527,4 @@ pub async fn parallel(args: &[String]) -> Result<()> {
         "Partial start. Inspect the project before retrying."
     );
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn native_fields() {
-        let line = format!(
-            "{}\t\"demo\"\t\"\"\t\"web\"",
-            json!({"ID":"b".repeat(64),"Status":"Up","Names":"a","Labels":"secret","Command":"private"})
-        );
-        let row = native_row(&line).unwrap();
-        assert_eq!(row["Project"], "demo");
-        assert_eq!(row["Service"], "web");
-        assert_eq!(row["State"], "running");
-        assert!(row.get("Labels").is_none() && row.get("Command").is_none());
-        assert!(native_row("{}").is_err());
-    }
 }

@@ -4,7 +4,17 @@
 
 See [Hatch Core](core.md) for independent OCI loading, isolated execution and the PowerShell module.
 
-## Native commands
+| Command | Action |
+| --- | --- |
+| `hatch core build -t demo:v1 .` | Build a local Dockerfile with a temporary BuildKit OCI worker. |
+| `hatch core run -d --name core-demo demo:v1` | Create and start a detached container from the local catalog. |
+| `hatch core run --rm busybox:1.37 echo ready` | Run a disposable job with networking disabled. |
+| `hatch core port core-demo` | Show loopback TCP mappings. |
+| `hatch core clone core-source core-destination` | Copy a named volume to a fresh volume. Stop writers first. |
+| `hatch core backup core-source snapshot1` | Create a local snapshot. |
+| `hatch core restore snapshot1 core-new` | Restore a trusted snapshot into a fresh volume. |
+
+## Native commands on legacy installations
 
 Run `hatch native help` for the full command list. The daemon handles eligible lifecycle requests through containerd. Existing compatibility projects use nerdctl. Use `hatch core compose up -d` for [Rust Compose](core.md#compose-in-rust) and `hatch core network create --driver outbound core-net` for outbound IPv4 TCP and DNS. This is a preview of Docker-compatible workflows, not a full Docker Engine API implementation.
 

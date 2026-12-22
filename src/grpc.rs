@@ -18,6 +18,8 @@ pub struct Task {
     pub pid: u32,
     #[prost(int32, tag = "4")]
     pub state: i32,
+    #[prost(uint32, tag = "9")]
+    pub exit_code: u32,
 }
 fn decode(data: &[u8]) -> Result<Tasks> {
     ensure!(data.len() >= 5 && data[0] == 0, "Invalid gRPC frame");

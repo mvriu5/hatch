@@ -30,8 +30,12 @@ const BUILDKIT: &str = "unix:///run/hatch-buildkit/buildkitd.sock";
 const BINPATH: &str =
     "/opt/hatch/tools-2.4.4/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
+static STANDALONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+fn standalone() -> bool {
+    *STANDALONE.get_or_init(|| !Path::new(TOOLS).join("bin/nerdctl").is_file())
+}
 fn compat_available() -> bool {
-    Path::new(CTR).exists() && Path::new(TOOLS).join("bin/nerdctl").is_file()
+    !standalone() && Path::new(CTR).exists()
 }
 fn nerd() -> Command {
     let mut c = Command::new(format!("{TOOLS}/bin/nerdctl"));
@@ -150,7 +154,14 @@ fn main() -> Result<()> {
 }
 #[tokio::main(flavor = "current_thread")]
 async fn cli() -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|v| v == "--core-only") {
+        args.remove(0);
+        let _ = STANDALONE.set(true);
+    }
+    if args.first().is_some_and(|v| v == "core-session") {
+        let _ = STANDALONE.set(true);
+    }
     let op = args.first().map(String::as_str).unwrap_or("help");
     let sub = if op == "container" {
         &args[1..]
@@ -159,6 +170,9 @@ async fn cli() -> Result<()> {
     };
     if op == "core" {
         return core::run(&args[1..]);
+    }
+    if op == "compose" && args.get(1).is_some_and(|v| v == "start-parallel") {
+        return service::parallel(&args[2..]).await;
     }
     if op == "compose" && core::compose::opted_in(&args[1..]) {
         return core::compose::run(&args[1..]);
@@ -169,11 +183,39 @@ async fn cli() -> Result<()> {
     if !compat_available()
         && matches!(
             op,
-            "pull" | "images" | "create" | "volume" | "network" | "rmi"
+            "pull"
+                | "images"
+                | "create"
+                | "volume"
+                | "network"
+                | "rmi"
+                | "run"
+                | "port"
+                | "build"
+                | "backup"
+                | "clone"
+                | "restore"
+                | "snapshots"
         )
         && args != ["network", "endpoints"]
     {
         return core::run(&args);
+    }
+    if standalone() && matches!(op, "fork" | "sleep" | "wake") {
+        return projects::run(&args);
+    }
+    if standalone() && matches!(op, "version" | "--version" | "doctor") {
+        ensure!(isolated::crun_available(), "Missing crun runtime");
+        println!("Hatch Core {}", env!("CARGO_PKG_VERSION"));
+        return check(Command::new(isolated::CRUN).arg("--version"));
+    }
+    if standalone()
+        && !matches!(
+            op,
+            "session" | "core-session" | "daemon" | "help" | "--help" | "query" | "dev"
+        )
+    {
+        return core::run(sub);
     }
     if let Some(verb) = sub.first().map(String::as_str) {
         if matches!(verb, "kill" | "stop")
@@ -203,9 +245,6 @@ async fn cli() -> Result<()> {
         return Ok(());
     }
     match op {
-        "compose" if args.get(1).is_some_and(|a| a == "start-parallel") => {
-            service::parallel(&args[2..]).await?
-        }
         "network" if args == ["network", "endpoints"] => endpoints::show().await?,
         "follow" if args.len() == 1 => service::follow().await?,
         "help" | "--help" => println!(
@@ -215,7 +254,9 @@ async fn cli() -> Result<()> {
         "dev" => dev::run(&args[1..]).await?,
         "watch" => watch::run(&args[1..]).await?,
         "daemon" => service::daemon().await?,
-        "session" | "core-session" => service::session(op == "core-session").await?,
+        "session" | "core-session" => {
+            service::session(standalone() || op == "core-session").await?
+        }
         "query" => service::query(&args[1..]).await?,
         "relay" => {
             let mut socket = UnixStream::connect(CTR).await?;

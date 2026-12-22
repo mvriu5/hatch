@@ -10,7 +10,7 @@ wsl -d Ubuntu --exec /usr/bin/docker pull nginx:1.31.10-alpine-otel
 .\target\release\hatch.exe pull nginx:1.31.10-alpine-otel
 wsl -d Ubuntu -u root --exec sh scripts/install-core.sh
 .\target\release\hatch.exe core import nginx:1.31.10-alpine-otel
-.\scripts\benchmark.ps1 -LowLoad -CompareDesktop -Rounds 9 -MeasureLauncher -PublishResults
+.\scripts\benchmark.ps1 -CompareDesktop -Rounds 9 -MeasureLauncher -PublishResults
 node scripts/chart.mjs --check
 ~~~
 
@@ -20,13 +20,29 @@ Commit [the samples](benchmarks.json) and [the SVG](images/benchmarks.svg) toget
 
 ## Core measurements
 
-The chart compares nine measured starts per backend. With `-LowLoad`, the script waits for a five-second CPU average of at most 20% before setup, then a one-second average of at most 20% immediately before **each** timed CLI start. The script checks Windows system times. The chart shows the mean before the starts and utilization during the timed start, query and kill sequences. These active intervals include all system activity. Waits between runs are excluded. The SDK and RAM checks are separate. The raw CPU background array follows the same order as the timing samples.
+The chart compares nine measured starts per backend. With `-LowLoad`, the script waits for a five-second CPU average of at most 20% before setup, then a one-second average of at most 20% immediately before **each** timed CLI start. The script checks Windows system times. In gated runs the chart shows both the mean before the starts and utilization during the timed start, query and kill sequences. These active intervals include all system activity. Waits between runs are excluded. The SDK and RAM checks are separate. When recorded, the raw CPU background array follows the same order as the timing samples.
 
-On the Core Compose build, the 45 pre-start samples averaged 16.64% and peaked at 20%. Active CPU use averaged 40.96%. Other builds ran on the same computer during the session. Median CLI start times were 58.23 ms for Core, 71.18 ms for native, 150.61 ms for Hatch with Ubuntu Docker, 225.71 ms for Docker Desktop and 262.04 ms for Docker through WSL. Core's Linux worker used 5.02 MiB RSS and its Windows daemon used 8.24 MiB of working set.
+### High-load comparison
 
-The median Core start was 4.84 ms slower than the previous run. This test starts one isolated container and does not exercise the new parallel Compose scheduler or outbound relay. Nine additional warm PowerShell starts per mode took 39.59 ms by ID and 38.73 ms by name at the median, without CPU gating. The CLI and Windows memory targets remain open.
+The complete run used no CPU precondition. Active system CPU averaged 99.89%. The prior gated attempt stopped after the machine did not provide a quiet interval for 20 minutes. No partial samples entered the chart. The chart includes Windows process creation, scheduling, IPC and container startup. Comparing the current median directly with the previous gated run would conflate machine load with the code change.
 
-On the earlier bridge release (99ec2b5), the Core median was 53.39 ms from a new CLI process. Nine separate warm named-pipe calls using `Start-HatchContainer` took 34.08 ms by ID and 33.60 ms by name at the median. These additional checks used an existing PowerShell session after the chart run, without per-call CPU gating. The 35 ms CLI goal and 5 MiB Windows working set goal remain open. That run preceded the fallback inventory formatting for hosts missing the containerd socket.
+Core took 110.85 ms at the CLI median. This misses the 35 ms target. The Linux worker used 5.11 MiB RSS and the Windows service used 7.45 MiB of working set, above the Windows target of 5 MiB. Nine separate starts per mode from an open PowerShell session took 21.40 ms by ID and 26.39 ms by name at the median. This separate check uses a persistent client and is distinct from the SDK row in the chart.
+
+For a gated comparison, add `-LowLoad` to the benchmark command. All five backends require a mixed installation with the optional legacy tools.
+
+### Device filter caching
+
+The worker creates a private mount namespace for isolated Core starts. Inside it, crun can reuse its cgroup device program between starts while applying each container's own rules. The host mount table stays unchanged. Named networks retain their existing mount path. Hosts that cannot create the private mount continue with ordinary crun setup. Stopping the worker releases its namespace reference.
+
+Run `sudo bash scripts/core-session.sh` in Ubuntu with `busybox:1.37` in Core. The script starts a fresh session, checks the first start and nine warm starts and verifies the memory limit, Seccomp, effective capabilities, no-new-privileges and the host mount table. The Linux-only probe measured 33.58 ms for the first start and 7.52 ms for the warm median. It excludes Windows launch and transport time. The first start of a worker is distinct from booting WSL.
+
+### Earlier measurements
+
+On the Core Compose build (cbe89e7), the 45 pre-start samples averaged 16.64% and peaked at 20%. Active CPU use averaged 40.96%. Other builds ran on the same computer during the session. Median CLI start times were 58.23 ms for Core, 71.18 ms for native, 150.61 ms for Hatch with Ubuntu Docker, 225.71 ms for Docker Desktop and 262.04 ms for Docker through WSL. Core's Linux worker used 5.02 MiB RSS and its Windows daemon used 8.24 MiB of working set.
+
+The median Core start was 4.84 ms slower than the previous run. This test starts one isolated container and does not exercise the parallel Compose scheduler or outbound relay. Nine additional warm PowerShell starts per mode took 39.59 ms by ID and 38.73 ms by name at the median, without CPU gating. The CLI and Windows memory targets were still open in that run.
+
+On the earlier bridge release (99ec2b5), the Core median was 53.39 ms from a new CLI process. Nine separate warm named-pipe calls using `Start-HatchContainer` took 34.08 ms by ID and 33.60 ms by name at the median. These additional checks used an existing PowerShell session after the chart run, without per-call CPU gating. Neither the 35 ms CLI goal nor the 5 MiB Windows working set goal was met in that run. That run preceded the fallback inventory formatting for hosts missing the containerd socket.
 
 Run `pwsh -File scripts/measure-core.ps1 -Direct` for a private Core session via WSL. This skips the shared Windows daemon. PowerShell, the WSL relay and the Linux process still consume memory. The chart represents the default mixed daemon. A private session had a 9.1 MiB Windows working set for its WSL relay in one sample. A separate nine-round check of the private session during concurrent activity gave medians of 50.76 ms by ID and 76.83 ms by name without CPU gating. This mode is intended for standalone use. It does not establish an improvement over the shared daemon.
 
