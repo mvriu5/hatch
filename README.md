@@ -14,7 +14,7 @@ Build images and run Linux containers from Windows with Docker Desktop closed. H
 
 Existing Docker containers stay in their original engine. Use `hatch serve` and `hatch docker compose up -d` for Docker API clients backed by Ubuntu Docker. Native projects use a separate namespace. See [parallel starts, event streams, Docker clients and migration](docs/compatibility.md).
 
-See the [Core guide](docs/core.md) for anonymous registry pulls, internal bridges, localhost TCP ports and persistent named volumes.
+Run a supported multi-service project with `hatch core compose up -d`. Core schedules independent services in parallel, publishes TCP ports on localhost and persists named volumes without nerdctl or containerd. [Try the Compose example](docs/core.md#compose-in-rust) for service discovery and opt-in outbound IPv4 TCP and DNS.
 
 ## Windows benchmarks
 

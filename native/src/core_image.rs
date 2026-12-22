@@ -61,7 +61,17 @@ fn select<'a>(index: &'a Value, tag: Option<&str>) -> Result<&'a Value> {
 }
 /// Skopeo resolves the registry protocol. Import only the resulting local
 /// layout, without a Docker credential helper or a containerd namespace.
-pub fn pull(image: &str) -> Result<()> {
+fn qualified(image: &str) -> String {
+    match image.split_once('/') {
+        None => format!("docker.io/library/{image}"),
+        Some((host, _)) if host.contains('.') || host.contains(':') || host == "localhost" => {
+            image.to_owned()
+        }
+        _ => format!("docker.io/{image}"),
+    }
+}
+pub fn pull(local_name: &str) -> Result<()> {
+    let image = qualified(local_name);
     let (host, repo) = image
         .split_once('/')
         .context("Use a fully qualified registry/repository:tag")?;
@@ -108,7 +118,7 @@ pub fn pull(image: &str) -> Result<()> {
         &format!("docker://{image}"),
         &format!("oci:{path}:core"),
     ]))?;
-    import(image, Some((path, "core")))
+    import(local_name, Some((path, "core")))
 }
 pub fn import(image: &str, layout: Option<(&str, &str)>) -> Result<()> {
     ensure!(isolated::crun_available(), "Unsupported host for Core");
@@ -138,8 +148,19 @@ pub fn import(image: &str, layout: Option<(&str, &str)>) -> Result<()> {
     } else {
         let dest = temp.0.join("archive");
         fs::create_dir(&dest)?;
-        let mut save = nerd()
-            .args(["save", "--platform", "linux/amd64", "-q", image])
+        let mut save = Command::new("/usr/bin/ctr")
+            .args([
+                "--address",
+                CTR,
+                "--namespace",
+                "hatch",
+                "images",
+                "export",
+                "--platform",
+                "linux/amd64",
+                "-",
+                &qualified(image),
+            ])
             .stdout(Stdio::piped())
             .spawn()?;
         let unpack = Command::new("/usr/bin/tar")
@@ -229,6 +250,10 @@ pub fn validate(spec: &Value) -> Result<()> {
     Ok(())
 }
 pub fn create(args: &[String]) -> Result<()> {
+    println!("{}", create_for(args, None)?);
+    Ok(())
+}
+pub fn create_for(args: &[String], project: Option<(&str, &str, &Path)>) -> Result<String> {
     let _lock = catalog()?;
     let mut it = args.iter().peekable();
     let mut name = None;
@@ -333,14 +358,18 @@ pub fn create(args: &[String]) -> Result<()> {
         );
         json!("")
     };
+    let (project, service, folder) = project.unwrap_or(("", "", Path::new("")));
+    if !project.is_empty() && stage.0.join("bridge").exists() {
+        fs::write(stage.0.join("hosts"), "127.0.0.1 localhost\n")?;
+        spec["mounts"].as_array_mut().unwrap().push(json!({"source":Path::new(BASE).join(&id).join("hosts"),"destination":"/etc/hosts","type":"bind","options":["bind","ro","nodev","nosuid","noexec"]}));
+    }
     write(&stage.0.join("config.json"), &spec)?;
     write(
         &stage.0.join("meta"),
-        &json!({"id":id,"name":name,"image":image,"NetworkMode":network,"IPAddress":addr,"Publish":publish,"Mounts":mounts,"created":logger::timestamp()?}),
+        &json!({"id":id,"name":name,"image":image,"Project":project,"Service":service,"Folder":folder,"NetworkMode":network,"IPAddress":addr,"Publish":publish,"Mounts":mounts,"created":logger::timestamp()?}),
     )?;
     stage.commit(BASE, &id)?;
-    println!("{id}");
-    Ok(())
+    Ok(id)
 }
 
 #[cfg(test)]

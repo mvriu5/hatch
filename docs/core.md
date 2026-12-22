@@ -14,7 +14,7 @@ $h = (Resolve-Path .\target\release\hatch.exe).Path
 & $h core images
 ```
 
-Use a fully qualified public registry reference. The pull uses Skopeo with anonymous access, verified HTTPS and Linux amd64 selection. It stores the converted OCI layout in a private temporary directory and imports the unpacked image under the full reference. The recorded digest describes the OCI copy. Registry manifest conversion can change that digest. Use trusted images. Only the pull step needs registry access.
+Short image names resolve against Docker Hub. Use a fully qualified reference for other public registries. The pull uses Skopeo with anonymous access, verified HTTPS and Linux amd64 selection. It stores the converted OCI layout in a private temporary directory and imports the unpacked image under the supplied name. The recorded digest describes the OCI copy. Registry manifest conversion can change that digest. Use trusted images. Only the pull step needs registry access.
 
 For a dedicated inventory session run `hatch daemon --core-only` in the foreground with the regular daemon stopped. Check `hatch client metrics` for `coreOnly: true`. This worker skips containerd event subscriptions and lists only Core workloads on the native inventory and task endpoints. Docker requests and the compatibility gateway need the default daemon. Standalone CLI commands outside this pipe can still invoke other installed engines. Use the default daemon for mixed projects and the full desktop integration.
 
@@ -34,7 +34,7 @@ Only use trusted local images and layouts. The worker runs as root. Digest check
 hatch core load nginx:1.31.10-alpine-otel /path/to/oci-layout 1.31.10-alpine-otel
 ```
 
-Alternatively, use `hatch core import nginx:1.31.10-alpine-otel` to copy a tagged image already present in the native namespace. This one-time conversion uses nerdctl and containerd. Neither command pulls from a registry.
+Alternatively, use `hatch core import nginx:1.31.10-alpine-otel` to copy a tagged image already present in the native namespace. This one-time conversion uses Ubuntu's `/usr/bin/ctr` and containerd. Neither command pulls from a registry.
 
 ## Run a test process
 
@@ -78,6 +78,47 @@ try {
 
 Create the example container first. Use `-Kill` for immediate termination. Without an open private session, `Start-HatchContainer` continues to use the regular Windows named pipe. A disconnected start request is never automatically repeated.
 
+## Compose in Rust
+
+Save this as `compose.yaml` in a new directory. The extension selects Core for `hatch compose` on mixed installations. Docker Compose ignores the extension. Use `hatch core compose` to explicitly choose Core with any supported file. With the compatibility backend absent, `hatch compose` selects Core automatically.
+
+```yaml
+name: demo
+x-hatch: core
+services:
+  web:
+    image: busybox:1.37
+    command: [sh, -c, 'echo hello >/data/index.html; exec httpd -f -p 8080 -h /data']
+    volumes: [site:/data]
+    ports: ["127.0.0.1:8181:8080"]
+  client:
+    image: busybox:1.37
+    depends_on: [web]
+    command: [sleep, "300"]
+volumes:
+  site: {}
+networks:
+  default: {internal: false}
+```
+
+```powershell
+hatch core compose config
+hatch core compose up -d
+hatch core compose ps
+hatch core exec core-demo-client-1 wget -qO- http://web:8080/
+hatch core compose down
+```
+
+Core pulls missing images anonymously. It starts up to four services at a time in dependency order. Dependencies wait for process start, without application readiness checks. Service names resolve through a generated hosts file. Repeating `up -d` reuses containers. Use `down` before applying changes to the file. This removes project containers and their bridge and preserves named volumes such as `core-demo-site`.
+
+Use `-f FILE` and `-p PROJECT` before the verb. Other verbs are `start`, `restart`, `stop` and `logs`. The preview accepts one file, a list-form command, environment values, named volumes, loopback TCP ports, memory limits and simple dependencies. Roots are read-only and capabilities are dropped. Builds, interpolation, profiles, custom networks and health-based dependencies require the compatibility backend. Project names must be unique. Keep the file available for lifecycle commands.
+
+## Outbound traffic
+
+The default Core bridge stays private. To opt into outbound traffic, set `networks.default.internal` to `false` as above or use `hatch core network create --driver outbound core-net`. Ubuntu must provide iproute2 and iptables. Hatch sets a route and TCP redirect rules inside the container network namespace only. The Rust relay supports public IPv4 TCP and forwards UDP DNS to the WSL resolver. It excludes private and link-local TCP destinations outside the project bridge. IPv6 transport and general outbound UDP are unsupported. The relay reserves loopback TCP port 15001 and DNS at 127.0.0.11.
+
+Run `HATCH_TEST_INTERNET=1 bash scripts/core-compose.sh` as Ubuntu root with BusyBox 1.37 loaded. The test hides the containerd socket and compatibility tools in a private mount namespace. Omit the variable for an offline check.
+
 ## Internal bridges and published TCP ports
 
 ```powershell
@@ -92,7 +133,7 @@ hatch core network rm core-demo-net
 
 Each bridge gets its own Linux network namespace with a private switch and a separate 10.89.0.0/24 subnet. Each attached container gets a veth pair and a stable address for its lifetime. Other members connect by IP to applications listening on the bridge interface. No host routes, firewall rules, external routing or DNS are configured. Stopped containers reserve their addresses until removal.
 
-The Rust monitor forwards up to 32 local TCP ports per container. Use `-p HOST:CONTAINER` or `-p 127.0.0.1:HOST:CONTAINER`. Both bind only WSL loopback. Windows access requires WSL localhost forwarding. The proxy connects to loopback inside the endpoint namespace, so the application must accept loopback connections. A busy port fails startup. The monitor releases listeners on exit. Test with `bash scripts/core-bridge.sh` as WSL root after adding `busybox:1.37` under that short local name.
+The Rust monitor forwards up to 32 local TCP ports per container. Use `-p HOST:CONTAINER` or `-p 127.0.0.1:HOST:CONTAINER`. Both bind only WSL loopback. Windows access requires WSL localhost forwarding. It may take a few seconds for Windows to pick up a new listener. Retry the connection or wait for an application health check before sending traffic. The proxy connects to loopback inside the endpoint namespace, so the application must accept loopback connections. A busy port fails startup. The monitor releases listeners on exit. Test with `bash scripts/core-bridge.sh` as WSL root after adding `busybox:1.37` under that short local name.
 
 ## Private networks and volumes
 
@@ -124,6 +165,6 @@ Use distinct names across backends. Diffy can list mount associations through th
 - By default each container has a private network namespace with no external networking, a read-only root, dropped capabilities, seccomp and no new privileges. Use `-e KEY=value` to override an environment variable.
 - Core keeps images and container copies in `/var/lib/hatch/core` and runtime state in `/run/hatch-core`. Creating a container copies the root filesystem. When reflinks are unavailable this costs a full copy in disk space and time. Removing an image with `hatch core rmi IMAGE` preserves existing containers. Combined logs have no rotation.
 - Diffy uses the shared Hatch inventory. Core supports basic lifecycle actions and a subset of inspect templates and statistics. Core does not expose a Docker Engine socket.
-- Keep the compatibility backend for Compose, outbound networking, UDP, host mounts, health checks and restart policies. Existing containers stay on their original backend. Installing Core does not migrate data or stop any shared services.
+- Keep the compatibility backend for advanced Compose options, general UDP, host mounts, health checks and restart policies. Existing containers stay on their original backend. Installing Core does not migrate data or stop any shared services.
 
 Run `wsl -d Ubuntu -u root --exec bash scripts/core-smoke.sh` with the example image loaded to check lifecycle operations with the containerd socket hidden in a private mount namespace.

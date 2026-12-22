@@ -22,9 +22,12 @@ fn listing(args: &[String], core_only: bool) -> Result<()> {
                 println!(
                     "{row}{}",
                     if t.contains('\t') {
-                        "\t\"\"\t\"\"\t\"\""
+                        format!(
+                            "\t{}\t{}\t{}",
+                            row["Project"], row["Folder"], row["Service"]
+                        )
                     } else {
-                        ""
+                        String::new()
                     }
                 )
             } else {
@@ -257,7 +260,7 @@ pub fn dispatch(args: &[String], sub: &[String]) -> Result<bool> {
     }
     // The desktop client uses the native CLI for these details even when
     // it receives the main inventory from the named pipe.
-    if !Path::new(CTR).exists() {
+    if !compat_available() {
         if args
             == [
                 "image",
@@ -306,7 +309,7 @@ pub fn dispatch(args: &[String], sub: &[String]) -> Result<bool> {
     match sub.first().map(String::as_str) {
         Some("ps" | "list" | "ls") => {
             supported(args)?;
-            if Path::new(CTR).exists() {
+            if compat_available() {
                 exited::display(args, sub)?;
             }
             listing(sub, false)?;
@@ -316,7 +319,7 @@ pub fn dispatch(args: &[String], sub: &[String]) -> Result<bool> {
             if sub.iter().any(|a| a == "{{json .}}") && sub.iter().any(|a| a == "--no-stream") =>
         {
             supported(args)?;
-            if Path::new(CTR).exists() {
+            if compat_available() {
                 check(nerd().args(args))?;
             }
             for r in rows()? {
@@ -347,6 +350,7 @@ pub fn dispatch(args: &[String], sub: &[String]) -> Result<bool> {
 }
 pub fn run(args: &[String]) -> Result<()> {
     match args {
+        [op, rest @ ..] if op == "compose" => compose::run(rest)?,
         [kind, rest @ ..] if matches!(kind.as_str(), "volume" | "network") => {
             resources::run(kind, rest)?
         }

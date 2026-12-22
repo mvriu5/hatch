@@ -90,7 +90,7 @@ fn info(kind: &str, name: &str) -> Result<Value> {
     ensure!(dir.is_dir(), "Unknown Core {kind} {name}");
     let refs = references(kind, name)?;
     Ok(if kind == NETWORK {
-        json!({"Name":name,"Id":net_id(&dir)?,"Driver":if dir.join("bridge").exists(){"bridge"}else{"hatch-loopback"},"Internal":true,"Containers":refs})
+        json!({"Name":name,"Id":net_id(&dir)?,"Driver":if dir.join("bridge").exists(){"bridge"}else{"hatch-loopback"},"Internal":!dir.join("egress").exists(),"Containers":refs})
     } else {
         let usage = Command::new("/usr/bin/du")
             .args(["--summarize", "--one-file-system", "--block-size=1", "--"])
@@ -117,13 +117,16 @@ pub fn run(kind: &str, args: &[String]) -> Result<()> {
             if kind == NETWORK
                 && op == "create"
                 && matches!(flag.as_str(), "--driver" | "-d")
-                && driver == "bridge" =>
+                && matches!(driver.as_str(), "bridge" | "outbound") =>
         {
             let dest = resource(kind, name)?;
             ensure!(!dest.try_exists()?, "Resource already exists");
             let stage = Stage::new(base(kind).to_str().unwrap())?;
             fs::write(stage.0.join("id"), random_id()?)?;
             fs::write(stage.0.join("bridge"), "1")?;
+            if driver == "outbound" {
+                fs::write(stage.0.join("egress"), "1")?;
+            }
             fs::rename(&stage.0, dest)?;
             println!("{name}");
         }
@@ -238,10 +241,13 @@ pub fn attach(
         ns["path"] = json!(path);
         fs::write(stage.join("network"), net)?;
     }
+    if stage.join("egress").try_exists()? {
+        spec["mounts"].as_array_mut().unwrap().push(json!({"source":Path::new(BASE).join(id).join("egress"),"destination":"/etc/resolv.conf","type":"bind","options":["bind","ro","nosuid","nodev","noexec"]}));
+    }
     Ok(result)
 }
 pub fn inventory(args: &[String]) -> Result<bool> {
-    if args == ["network", "ls", "--format", "{{json .}}"] && !Path::new(CTR).exists() {
+    if args == ["network", "ls", "--format", "{{json .}}"] && !compat_available() {
         for n in names(NETWORK)? {
             let mut item = info(NETWORK, &n)?;
             item["ID"] = item["Id"].clone();
@@ -250,9 +256,9 @@ pub fn inventory(args: &[String]) -> Result<bool> {
         return Ok(true);
     }
     if args == ["system", "df", "-v", "--format", "{{json .}}"]
-        && (!Path::new(CTR).exists() || !names(VOLUME)?.is_empty())
+        && (!compat_available() || !names(VOLUME)?.is_empty())
     {
-        let mut df = if Path::new(CTR).exists() {
+        let mut df = if compat_available() {
             let output = nerd().args(args).output()?;
             ensure!(
                 output.status.success(),

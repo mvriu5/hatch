@@ -10,6 +10,8 @@ use std::{
 };
 #[path = "core_cli.rs"]
 mod cli;
+#[path = "core_compose.rs"]
+pub mod compose;
 #[path = "core_image.rs"]
 mod image;
 #[path = "core_resources.rs"]
@@ -175,12 +177,16 @@ pub fn monitor(id: &str, token: &str) -> Result<()> {
     );
     let pidfile = Path::new(LIVE).join(format!("{id}.pid"));
     let result = resources::bridge::publish(&dir, id).and_then(|proxy| {
+        let outgoing = resources::bridge::egress::launch(&dir, id)?;
         let outcome = crun()
             .current_dir(&dir)
             .args(["run", "--pid-file"])
             .arg(&pidfile)
             .arg(id)
             .status();
+        if let Some(outgoing) = outgoing {
+            outgoing.stop()
+        }
         if let Some(proxy) = proxy {
             proxy.stop()
         }
@@ -362,12 +368,23 @@ pub fn rows() -> Result<Vec<Value>> {
             Some("exited") => format!("Exited ({})", st["ExitCode"]),
             _ => "Created".into(),
         };
-        out.push(json!({"ID":meta["id"],"Names":meta["name"],"Image":meta["image"],"State":st["Status"],"Status":status,"Ports":resources::bridge::display(&meta),"IPAddress":meta["IPAddress"],"Project":"","Folder":"","Service":"","Pid":st["Pid"],"Runtime":"core"}));
+        out.push(json!({"ID":meta["id"],"Names":meta["name"],"Image":meta["image"],"State":st["Status"],"Status":status,"Ports":resources::bridge::display(&meta),"IPAddress":meta["IPAddress"],"Project":meta["Project"].as_str().unwrap_or(""),"Folder":meta["Folder"].as_str().unwrap_or(""),"Service":meta["Service"].as_str().unwrap_or(""),"Pid":st["Pid"],"Runtime":"core"}));
     }
     Ok(out)
 }
 pub fn tasks() -> Result<Vec<Value>> {
-    Ok(rows()?.into_iter().filter(|row|matches!(row["State"].as_str(),Some("running"|"paused"))).map(|row|json!({"id":row["ID"],"pid":row["Pid"],"status":if row["State"]=="paused"{4}else{2}})).collect())
+    // A task query needs no image, port, project or volume metadata.
+    let mut tasks = vec![];
+    for dir in dirs(BASE)? {
+        let st = state(&dir)?;
+        let status = match st["Status"].as_str() {
+            Some("running") => 2,
+            Some("paused") => 4,
+            _ => continue,
+        };
+        tasks.push(json!({"id":dir.file_name().unwrap().to_string_lossy(),"pid":st["Pid"],"status":status}));
+    }
+    Ok(tasks)
 }
 
 #[cfg(test)]

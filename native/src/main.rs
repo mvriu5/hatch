@@ -30,6 +30,9 @@ const BUILDKIT: &str = "unix:///run/hatch-buildkit/buildkitd.sock";
 const BINPATH: &str =
     "/opt/hatch/tools-2.4.4/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
+fn compat_available() -> bool {
+    Path::new(CTR).exists() && Path::new(TOOLS).join("bin/nerdctl").is_file()
+}
 fn nerd() -> Command {
     let mut c = Command::new(format!("{TOOLS}/bin/nerdctl"));
     c.env("PATH", BINPATH)
@@ -157,8 +160,20 @@ async fn cli() -> Result<()> {
     if op == "core" {
         return core::run(&args[1..]);
     }
+    if op == "compose" && core::compose::opted_in(&args[1..]) {
+        return core::compose::run(&args[1..]);
+    }
     if core::dispatch(&args, sub)? {
         return Ok(());
+    }
+    if !compat_available()
+        && matches!(
+            op,
+            "pull" | "images" | "create" | "volume" | "network" | "rmi"
+        )
+        && args != ["network", "endpoints"]
+    {
+        return core::run(&args);
     }
     if let Some(verb) = sub.first().map(String::as_str) {
         if matches!(verb, "kill" | "stop")

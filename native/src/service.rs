@@ -164,7 +164,7 @@ impl State {
             return Ok(value.clone());
         }
         let mut tasks = core::tasks()?;
-        if !self.core_only && Path::new(CTR).exists() {
+        if !self.core_only && compat_available() {
             tasks.extend(self.tasks("hatch").await?);
         }
         let data = json!({"tasks":tasks});
@@ -190,7 +190,7 @@ impl State {
         }
         let data = if native {
             let mut items = core::rows()?;
-            if !self.core_only && Path::new(CTR).exists() {
+            if !self.core_only && compat_available() {
                 let result = tokio::process::Command::from(nerd())
                 .args(["ps", "-a", "--no-trunc", "--format", r#"{{json .}}	{{json (.Label "com.docker.compose.project")}}	{{json (.Label "com.docker.compose.project.working_dir")}}	{{json (.Label "com.docker.compose.service")}}"#])
                 .kill_on_drop(true)

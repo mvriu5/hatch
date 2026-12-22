@@ -1,6 +1,8 @@
 //! A bridge lives in a dedicated namespace. The host routing table and
 //! firewall stay untouched. Only explicitly published TCP ports cross it.
 use super::*;
+#[path = "core_egress.rs"]
+pub mod egress;
 use std::{
     net::{Ipv4Addr, TcpListener},
     os::fd::AsRawFd,
@@ -33,6 +35,12 @@ pub fn allocate(stage: &Path, dir: &Path, net: &str, id: &str) -> Result<PathBuf
         &stage.join("bridge"),
         &json!({"switch":net_id(dir)?,"address":addr}),
     )?;
+    if dir.join("egress").try_exists()? {
+        fs::write(
+            stage.join("egress"),
+            "nameserver 127.0.0.11\noptions timeout:3 attempts:2\n",
+        )?;
+    }
     Ok(net_path(&endpoint(id)))
 }
 fn setup_link(ns: &str, sw: &str, ip_addr: &str, id: &str) -> Result<()> {
@@ -77,7 +85,13 @@ pub fn prepare(dir: &Path, network: &Path) -> Result<()> {
     }
     if !net_path(&ns).try_exists()? {
         ip(&["netns", "add", &ns])?;
-        if let Err(e) = setup_link(&ns, &sw, addr, id) {
+        if let Err(e) = setup_link(&ns, &sw, addr, id).and_then(|_| {
+            if dir.join("egress").try_exists()? {
+                egress::setup(&ns)
+            } else {
+                Ok(())
+            }
+        }) {
             let _ = ip(&["netns", "delete", &ns]);
             return Err(e);
         }

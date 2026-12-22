@@ -6,7 +6,7 @@ See [Hatch Core](core.md) for independent OCI loading, isolated execution and th
 
 ## Native commands
 
-Run `hatch native help` for the full command list. The daemon handles eligible lifecycle requests through containerd. Other commands, including Compose, use nerdctl. This is a preview of Docker-compatible workflows, not a full Docker Engine API implementation.
+Run `hatch native help` for the full command list. The daemon handles eligible lifecycle requests through containerd. Existing compatibility projects use nerdctl. Use `hatch core compose up -d` for [Rust Compose](core.md#compose-in-rust) and `hatch core network create --driver outbound core-net` for outbound IPv4 TCP and DNS. This is a preview of Docker-compatible workflows, not a full Docker Engine API implementation.
 
 | Command | What it does |
 | --- | --- |
