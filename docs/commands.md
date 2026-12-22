@@ -1,5 +1,9 @@
 # Command reference
 
+## Core commands
+
+See [Hatch Core](core.md) for independent OCI loading, isolated execution and the PowerShell module.
+
 ## Native commands
 
 Run `hatch native help` for the full command list. The daemon handles eligible lifecycle requests through containerd. Other commands, including Compose, use nerdctl. This is a preview of Docker-compatible workflows, not a full Docker Engine API implementation.
@@ -49,6 +53,8 @@ The [Node.js module](../sdk/hatch.mjs) reads Hatch over a local pipe or socket w
 import { query } from "./sdk/hatch.mjs"
 console.table((await query("native")).items)
 ~~~
+
+Use `await startNative(key)` from the same module to start a stopped container by full ID or unambiguous name without launching a CLI. The promise resolves after the worker replies. A name without a reservation may require the full ID. On timeout or disconnect inspect the current state before retrying. The SDK never replays a write.
 
 ## Docker compatibility
 

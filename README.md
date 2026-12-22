@@ -2,26 +2,31 @@
 
 # Hatch
 
-Build images and run Linux containers from Windows with Docker Desktop closed. Hatch connects a Windows CLI to a Rust worker in Ubuntu on WSL 2. The worker uses containerd, nerdctl, CNI and BuildKit.
+Build images and run Linux containers from Windows with Docker Desktop closed. Hatch connects a Windows CLI to a Rust worker in Ubuntu on WSL 2. Hatch Core manages isolated containers directly with crun. The compatibility backend uses containerd, nerdctl, CNI and BuildKit.
 
 **Preview** · [Install](#quick-start) · [Benchmarks](#windows-benchmarks) · [CLI reference](docs/commands.md) · [Roadmap](docs/roadmap.md)
 
 | Choose a workflow | Where containers live | Requires dockerd |
 | --- | --- | --- |
-| `hatch native ps -a` | Hatch's own containerd namespace | No |
+| `hatch core ps -a` | Rust-managed OCI containers, independent of containerd | No |
+| `hatch native ps -a` | Core and the Hatch containerd namespace | No |
 | `hatch ps` and `hatch client inventory` | Ubuntu Docker | Yes |
 
-Existing Docker containers stay in their original engine. Hatch supports common Docker workflows. Some Engine API and Compose features are still missing.
+Existing Docker containers stay in their original engine. Use `hatch serve` and `hatch docker compose up -d` for Docker API clients backed by Ubuntu Docker. Native projects use a separate namespace. See [parallel starts, event streams, Docker clients and migration](docs/compatibility.md).
+
+See the [Core guide](docs/core.md) for standalone image loading, restrictions and CLI examples.
 
 ## Windows benchmarks
 
 ![Windows container starts, running ID queries, service memory and kill latency for Hatch, Docker Desktop and Docker in WSL 2](docs/images/benchmarks.svg)
 
-Each round starts a stopped container with networking disabled, verifies its ID and kills it. Hatch releases the stopped task during shutdown. The chart includes that cost in the kill measurement. Times include Windows CLI launch and end when each command returns. Engines are warm. Application readiness and WSL boot are outside this test.
+CPU utilization reached 97% during the December 22 run. See [the earlier comparison and test conditions](docs/performance.md#core-measurements) for context.
 
-**Hatch native** uses containerd in the Hatch namespace. **Hatch + Docker** uses the Hatch daemon with Ubuntu Docker. **Docker in WSL 2** invokes the Linux Docker CLI through wsl.exe. Docker Desktop uses its Windows CLI with the desktop-linux context.
+Each round starts a stopped container with networking disabled, verifies its ID and kills it. Hatch releases the stopped task during shutdown. The chart includes that cost in the kill measurement. CLI times include Windows process launch and end when each command returns. Engines are warm. The separate Hatch SDK row measures a start from an already running client over the Windows named pipe. Application readiness and WSL boot are outside this test.
 
-The memory chart shows Linux service RSS and Windows working sets separately after the test containers have been removed. All paths include their containerd process. Docker Desktop's Windows figure includes its UI. These figures exclude the VM and application workloads.
+**Hatch Core** uses Rust and crun for the full lifecycle of a pre-created, read-only container with networking disabled. **Hatch native** uses containerd in the Hatch namespace. **Hatch + Docker** uses the Hatch daemon with Ubuntu Docker. **Docker in WSL 2** invokes the Linux Docker CLI through wsl.exe. Docker Desktop uses its Windows CLI with the desktop-linux context.
+
+The memory chart shows Linux service RSS and Windows working sets separately after the test containers have been removed. The Core row counts the idle Hatch worker. The other rows include their respective containerd processes. The compatibility services can remain active alongside Core. Docker Desktop's Windows figure includes its UI. These figures exclude the VM and application workloads.
 
 [Raw samples](docs/benchmarks.json) · [Method and reproduction](docs/performance.md)
 
@@ -39,7 +44,7 @@ $hatch = (Resolve-Path .\target\release\hatch.exe).Path
 & $hatch native ps -a
 ~~~
 
-Review the [installer](scripts/install-tools.sh) before running it. It checks pinned SHA-256 digests and installs crun, nerdctl, CNI plugins, BuildKit and the Rust worker under `/opt/hatch`. No system Docker packages are replaced. The worker uses the existing containerd socket, a separate `hatch` namespace and data under `/var/lib/hatch`. Native operations run as **WSL root**. Only run trusted projects, images and build contexts. Namespaces separate inventories but share the host kernel and containerd daemon.
+Review the [installer](scripts/install-tools.sh) before running it. It checks pinned SHA-256 digests and installs crun, nerdctl, CNI plugins, BuildKit and the Rust worker under `/opt/hatch`. No system Docker packages are replaced. The compatibility backend uses the existing containerd socket, a separate `hatch` namespace and data under `/var/lib/hatch`. Native operations run as **WSL root**. Only run trusted projects, images and build contexts. Namespaces separate inventories but share the host kernel and containerd daemon.
 
 Start a disposable web server using a free loopback port.
 

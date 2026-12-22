@@ -13,6 +13,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 mod daemon;
+mod docker;
 mod grpc;
 mod host;
 mod identity;
@@ -255,11 +256,30 @@ fn verify(v: &Value) -> Result<()> {
     );
     Ok(())
 }
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if let Some((op, rest)) = args.split_first()
+        && op == "core"
+        && daemon::core(rest)?
+    {
+        return Ok(());
+    }
+    cli(args)
+}
+#[tokio::main(flavor = "current_thread")]
+async fn cli(args: Vec<String>) -> Result<()> {
     let op = args.first().map(String::as_str).unwrap_or("help");
     match (op, args.len()) {
+        ("core", _) => {
+            let status = linux()
+                .args(["--exec", &LINUX])
+                .args(&args)
+                .status()
+                .await?;
+            ensure!(status.success(), "Core command failed ({status})");
+            return Ok(());
+        }
+        ("docker", _) => return docker::run(&args[1..]).await,
         ("native", _) => return native(&args[1..]).await,
         ("doctor", _) => return host::doctor(&args[1..]).await,
         ("https", _) => return host::https(&args[1..]).await,
@@ -281,7 +301,7 @@ async fn main() -> Result<()> {
                 "Gateway: hatch gateway | domains | sleep | wake | https | insights | doctor. See docs/gateway.md."
             );
             println!(
-                "hatch native help | dev NAME IMAGE PORT [IDLE_SECONDS] | doctor | compose | build | network | volume | daemon | client inventory|running|native|tasks|metrics|start ID|shutdown | status | tasks | watch | bench | running | ps | serve | run NAME IMAGE [COMMAND ...] | start NAME | stop NAME | rm NAME"
+                "hatch core load|import|create|start|ps|stop|rm | docker COMMAND | native help | dev NAME IMAGE PORT [IDLE_SECONDS] | doctor | compose | build | network | volume | daemon | client inventory|running|native|tasks|metrics|start ID|shutdown | status | tasks | watch | bench | running | ps | serve | run NAME IMAGE [COMMAND ...] | start NAME | stop NAME | rm NAME"
             );
             return Ok(());
         }

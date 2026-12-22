@@ -16,7 +16,30 @@ static NAME: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
 });
 const LIMIT: usize = 16 * 1024 * 1024;
 
+// Coalesce bursts from concurrent UI readers. Never retain errors or large frames.
+#[derive(Default)]
+struct Burst(Option<(String, Instant, Arc<Vec<u8>>)>);
+impl Burst {
+    fn lookup(&mut self, cmd: &str) -> Option<Arc<Vec<u8>>> {
+        if !read_only(cmd) {
+            self.0 = None;
+        }
+        let (key, when, frame) = self.0.as_ref()?;
+        (key == cmd && when.elapsed() < Duration::from_millis(10)).then(|| frame.clone())
+    }
+    fn remember(&mut self, cmd: &str, frame: &Arc<Vec<u8>>) {
+        if matches!(cmd, "tasks" | "native" | "inventory")
+            && frame.len() <= 256 * 1024
+            && frame.get(4..).is_some_and(|data| {
+                data.starts_with(br#"{"tasks":"#) || data.starts_with(br#"{"items":"#)
+            })
+        {
+            self.0 = Some((cmd.to_owned(), Instant::now(), frame.clone()));
+        }
+    }
+}
 struct Session {
+    burst: Burst,
     _worker: Child,
     input: tokio::process::ChildStdin,
     output: tokio::process::ChildStdout,
@@ -30,24 +53,34 @@ impl Session {
             .kill_on_drop(true)
             .spawn()?;
         let mut instance = Self {
+            burst: Burst::default(),
             input: child.stdin.take().unwrap(),
             output: child.stdout.take().unwrap(),
             _worker: child,
         };
         ensure!(
-            instance.request("ping").await?["ready"] == true,
+            serde_json::from_slice::<Value>(&instance.request("ping").await?[4..])?["ready"]
+                == true,
             "Linux worker unavailable"
         );
         Ok(instance)
     }
-    async fn request(&mut self, cmd: &str) -> Result<Value> {
+    async fn request(&mut self, cmd: &str) -> Result<Arc<Vec<u8>>> {
+        if let Some(hit) = self.burst.lookup(cmd)
+            && self._worker.try_wait()?.is_none()
+        {
+            return Ok(hit);
+        }
         ensure!(!cmd.contains(['\r', '\n']), "Invalid request");
         self.input.write_all(format!("{cmd}\n").as_bytes()).await?;
         let size = self.output.read_u32_le().await? as usize;
         ensure!(size <= LIMIT, "Invalid response");
-        let mut raw = vec![0; size];
-        self.output.read_exact(&mut raw).await?;
-        Ok(serde_json::from_slice(&raw)?)
+        let mut raw = vec![0; size + 4];
+        raw[..4].copy_from_slice(&(size as u32).to_le_bytes());
+        self.output.read_exact(&mut raw[4..]).await?;
+        let frame = Arc::new(raw);
+        self.burst.remember(cmd, &frame);
+        Ok(frame)
     }
 }
 
@@ -55,10 +88,18 @@ impl Session {
 fn read_only(cmd: &str) -> bool {
     matches!(
         cmd,
-        "ping" | "inventory" | "running" | "native" | "metrics" | "tasks" | "gateway" | "doctor"
+        "ping"
+            | "inventory"
+            | "running"
+            | "native"
+            | "metrics"
+            | "tasks"
+            | "core-running"
+            | "gateway"
+            | "doctor"
     ) || cmd.starts_with("insights ")
 }
-async fn request(session: &Mutex<Option<Session>>, cmd: &str) -> Result<Value> {
+async fn request(session: &Mutex<Option<Session>>, cmd: &str) -> Result<Arc<Vec<u8>>> {
     let mut guard = session.lock().await;
     let mut active = match guard.take() {
         Some(s) => s,
@@ -87,15 +128,19 @@ async fn process(
         return Ok(());
     }
     let cmd = std::str::from_utf8(&buf)?;
-    let result = if cmd == "shutdown" {
-        json!({"stopped":true})
+    if cmd == "shutdown" {
+        wire::reply(&mut pipe, &json!({"stopped":true}), LIMIT).await?;
     } else {
         match request(&session, cmd).await {
-            Ok(v) => v,
-            Err(e) => json!({"error":e.to_string()}),
+            Ok(frame) if cmd == "metrics" => {
+                let mut report: Value = serde_json::from_slice(&frame[4..])?;
+                report["windowsPid"] = json!(std::process::id());
+                wire::reply(&mut pipe, &report, LIMIT).await?;
+            }
+            Ok(frame) => pipe.write_all(&frame).await?,
+            Err(e) => wire::reply(&mut pipe, &json!({"error":e.to_string()}), LIMIT).await?,
         }
-    };
-    wire::reply(&mut pipe, &result, LIMIT).await?;
+    }
     // Wait for the client to consume the reply before dropping the pipe.
     let _ = timeout(Duration::from_secs(2), pipe.read_u8()).await;
     if cmd == "shutdown" {
@@ -155,6 +200,52 @@ fn connect() -> std::io::Result<Pipe> {
 
 // Fall back only before sending any bytes. A disconnected reply may mean
 // the operation succeeded, so the caller must never replay it.
+pub fn core(args: &[String]) -> Result<bool> {
+    let cmd = match args {
+        [op] if op == "running" => "core-running".to_string(),
+        [op, key]
+            if matches!(op.as_str(), "start" | "kill" | "stop")
+                && (identity::full_id(key) || identity::routable_name(key)) =>
+        {
+            format!("core-{op} {key}")
+        }
+        _ => return Ok(false),
+    };
+    use std::{
+        io::{Read, Write},
+        os::windows::fs::OpenOptionsExt,
+    };
+    // The server enforces a 35s session deadline. No async reactor or WSL
+    // process is needed for one bounded request to the local worker.
+    let Ok(mut stream) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .security_qos_flags(0x00100000)
+        .open(NAME.as_str())
+    else {
+        return Ok(false);
+    };
+    stream.write_all(format!("{cmd}\n").as_bytes())?;
+    let mut header = [0u8; 4];
+    stream.read_exact(&mut header)?;
+    let n = u32::from_le_bytes(header) as usize;
+    ensure!((1..=LIMIT).contains(&n), "Invalid Core response");
+    let mut body = vec![0; n];
+    stream.read_exact(&mut body)?;
+    let reply: Value = serde_json::from_slice(&body)?;
+    if let Some(message) = reply["error"].as_str() {
+        bail!("{message}")
+    }
+    if cmd == "core-running" {
+        for id in reply["ids"].as_array().context("Expected Core IDs")? {
+            println!("{}", id.as_str().context("Bad Core ID")?)
+        }
+    } else {
+        ensure!(reply["core"] == args[1], "Unexpected Core reply");
+        println!("{}", args[1]);
+    }
+    Ok(true)
+}
 pub async fn try_start(key: &str) -> Result<bool> {
     let Ok(stream) = connect() else {
         return Ok(false);
@@ -207,6 +298,21 @@ async fn exchange(mut stream: Pipe, cmd: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bursts_are_bounded() {
+        let mut cache = Burst::default();
+        let data = Arc::new(br#"xxxx{"tasks":[]}"#.to_vec());
+        cache.remember("tasks", &data);
+        assert!(cache.lookup("tasks").is_some());
+        assert!(cache.lookup("native").is_none());
+        cache.lookup("native-start x");
+        assert!(cache.lookup("tasks").is_none());
+        cache.remember("tasks", &data);
+        cache.0.as_mut().unwrap().1 -= Duration::from_secs(1);
+        assert!(cache.lookup("tasks").is_none());
+        cache.remember("tasks", &Arc::new(br#"xxxx{"error":"offline"}"#.to_vec()));
+        assert!(cache.lookup("tasks").is_none());
+    }
     #[test]
     fn never_replay_mutations() {
         for op in [

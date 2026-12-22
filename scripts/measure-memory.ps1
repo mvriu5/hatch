@@ -21,7 +21,15 @@ function Read-WorkingSet([string[]]$Names) {
     if (!$processes) { throw "Missing Windows processes for $Names" }
     return [long](($processes | Measure-Object WorkingSet64 -Sum).Sum / 1024)
 }
+$exe=Join-Path $PSScriptRoot '../target/release/hatch.exe'
 foreach ($sample in 1..5) {
+    $service=& $exe client metrics | ConvertFrom-Json
+    if(!$service.windowsPid -or !$service.linuxPid){throw 'Update the running daemon before benchmarking'}
+    $win=Get-Process -Id $service.windowsPid
+    if($win.ProcessName -ne 'hatch'){throw 'Unexpected server PID'}
+    $rss=wsl.exe -d Ubuntu -u root --exec ps -p $service.linuxPid -o comm=,rss=
+    if($rss -notmatch '^hatch-linux\s+(\d+)\s*\z'){throw 'Worker changed during measurement'}
+    $worker=[int]$Matches[1]
     $u=Read-LinuxServices Ubuntu
     $d=Read-LinuxServices docker-desktop
     if (!$u['hatch-linux']) {throw 'Hatch worker unavailable'}
@@ -30,8 +38,8 @@ foreach ($sample in 1..5) {
         UbuntuDocker=$u.dockerd
         DesktopContainerd=$d.containerd
         DesktopDocker=$d.dockerd
-        HatchWorker=$u['hatch-linux']
-        HatchWindows=Read-WorkingSet @('hatch')
+        HatchWorker=$worker
+        HatchWindows=[long]($win.WorkingSet64/1024)
         DesktopWindows=Read-WorkingSet @('Docker Desktop','com.docker.backend','com.docker.build')
     }
     Start-Sleep -Milliseconds 300

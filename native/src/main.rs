@@ -7,7 +7,9 @@ mod grpc;
 #[path = "../../src/identity.rs"]
 mod identity;
 use identity::id;
+mod core;
 mod dev;
+mod endpoints;
 mod exited;
 mod fast;
 mod gateway;
@@ -17,6 +19,7 @@ mod isolated;
 mod logger;
 mod projects;
 mod service;
+mod shim;
 mod watch;
 #[path = "../../src/wire.rs"]
 mod wire;
@@ -126,6 +129,14 @@ fn check(c: &mut Command) -> Result<()> {
     Ok(())
 }
 fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("core-monitor") {
+        let a = std::env::args().collect::<Vec<_>>();
+        ensure!(a.len() == 4, "Invalid monitor request");
+        return core::monitor(&a[2], &a[3]);
+    }
+    if std::env::args_os().next().as_deref() == Some(std::ffi::OsStr::new(shim::PATH)) {
+        return shim::run(&std::env::args().skip(1).collect::<Vec<_>>());
+    }
     if std::env::args_os().len() == 1 && std::env::var_os("CONTAINER_ID").is_some() {
         return logger::run();
     }
@@ -143,6 +154,12 @@ async fn cli() -> Result<()> {
     } else {
         &args[..]
     };
+    if op == "core" {
+        return core::run(&args[1..]);
+    }
+    if core::dispatch(&args, sub)? {
+        return Ok(());
+    }
     if let Some(verb) = sub.first().map(String::as_str) {
         if matches!(verb, "kill" | "stop")
             && sub.len() == 2
@@ -171,8 +188,13 @@ async fn cli() -> Result<()> {
         return Ok(());
     }
     match op {
+        "compose" if args.get(1).is_some_and(|a| a == "start-parallel") => {
+            service::parallel(&args[2..]).await?
+        }
+        "network" if args == ["network", "endpoints"] => endpoints::show().await?,
+        "follow" if args.len() == 1 => service::follow().await?,
         "help" | "--help" => println!(
-            "Hatch Linux | dev NAME IMAGE PORT [IDLE_SECONDS] | watch SERVICE DIRECTORY | doctor | daemon | query inventory|native|running|tasks|metrics | builder start|stop|status | backup VOLUME SNAPSHOT | restore SNAPSHOT NEW_VOLUME | clone VOLUME NEW_VOLUME | fork PROJECT | sleep PROJECT | wake PROJECT | rebuild SERVICE | run | ps | compose | build | network | volume | images | logs | stats | exec"
+            "Hatch Linux | follow | network endpoints | compose start-parallel PROJECT SERVICE... | dev NAME IMAGE PORT [IDLE_SECONDS] | watch SERVICE DIRECTORY | doctor | daemon | query inventory|native|running|tasks|metrics | builder start|stop|status | backup VOLUME SNAPSHOT | restore SNAPSHOT NEW_VOLUME | clone VOLUME NEW_VOLUME | fork PROJECT | sleep PROJECT | wake PROJECT | rebuild SERVICE | run | ps | compose | build | network | volume | images | logs | stats | exec"
         ),
         "create" if isolated::available(&args) => isolated::create(&args).await?,
         "dev" => dev::run(&args[1..]).await?,

@@ -54,7 +54,7 @@ impl Grpc {
         Ok(Self(tx))
     }
     #[cfg(unix)]
-    pub async fn subscribe(&mut self, revision: &std::sync::atomic::AtomicU64) -> Result<()> {
+    pub async fn subscribe(&mut self, changed: impl Fn()) -> Result<()> {
         let req = Request::post("http://localhost/containerd.services.events.v1.Events/Subscribe")
             .header("content-type", "application/grpc")
             .header("te", "trailers")
@@ -63,7 +63,7 @@ impl Grpc {
         ensure!(res.status().is_success(), "Events unavailable");
         while let Some(frame) = res.body_mut().frame().await {
             if frame?.is_data() {
-                revision.fetch_add(1, std::sync::atomic::Ordering::Release);
+                changed();
             }
         }
         Ok(())
