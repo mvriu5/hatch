@@ -8,11 +8,23 @@ publish = false
 anyhow = "1"
 serde_json = "1"
 tokio = {version="1",features=["rt","net","process","io-util","io-std","macros","time","sync","signal"]}
-hyper = {version="1",features=["client","http1","http2"]}
+hyper = {version="1",features=["client","server","http1","http2"]}
 hyper-util = {version="0.1",features=["tokio"]}
 http-body-util = "0.1"
 prost = "0.14"
 libc = "0.2"
+serde = {version="1",features=["derive"]}
+# TLS without a C toolchain, so the musl worker still builds from Windows.
+rustls = {version="0.23",default-features=false,features=["std","tls12"]}
+tokio-rustls = {version="0.26",default-features=false,features=["tls12"]}
+rustls-graviola = "0.4"
+graviola = "0.4"
+rcgen = {version="0.14",default-features=false,features=["pem"]}
+time = "0.3"
+yaml-rust2 = {version="0.13",default-features=false}
+
+[dev-dependencies]
+tokio = {version="1",features=["test-util"]}
 
 
 [profile.release]

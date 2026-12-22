@@ -125,6 +125,45 @@ impl Grpc {
             .body(Full::new(Bytes::from_static(&[0; 5])))?;
         decode(&self.unary(req).await?)
     }
+    /// Stream raw event envelopes of one namespace. Messages can span HTTP/2 frames.
+    #[cfg(unix)]
+    pub async fn envelopes(&mut self, ns: &str, mut seen: impl FnMut(&[u8])) -> Result<()> {
+        #[derive(Message)]
+        struct Filters {
+            #[prost(string, repeated, tag = "1")]
+            filters: Vec<String>,
+        }
+        let msg = Filters {
+            filters: vec![format!("namespace=={ns}")],
+        }
+        .encode_to_vec();
+        let mut data = vec![0u8];
+        data.extend_from_slice(&(msg.len() as u32).to_be_bytes());
+        data.extend_from_slice(&msg);
+        let req = Request::post("http://localhost/containerd.services.events.v1.Events/Subscribe")
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .body(Full::new(Bytes::from(data)))?;
+        let mut res = self.0.send_request(req).await?;
+        ensure!(res.status().is_success(), "Events unavailable");
+        let mut pending: Vec<u8> = Vec::new();
+        while let Some(frame) = res.body_mut().frame().await {
+            let Ok(chunk) = frame?.into_data() else {
+                continue;
+            };
+            pending.extend_from_slice(&chunk);
+            while pending.len() >= 5 {
+                let size = u32::from_be_bytes(pending[1..5].try_into()?) as usize;
+                ensure!(pending[0] == 0 && size <= 1 << 20, "Invalid event frame");
+                if pending.len() < size + 5 {
+                    break;
+                }
+                seen(&pending[5..size + 5]);
+                pending.drain(..size + 5);
+            }
+        }
+        Ok(())
+    }
     async fn unary(&mut self, req: Request<Full<Bytes>>) -> Result<Bytes> {
         let res = self.0.send_request(req).await?;
         ensure!(

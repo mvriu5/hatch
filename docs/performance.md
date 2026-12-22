@@ -128,6 +128,52 @@ The Windows service startup target is 50 ms. The current native container start 
 
 Run [measure-pipe.ps1](../scripts/measure-pipe.ps1) with the Windows daemon active. Run [measure-native.sh](../scripts/measure-native.sh) with the Linux socket server active and [measure-wake.sh](../scripts/measure-wake.sh) with the test image preloaded. The native smoke test uses a temporary Compose project and local test volumes.
 
+## Gateway
+
+Measured on 2026-12-22 on the development PC with [measure-gateway.py](../scripts/measure-gateway.py). Start, resume, first response and released memory are separate results. Latency rows show the median of 5 rounds from inside Ubuntu, taken before the merge with Hatch Core.
+
+| Operation | Median | Range |
+| --- | ---: | ---: |
+| Start a stopped web container with the Linux CLI, bridge network | 730 ms | 692 to 1056 ms |
+| Resume a paused service until its port answers | 44 ms | 43 to 53 ms |
+| First HTTP response from a paused service | 46 ms | 44 to 55 ms |
+| Start a stopped service until its port answers | 743 ms | 672 to 1145 ms |
+| First HTTP response from a stopped service | 744 ms | 674 to 1146 ms |
+| HTTP response from a running service, new connection | 0.76 ms | 0.60 to 0.97 ms |
+
+These services have no dependencies. A chain of three stopped services usually woke in 2 to 3 seconds, for one request as well as for 50 concurrent ones. While other work kept the disk and CPU busy, single wakes took up to 24 seconds. A trace put nearly all of that time in the container starts of containerd, runc and CNI. After the merge, on a busier system, the medians were 80 ms to resume and 928 ms to start.
+
+The wall clock of the WSL instance used here jumped by about 3.3 seconds every 30 seconds. The scripts therefore use the monotonic clock. Timings taken with the wall clock on such a system are wrong.
+
+| Mode | Container memory before | After | Remaining shim |
+| --- | ---: | ---: | ---: |
+| Pause | 64.9 MiB | 64.9 MiB | 11.8 MiB |
+| Stop | 64.9 MiB | 0 MiB | 12.1 MiB |
+
+The test container holds 64 MiB of anonymous memory. The memory is released inside WSL. Windows gets it back only when WSL returns it, which depends on `autoMemoryReclaim`. The script also prints the change in `MemAvailable`, but unrelated processes dominate that number.
+
+Insights ran with one sample per second, ten times the default rate. The table shows CPU milliseconds per second in the gateway process over 6 seconds. 10 ms per second equal 1% of one core.
+
+| Containers | Without insights | With insights | Gateway RSS |
+| ---: | ---: | ---: | ---: |
+| 1 | 0.08 | 1.03 | 4.3 MiB |
+| 10 | 0.07 | 3.05 | 4.4 MiB |
+| 25 | 0.07 | 5.10 | 4.4 MiB |
+
+The highest value is about 0.5% of one core. The default interval should cost about a tenth of that. Each sample also makes containerd query its tasks. That share was too small to separate from unrelated work on the same PC: containerd used 39 to 60 ms per second without a gateway and 40 to 77 with insights.
+
+### Before and after
+
+[compare-builds.ps1](../scripts/compare-builds.ps1) alternates both builds in one run, so they see the same load. It measured commit `05d05aa` and commit `4fd3047`, before the merge with Hatch Core, with 25 samples each through the Windows CLI and daemon. The baseline was compiled with a private pipe name and worker path.
+
+| Operation | Before, median (P95) | After, median (P95) |
+| --- | ---: | ---: |
+| Start an isolated container | 64.3 ms (71.6) | 67.1 ms (79.8) |
+| Query tasks | 23.4 ms (29.3) | 24.5 ms (33.7) |
+| Kill | 46.3 ms (68.5) | 46.8 ms (70.1) |
+
+The medians differ by 0.5 to 2.8 ms, which is within the spread of each build. The Linux worker grew from 2.4 to 6.7 MB, mostly because of TLS. The charts above were not measured again.
+
 ## Development
 
 ~~~powershell

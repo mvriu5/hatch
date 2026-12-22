@@ -15,6 +15,7 @@ use tokio::{
 mod daemon;
 mod docker;
 mod grpc;
+mod host;
 mod identity;
 mod pipe;
 mod runtime;
@@ -29,7 +30,13 @@ fn managed(labels: &Value) -> bool {
     labels[LABEL] == "1" || labels["io.rust-engine.managed"] == "1"
 }
 
-const LINUX: &str = "/opt/hatch/hatch-linux";
+/// The override runs a worker next to an installed one, for example in tests.
+static LINUX: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    std::env::var("HATCH_LINUX")
+        .ok()
+        .filter(|p| p.starts_with('/'))
+        .unwrap_or_else(|| "/opt/hatch/hatch-linux".into())
+});
 fn linux() -> Command {
     let mut c = Command::new(r"C:\Windows\System32\wsl.exe");
     c.args(["-d", "Ubuntu", "-u", "root"]);
@@ -84,7 +91,7 @@ fn fast_native(args: &[String]) -> Result<bool> {
     Ok(false)
 }
 async fn native(args: &[String]) -> Result<()> {
-    let code = linux().args(["--exec", LINUX]).args(args).status().await?;
+    let code = linux().args(["--exec", &LINUX]).args(args).status().await?;
     ensure!(code.success(), "Native command failed ({code})");
     Ok(())
 }
@@ -273,26 +280,35 @@ async fn cli(args: Vec<String>) -> Result<()> {
     let op = args.first().map(String::as_str).unwrap_or("help");
     match (op, args.len()) {
         ("core", _) => {
-            let status = linux().args(["--exec", LINUX]).args(&args).status().await?;
+            let status = linux()
+                .args(["--exec", &LINUX])
+                .args(&args)
+                .status()
+                .await?;
             ensure!(status.success(), "Core command failed ({status})");
             return Ok(());
         }
         ("docker", _) => return docker::run(&args[1..]).await,
         ("native", _) => return native(&args[1..]).await,
+        ("doctor", _) => return host::doctor(&args[1..]).await,
+        ("https", _) => return host::https(&args[1..]).await,
+        ("gateway" | "domains" | "insights", _) => return native(&args).await,
         (
-            "dev" | "doctor" | "compose" | "build" | "network" | "volume" | "pull" | "images"
-            | "backup" | "clone" | "restore" | "fork" | "sleep" | "wake" | "rebuild" | "snapshots"
-            | "builder",
+            "dev" | "compose" | "build" | "network" | "volume" | "pull" | "images" | "backup"
+            | "clone" | "restore" | "fork" | "sleep" | "wake" | "rebuild" | "snapshots" | "builder",
             _,
         ) => return native(&args).await,
         ("daemon", 1) => return daemon::serve().await,
-        ("client", 2..=3) => return daemon::client(&args[1..]).await,
+        ("client", 2..=4) => return daemon::client(&args[1..]).await,
         ("tasks" | "running" | "watch", 1) => {
             return runtime::show(op == "running", op == "watch").await;
         }
         ("bench", 1) => return runtime::bench().await,
         ("serve" | "status" | "ps", 1) | ("start" | "stop" | "rm", 2) | ("run", 3..) => {}
         ("help" | "--help", _) => {
+            println!(
+                "Gateway: hatch gateway | domains | sleep | wake | https | insights | doctor. See docs/gateway.md."
+            );
             println!(
                 "hatch core load|import|create|start|ps|stop|rm|network|volume | docker COMMAND | native help | dev NAME IMAGE PORT [IDLE_SECONDS] | doctor | compose | build | network | volume | daemon | client inventory|running|native|tasks|metrics|start ID|shutdown | status | tasks | watch | bench | running | ps | serve | run NAME IMAGE [COMMAND ...] | start NAME | stop NAME | rm NAME"
             );

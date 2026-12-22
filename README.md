@@ -66,4 +66,6 @@ Open the printed address. If the browser cannot resolve the subdomain, use the p
 & $hatch builder stop
 ~~~
 
+See [domains, sleep, HTTPS, insights and doctor](docs/gateway.md) for the optional gateway.
+
 See the [command reference](docs/commands.md) for volume backups, project forks, idle services, the Node.js SDK and the optional Docker bridge. See [development and testing](docs/performance.md#development) to build and verify changes.

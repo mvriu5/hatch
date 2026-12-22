@@ -3,7 +3,17 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer};
 use tokio::sync::{Mutex, Semaphore};
-const NAME: &str = r"\\.\pipe\wsl-inventory-v1";
+/// The override lets a second instance run beside the installed service. The
+/// pipe keeps the same user-only access rules under every name.
+static NAME: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let name = std::env::var("HATCH_PIPE").unwrap_or_default();
+    let valid = (1..=64).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    format!(
+        r"\\.\pipe\{}",
+        if valid { &name } else { "wsl-inventory-v1" }
+    )
+});
 const LIMIT: usize = 16 * 1024 * 1024;
 
 // Coalesce bursts from concurrent UI readers. Never retain errors or large frames.
@@ -37,7 +47,7 @@ struct Session {
 impl Session {
     async fn open() -> Result<Self> {
         let mut child = linux()
-            .args(["--cd", "/", "--exec", LINUX, "session"])
+            .args(["--cd", "/", "--exec", &LINUX, "session"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .kill_on_drop(true)
@@ -78,8 +88,16 @@ impl Session {
 fn read_only(cmd: &str) -> bool {
     matches!(
         cmd,
-        "ping" | "inventory" | "running" | "native" | "metrics" | "tasks" | "core-running"
-    )
+        "ping"
+            | "inventory"
+            | "running"
+            | "native"
+            | "metrics"
+            | "tasks"
+            | "core-running"
+            | "gateway"
+            | "doctor"
+    ) || cmd.starts_with("insights ")
 }
 async fn request(session: &Mutex<Option<Session>>, cmd: &str) -> Result<Arc<Vec<u8>>> {
     let mut guard = session.lock().await;
@@ -133,7 +151,7 @@ async fn process(
 
 pub async fn serve() -> Result<()> {
     let acl = pipe::descriptor()?;
-    let mut listener = pipe::listen(NAME, true, &acl)?;
+    let mut listener = pipe::listen(&NAME, true, &acl)?;
     let shared = Arc::new(Mutex::new(Some(
         timeout(Duration::from_secs(40), Session::open()).await??,
     )));
@@ -145,7 +163,7 @@ pub async fn serve() -> Result<()> {
             _=tokio::signal::ctrl_c()=>return Ok(()),
             result=listener.connect()=>result?,
         }
-        let stream = std::mem::replace(&mut listener, pipe::listen(NAME, false, &acl)?);
+        let stream = std::mem::replace(&mut listener, pipe::listen(&NAME, false, &acl)?);
         if let Ok(permit) = slots.clone().try_acquire_owned() {
             let state = shared.clone();
             let notify = tx.clone();
@@ -155,6 +173,9 @@ pub async fn serve() -> Result<()> {
             });
         }
     }
+}
+pub async fn ask(cmd: &str) -> Result<Value> {
+    exchange(connect()?, cmd).await
 }
 pub async fn client(args: &[String]) -> Result<()> {
     let cmd = args.join(" ");
@@ -174,7 +195,7 @@ type Pipe = tokio::net::windows::named_pipe::NamedPipeClient;
 fn connect() -> std::io::Result<Pipe> {
     ClientOptions::new()
         .security_qos_flags(0x00100000)
-        .open(NAME)
+        .open(NAME.as_str())
 }
 
 // Fall back only before sending any bytes. A disconnected reply may mean
@@ -215,7 +236,7 @@ fn sync_request(cmd: &str) -> Result<Option<Value>> {
         .read(true)
         .write(true)
         .security_qos_flags(0x00100000)
-        .open(NAME)
+        .open(NAME.as_str())
     else {
         return Ok(None);
     };
@@ -312,7 +333,14 @@ mod tests {
         ] {
             assert!(!read_only(op));
         }
-        for op in ["inventory", "tasks", "running", "native"] {
+        for op in [
+            "inventory",
+            "tasks",
+            "running",
+            "native",
+            "gateway",
+            "insights 3600 demo",
+        ] {
             assert!(read_only(op));
         }
     }

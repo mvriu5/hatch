@@ -2,7 +2,8 @@ import {createConnection} from 'node:net'
 
 /** Local read-only client. All responses are live from Hatch or its short-lived inventory cache. */
 export function query(command, {timeout = 3000} = {}) {
-  if (!['ping', 'native', 'tasks', 'metrics', 'running', 'inventory'].includes(command)) {
+  if (!['ping', 'native', 'tasks', 'metrics', 'running', 'inventory', 'gateway', 'doctor'].includes(command) &&
+      !/^insights \d{2,7}( [A-Za-z0-9][\w.-]{0,79})?$/.test(command)) {
     throw new TypeError('Unknown read request')
   }
   return exchange(command, timeout)

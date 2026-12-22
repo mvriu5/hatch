@@ -271,6 +271,7 @@ impl State {
             "metrics" => Ok(
                 json!({"linuxPid":std::process::id(),"requests":self.requests.load(Ordering::Relaxed),"hits":self.hits.load(Ordering::Relaxed),"revision":self.revision.load(Ordering::Relaxed)}),
             ),
+            _ if let Some(result) = crate::gateway::protocol(cmd).await => result,
             _ if cmd.starts_with("native-kill ") => {
                 let key = &cmd["native-kill ".len()..];
                 ensure!(identity::full_id(key), "Expected full container ID");

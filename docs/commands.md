@@ -24,9 +24,12 @@ Run `hatch native help` for the full command list. The daemon handles eligible l
 | `hatch builder start`, `hatch build -t TAG .` | Start a transient BuildKit service and build a Dockerfile. Use `hatch builder stop` when finished. |
 | `hatch compose up -d` | Start a Compose project in the current directory. |
 | `hatch fork PROJECT` | Start the current Compose file under another project name. Explicit volume names, bind mounts and fixed ports may still overlap. |
-| `hatch sleep PROJECT`, `hatch wake PROJECT` | Stop or start that Compose project. |
+| `hatch sleep PROJECT`, `hatch wake PROJECT` | Stop or start that Compose project. `sleep plan` and `sleep enable` add an [automatic policy](gateway.md#sleep-and-wake). |
+| `hatch gateway start`, `hatch domains list` | Serve [local domains](gateway.md#domains) such as `web.shop.localhost`. |
+| `hatch https init` | Set up optional [local HTTPS](gateway.md#local-https). Trust stores change only with `--yes`. |
+| `hatch insights [PROJECT] [--since 24h]` | Show [resource history](gateway.md#insights). Export it with `--json` or `--csv`. |
 | `hatch rebuild SERVICE`, `hatch native watch SERVICE DIRECTORY` | Rebuild a service once or poll a source directory for changes and batch rebuilds. |
-| `hatch doctor` | Check binary paths, optional sockets and runtime versions. |
+| `hatch doctor [--json]` | Check WSL, tools, containerd, networking, storage, ports and certificates. [Repairs](gateway.md#doctor) need `--fix`. |
 
 For Linux, use the static `hatch-linux` binary directly as root without the `native` prefix. For example, `/opt/hatch/hatch-linux ps -a` lists the same namespace. To run the optional Linux socket server, use `/opt/hatch/hatch-linux daemon`. Query it from another shell with `/opt/hatch/hatch-linux query tasks`. Windows starts its own worker over stdio.
 
