@@ -2,14 +2,15 @@
 
 ## Reproduce the chart
 
-Use PowerShell 7.3+ and Node.js 20+ from the repository root. Build and install both binaries from this checkout. Start Docker Desktop, Ubuntu Docker and the Hatch daemon. Make the same amd64 image available in all four stores.
+The comparison covers Core and three Docker clients. Both the native CLI and SDK now use Core. See [443ea3f](https://github.com/mvriu5/hatch/tree/443ea3f) for the previous five-backend comparison.
+
+Use PowerShell 7.3+ and Node.js 20+ from the repository root. Build and install both binaries from this checkout. Start Docker Desktop, Ubuntu Docker and the Hatch daemon. Make the same amd64 image available in all three stores.
 
 ~~~powershell
 docker --context desktop-linux pull nginx:1.31.10-alpine-otel
 wsl -d Ubuntu --exec /usr/bin/docker pull nginx:1.31.10-alpine-otel
-wsl -d Ubuntu -u root --exec ctr -n hatch images pull docker.io/library/nginx:1.31.10-alpine-otel
 wsl -d Ubuntu -u root --exec sh scripts/install-core.sh
-.\target\release\hatch.exe core import nginx:1.31.10-alpine-otel
+.\target\release\hatch.exe core pull nginx:1.31.10-alpine-otel
 .\scripts\benchmark.ps1 -LowLoad -CompareDesktop -Rounds 9 -MeasureLauncher -PublishResults
 node scripts/chart.mjs --check
 ~~~
@@ -26,21 +27,18 @@ The chart compares nine measured starts per backend. With `-LowLoad`, the script
 
 ### Windows CLI results on 2026-12-22
 
-A separate Core-only validation also met the median target at 31.69 ms. The nine starts in order were 31.69, 28.55, 42.25, 35.47, 35.11, 27.95, 31.94, 29.13 and 27.57 ms. Pre-start CPU ranged from 8.69% to 16.83%. The chart below the README heading uses the five-backend comparison exclusively.
-
-The median Core start was **27.50 ms**. Seven of nine samples met the 35 ms target. The range was 25.51–46.68 ms. Each command used a fresh Windows process, a warm worker and an existing container ID. The CLI reads short pipe replies into a stack buffer. The service buffers WSL reads so the header and payload can arrive together. A disconnected client does not replay a start.
+All nine Core starts finished under 35 ms. The median was **26.62 ms**, with a range of 25.27–33.24 ms. Each measurement used a fresh Windows CLI process, a warm worker and a pre-created container. The Core catalog already held 29 stopped containers.
 
 | Backend | Start | Running IDs | Kill |
 | --- | ---: | ---: | ---: |
-| Hatch Core | 27.50 ms | 17.64 ms | 38.90 ms |
-| Hatch native (containerd) | 65.02 ms | 29.24 ms | 52.69 ms |
-| Hatch + Docker | 152.70 ms | 20.15 ms | 216.51 ms |
-| Docker Desktop | 195.41 ms | 120.54 ms | 149.91 ms |
-| Docker in WSL 2 | 265.68 ms | 169.96 ms | 209.22 ms |
+| Hatch Core | 26.62 ms | 17.61 ms | 37.82 ms |
+| Hatch + Docker | 133.25 ms | 30.39 ms | 193.99 ms |
+| Docker Desktop | 198.13 ms | 94.48 ms | 134.68 ms |
+| Docker in WSL 2 | 235.80 ms | 153.00 ms | 196.76 ms |
 
-System CPU averaged 19.53% at preflight, 14.66% before the 45 timed starts and 35.35% during the operations. The highest pre-start sample was 19.71%. The idle worker used 5.03 MiB RSS. The Windows service used 7.44 MiB of working set. The latter is above the 5 MiB goal.
+System CPU averaged 10.10% at preflight, 10.34% before the 36 timed starts and 26.85% during the operations. The highest pre-start sample was 19.53%. The idle worker used 3.94 MiB RSS. The Windows service used 7.32 MiB of working set, above the 5 MiB goal.
 
-A separate persistent PowerShell client measured median Core starts of 11.82 ms by ID and 12.99 ms by name. These nine samples per mode exclude CLI launch and had no per-call CPU gate. The chart's SDK row uses the native containerd backend.
+The chart's persistent Node.js SDK client measured median starts of 8.70 ms by ID and 8.66 ms by name. A separate persistent PowerShell client measured 9.42 ms by ID and 9.82 ms by name. Both omit CLI launch and use nine samples per mode without per-call CPU gating.
 
 The [preceding high-load comparison](https://github.com/mvriu5/hatch/blob/1392300/docs/benchmarks.json) recorded 110.85 ms for Core at 99.89% active CPU. The different system load prevents attributing the entire difference to code changes.
 
@@ -73,6 +71,8 @@ Core uses the same executable, image digest, isolation settings, process command
 Run `pwsh -File scripts/measure-core.ps1` separately for the PowerShell command in an existing shell. It measures through the validated pipe response and verifies the running ID after each sample. Use `bash scripts/core-smoke.sh` as Ubuntu root to verify execution with the containerd socket hidden inside a private mount namespace.
 
 ## Native start path
+
+The following sections describe the retired containerd path and earlier experiments. They are historical results. For current runtime setup see [Hatch Core](core.md).
 
 The Windows CLI routes a single full container ID through the resident worker for both `hatch native start ID` and `hatch native container start ID`. For a single unambiguous name up to 78 ASCII characters, the worker resolves the Hatch name reservation and verifies the container label before starting the task. Hex-only names, multiple IDs and commands with flags retain the CLI path. The worker can decline an unsupported request before mutation. If the pipe cannot be opened, the CLI can still launch WSL. After sending a request it never retries a start. Check `hatch native ps -a` after an ambiguous failure. Restart the daemon after upgrading both binaries.
 

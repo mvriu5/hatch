@@ -266,6 +266,7 @@ impl Collector {
             let elapsed = step.unwrap_or(0.0);
             let Some(task) = task else {
                 b.stopped += elapsed;
+                s.seen.insert(c.id.clone());
                 s.counters.remove(&c.id);
                 continue;
             };

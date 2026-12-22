@@ -63,7 +63,7 @@ fn references(kind: &str, name: &str) -> Result<Vec<String>> {
     let mut refs = vec![];
     for d in dirs(BASE)? {
         let m = read(&d.join("meta"))?;
-        if (kind == NETWORK && m["NetworkMode"] == name)
+        if (kind == NETWORK && (m["NetworkMode"] == name || m["SecondaryNetwork"] == name))
             || (kind == VOLUME && mounts(&m).iter().any(|v| v["Name"] == name))
         {
             refs.push(m["id"].as_str().context("Invalid container")?.to_string());
@@ -222,13 +222,7 @@ pub fn attach(
             matches!(mode, "ro" | "rw") && parts.next().is_none(),
             "Expected ro or rw"
         );
-        let mut src = resource(VOLUME, name)?.join("data");
-        if !standalone()
-            && !src.exists()
-            && let Some(old) = legacy::volume(name)
-        {
-            src = old;
-        }
+        let src = resource(VOLUME, name)?.join("data");
         ensure!(src.is_dir(), "Create the named volume first");
         for m in &result {
             let prev = Path::new(m["Destination"].as_str().unwrap());
@@ -263,7 +257,7 @@ pub fn attach(
     Ok(result)
 }
 pub fn inventory(args: &[String]) -> Result<bool> {
-    if args == ["network", "ls", "--format", "{{json .}}"] && !compat_available() {
+    if args == ["network", "ls", "--format", "{{json .}}"] {
         for n in names(NETWORK)? {
             let mut item = info(NETWORK, &n)?;
             item["ID"] = item["Id"].clone();
@@ -271,9 +265,7 @@ pub fn inventory(args: &[String]) -> Result<bool> {
         }
         return Ok(true);
     }
-    if args == ["system", "df", "-v", "--format", "{{json .}}"]
-        && (!compat_available() || !names(VOLUME)?.is_empty())
-    {
+    if args == ["system", "df", "-v", "--format", "{{json .}}"] {
         let mut df = json!({"Volumes":[]});
         if df["Volumes"].is_null() {
             df["Volumes"] = json!([])
@@ -288,17 +280,6 @@ pub fn inventory(args: &[String]) -> Result<bool> {
         }
         println!("{df}");
         return Ok(true);
-    }
-    if !standalone()
-        && let [kind, op, keys @ ..] = args
-        && matches!(kind.as_str(), NETWORK | VOLUME)
-        && op == "rm"
-    {
-        for n in keys {
-            if valid(n) && resource(kind, n)?.is_dir() {
-                anyhow::bail!("Use hatch core {kind} rm {n} for Core resources")
-            }
-        }
     }
     if let [kind, op, n] = args
         && matches!(kind.as_str(), NETWORK | VOLUME)

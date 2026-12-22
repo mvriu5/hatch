@@ -1,5 +1,5 @@
 use super::*;
-use std::{fs, process::Stdio};
+use std::fs;
 const STORE: &str = "/var/lib/hatch/backups";
 fn valid(s: &str) -> Result<&str> {
     ensure!(
@@ -11,19 +11,6 @@ fn valid(s: &str) -> Result<&str> {
         "Invalid resource name"
     );
     Ok(s)
-}
-fn volume(name: &str) -> Result<String> {
-    let base = Path::new("/var/lib/hatch/nerdctl/1935db59/volumes/hatch");
-    let path = base.join(valid(name)?).join("_data");
-    let dir = fs::canonicalize(&path)?;
-    ensure!(
-        dir == path && dir.is_dir(),
-        "Only local Hatch volumes supported"
-    );
-    Ok(dir.to_str().context("Invalid volume path")?.into())
-}
-fn backup(name: &str, snap: &str) -> Result<()> {
-    save(&volume(name)?, snap)
 }
 fn save(mount: &str, snap: &str) -> Result<()> {
     let path = format!("{STORE}/{}.tar", valid(snap)?);
@@ -38,23 +25,13 @@ fn save(mount: &str, snap: &str) -> Result<()> {
     let _ = fs::remove_file(temp);
     complete
 }
-fn restore(snap: &str, new: &str) -> Result<()> {
-    let path = format!("{STORE}/{}.tar", valid(snap)?);
-    ensure!(Path::new(&path).is_file(), "Snapshot missing");
-    let new = valid(new)?;
-    ensure!(legacy::volume(new).is_none(), "Destination already exists");
-    core::restore_volume(new, Path::new(&path))
-}
 pub fn core_run(a: &[String]) -> Result<()> {
     let args = a.iter().map(String::as_str).collect::<Vec<_>>();
     if args.as_slice() == ["snapshots"] {
         return run(a);
     }
     let source = |n: &str| -> Result<String> {
-        ensure!(
-            valid(n)?.starts_with("core-") || standalone(),
-            "Use a Core volume name"
-        );
+        valid(n)?;
         let path = Path::new("/var/lib/hatch/core/volumes")
             .join(n)
             .join("data");
@@ -91,11 +68,6 @@ pub fn core_run(a: &[String]) -> Result<()> {
 }
 pub fn run(a: &[String]) -> Result<()> {
     let args = a.iter().map(String::as_str).collect::<Vec<_>>();
-    if matches!(args[0], "clone" | "backup")
-        && args.get(1).is_some_and(|v| legacy::volume(v).is_none())
-    {
-        return core_run(a);
-    }
     if matches!(args[0], "backup" | "restore" | "snapshots" | "clone") {
         fs::create_dir_all(STORE)?;
         let mut perms = fs::metadata(STORE)?.permissions();
@@ -121,12 +93,17 @@ pub fn run(a: &[String]) -> Result<()> {
                     "--property=RuntimeDirectory=hatch-buildkit",
                     "--property=RuntimeDirectoryMode=0700",
                     &format!("--setenv=PATH={BINPATH}"),
-                    &format!("{TOOLS}/bin/buildkitd"),
-                    "--root=/var/lib/hatch/buildkit",
+                    core::builder::tool("buildkitd")?
+                        .get_program()
+                        .to_str()
+                        .context("Invalid tool path")?,
+                    "--root=/var/lib/hatch/buildkit-oci",
                     &format!("--addr={BUILDKIT}"),
-                    "--oci-worker=false",
-                    "--containerd-worker=true",
-                    "--containerd-worker-addr=/run/containerd/containerd.sock",
+                    "--containerd-worker=false",
+                    "--oci-worker=true",
+                    "--oci-worker-binary",
+                    isolated::CRUN,
+                    "--oci-worker-snapshotter=native",
                 ]),
         ),
         ["builder", action @ ("status" | "stop")] => {
@@ -147,52 +124,7 @@ pub fn run(a: &[String]) -> Result<()> {
             }
             Ok(())
         }
-        ["backup", vol, snap] => backup(vol, snap),
-        ["restore", snap, vol] => restore(snap, vol),
-        ["clone", src, dst] => {
-            let snap = format!("clone-{}", std::process::id());
-            backup(src, &snap)?;
-            let result = restore(&snap, dst);
-            fs::remove_file(format!("{STORE}/{snap}.tar"))?;
-            result
-        }
         ["rebuild", service] => core::compose::rebuild(valid(service)?),
-        ["import-docker", image] => {
-            ensure!(
-                !image.starts_with('-') && image.contains('/'),
-                "Use a fully qualified image reference"
-            );
-            let mut export = Command::new("/usr/bin/ctr")
-                .args([
-                    "-n",
-                    "moby",
-                    "images",
-                    "export",
-                    "--platform",
-                    "linux/amd64",
-                    "-",
-                    image,
-                ])
-                .stdout(Stdio::piped())
-                .spawn()?;
-            let load = check(
-                Command::new("/usr/bin/ctr")
-                    .args([
-                        "--address",
-                        CTR,
-                        "-n",
-                        "hatch",
-                        "images",
-                        "import",
-                        "--platform",
-                        "linux/amd64",
-                        "-",
-                    ])
-                    .stdin(export.stdout.take().unwrap()),
-            );
-            ensure!(export.wait()?.success(), "Image export failed");
-            load
-        }
         _ => anyhow::bail!("Check hatch native help"),
     }
 }

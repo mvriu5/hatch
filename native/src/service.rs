@@ -1,5 +1,4 @@
 use super::*;
-use crate::grpc::Grpc;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, body::Bytes, client::conn::http1};
 use hyper_util::rt::TokioIo;
@@ -28,7 +27,6 @@ struct Cache {
 struct State {
     core_only: bool,
     docker: Mutex<Option<Tx>>,
-    grpc: Mutex<Option<Grpc>>,
     inventory: Mutex<Cache>,
     native: Mutex<Cache>,
     task_cache: Mutex<Cache>,
@@ -37,19 +35,9 @@ struct State {
     hits: AtomicU64,
     requests: AtomicU64,
 }
-#[path = "native_catalog.rs"]
-pub(crate) mod catalog;
 impl State {
     fn new() -> Arc<Self> {
-        if standalone() {
-            return Arc::new(Self {
-                core_only: true,
-                ..Self::default()
-            });
-        }
-        let state = Arc::new(Self::default());
-        tokio::spawn(events(state.revision.clone(), None));
-        state
+        Arc::new(Self::default())
     }
     async fn docker(&self, method: &str, path: &str) -> Result<Value> {
         let mut guard = self.docker.lock().await;
@@ -87,27 +75,6 @@ impl State {
             Ok(serde_json::from_slice(&body)?)
         }
     }
-    async fn connection(&self) -> Result<Grpc> {
-        let mut slot = self.grpc.lock().await;
-        if slot.is_none() {
-            *slot = Some(Grpc::connect(UnixStream::connect(CTR).await?).await?);
-        }
-        Ok(slot.as_ref().unwrap().clone())
-    }
-    async fn tasks(&self, ns: &str) -> Result<Vec<Value>> {
-        let mut client = self.connection().await?;
-        match client.list(ns).await {
-            Ok(response) => Ok(response
-                .tasks
-                .into_iter()
-                .map(|t| json!({"id":t.id,"pid":t.pid,"status":t.state}))
-                .collect()),
-            Err(e) => {
-                *self.grpc.lock().await = None;
-                Err(e)
-            }
-        }
-    }
     async fn generation(&self) -> u64 {
         let stamp = core::stamp();
         let mut last = self.core_stamp.lock().await;
@@ -134,10 +101,7 @@ impl State {
             self.hits.fetch_add(1, Ordering::Relaxed);
             return Ok(value.clone());
         }
-        let mut tasks = core::tasks()?;
-        if !self.core_only && Path::new(CTR).exists() {
-            tasks.extend(self.tasks("hatch").await?);
-        }
+        let tasks = core::tasks()?;
         let data = json!({"tasks":tasks});
         let mut bytes = Vec::new();
         wire::reply(&mut bytes, &data, LIMIT).await?;
@@ -160,17 +124,7 @@ impl State {
             return Ok(value.clone());
         }
         let data = if native {
-            let mut items = core::rows()?;
-            if !self.core_only && Path::new(CTR).exists() {
-                let rpc = self.connection().await?;
-                match catalog::rows(rpc).await {
-                    Ok(rows) => items.extend(rows),
-                    Err(_) => {
-                        *self.grpc.lock().await = None;
-                        items.extend(catalog::rows(self.connection().await?).await?);
-                    }
-                }
-            }
+            let items = core::rows()?;
             json!({"version":1,"source":"Hatch","items":items})
         } else {
             let rows = self.docker("GET", "/containers/json?all=1").await?;
@@ -228,71 +182,35 @@ impl State {
                     json!({"core":key,"id":id,"direct":true, (if op=="kill"{"killed"}else if op=="stop"{"stopped"}else{"started"}):key}),
                 );
             }
-            ensure!(!verb.starts_with("core-"), "Unknown Core container");
+            anyhow::bail!("Unknown Hatch container");
         }
         ensure!(
-            !self.core_only || matches!(cmd, "ping" | "metrics" | "core-running"),
+            !self.core_only || matches!(cmd, "ping" | "metrics" | "core-running" | "running"),
             "Unsupported in Core-only session"
         );
         match cmd {
-            "core-running" => Ok(
+            // The Windows Docker client pairs this query with client start.
+            // Native lists use tasks and never need the Docker socket.
+            "running" if !self.core_only => {
+                let containers = self.docker("GET", "/containers/json").await?;
+                let ids = containers
+                    .as_array()
+                    .context("Expected Docker container list")?
+                    .iter()
+                    .filter(|v| v["State"] == "running")
+                    .map(id)
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(json!({"ids":ids}))
+            }
+            "running" | "core-running" => Ok(
                 json!({"ids":core::tasks()?.iter().filter(|v|v["status"]==2).map(|v|v["id"].clone()).collect::<Vec<_>>()}),
             ),
             "ping" => Ok(json!({"version":1,"ready":true})),
-
-            "running" => Ok(
-                json!({"ids":self.tasks("moby").await?.iter().filter(|v|v["status"]==2).map(|v|v["id"].clone()).collect::<Vec<_>>()}),
-            ),
 
             "metrics" => Ok(
                 json!({"coreOnly":self.core_only,"linuxPid":std::process::id(),"requests":self.requests.load(Ordering::Relaxed),"hits":self.hits.load(Ordering::Relaxed),"revision":self.revision.load(Ordering::Relaxed)}),
             ),
             _ if let Some(result) = crate::gateway::protocol(cmd).await => result,
-            _ if cmd.starts_with("native-kill ") => {
-                let key = &cmd["native-kill ".len()..];
-                ensure!(identity::full_id(key), "Expected full container ID");
-                let result = crate::fast::kill(self.connection().await?, key).await;
-                if result.is_err() {
-                    *self.grpc.lock().await = None;
-                }
-                self.revision.fetch_add(1, Ordering::Release);
-                if result? {
-                    Ok(json!({"killed":key}))
-                } else {
-                    Ok(json!({"unsupported":true}))
-                }
-            }
-            _ if cmd.starts_with("native-start-name ") => {
-                let name = &cmd["native-start-name ".len()..];
-                ensure!(identity::routable_name(name), "Invalid native name");
-                let Ok(id) = std::fs::read_to_string(Path::new(crate::isolated::NAMES).join(name))
-                else {
-                    return Ok(json!({"unsupported":true}));
-                };
-                ensure!(identity::full_id(&id), "Invalid name reservation");
-                let result = crate::fast::start(self.connection().await?, &id, Some(name)).await;
-                if result.is_err() {
-                    *self.grpc.lock().await = None;
-                }
-                if !result? {
-                    return Ok(json!({"unsupported":true}));
-                }
-                self.revision.fetch_add(1, Ordering::Release);
-                Ok(json!({"started":name,"id":id,"direct":true}))
-            }
-            _ if cmd.starts_with("native-start ") => {
-                let key = &cmd["native-start ".len()..];
-                ensure!(identity::full_id(key), "Expected full container ID");
-                let result = crate::fast::start(self.connection().await?, key, None).await;
-                if result.is_err() {
-                    *self.grpc.lock().await = None;
-                }
-                if result? {
-                    self.revision.fetch_add(1, Ordering::Release);
-                    return Ok(json!({"started":key,"direct":true}));
-                }
-                anyhow::bail!("Unsupported stored runtime configuration")
-            }
             _ => {
                 let key = cmd.strip_prefix("start ").context("Unknown command")?;
                 ensure!(identity::full_id(key), "Expected full container ID");
@@ -312,28 +230,6 @@ impl State {
                 Ok(json!({"started":key}))
             }
         }
-    }
-}
-// A dropped event stream invalidates the cache. TTL also covers Docker-only renames.
-async fn events(revision: Arc<AtomicU64>, notify: Option<Arc<tokio::sync::Notify>>) {
-    loop {
-        if let Ok(socket) = UnixStream::connect(CTR).await
-            && let Ok(mut grpc) = Grpc::connect(socket).await
-        {
-            let _ = grpc
-                .subscribe(|| {
-                    revision.fetch_add(1, Ordering::Release);
-                    if let Some(n) = &notify {
-                        n.notify_one();
-                    }
-                })
-                .await;
-        }
-        revision.fetch_add(1, Ordering::Release);
-        if let Some(n) = &notify {
-            n.notify_one();
-        }
-        sleep(Duration::from_secs(2)).await;
     }
 }
 async fn stream<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
@@ -440,8 +336,6 @@ pub async fn query(args: &[String]) -> Result<()> {
 
 pub async fn follow() -> Result<()> {
     let state = State::default();
-    let changed = Arc::new(tokio::sync::Notify::new());
-    tokio::spawn(events(state.revision.clone(), Some(changed.clone())));
     let mut last: Option<Arc<Vec<u8>>> = None;
     let mut out = tokio::io::stdout();
     loop {
@@ -452,8 +346,7 @@ pub async fn follow() -> Result<()> {
             out.flush().await?;
             last = Some(frame);
         }
-        let _ = timeout(Duration::from_secs(30), changed.notified()).await;
-        sleep(Duration::from_millis(60)).await;
+        sleep(Duration::from_millis(350)).await;
     }
 }
 pub async fn parallel(args: &[String]) -> Result<()> {
@@ -462,7 +355,7 @@ pub async fn parallel(args: &[String]) -> Result<()> {
         "Expected PROJECT SERVICE [SERVICE ...]"
     );
     let state = Arc::new(State {
-        core_only: standalone(),
+        core_only: true,
         ..State::default()
     });
     let snapshot: Value = serde_json::from_slice(&state.inventory(true).await?[4..])?;

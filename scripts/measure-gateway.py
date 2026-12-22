@@ -5,7 +5,7 @@ Run as WSL root: python3 scripts/measure-gateway.py [BINARY] [--rounds N] [--sec
 Uses one temporary Compose project and private state directories. Prints JSON.
 Start, resume, first HTTP response and released memory are separate results.
 """
-import http.client, json, os, shutil, statistics, subprocess, sys, tempfile, time, uuid
+import socket, http.client, json, os, shutil, statistics, subprocess, sys, tempfile, time, uuid
 
 args = sys.argv[1:]
 
@@ -21,25 +21,26 @@ def option(name, default):
 
 ROUNDS = option("--rounds", 7)
 SECONDS = option("--seconds", 6)
-BIN = os.path.abspath(args[0]) if args else "/opt/hatch/hatch-linux"
+BIN = os.path.abspath(args[0]) if args else "/opt/hatch/hatch-core-linux"
 KEY = "hatch-test-" + uuid.uuid4().hex[:8]
 work = tempfile.mkdtemp(prefix=KEY)
-COMPOSE = """
+with socket.create_server(("127.0.0.1", 0)) as listener:
+    port = listener.getsockname()[1]
+COMPOSE = f"""
 services:
   web:
-    image: nginx:1.31.10-alpine-otel
-    ports: ["127.0.0.1::80"]
+    image: busybox:1.37
+    command: ["sh", "-c", "trap 'exit 0' TERM; echo ok >/dev/shm/index.html; httpd -f -p 80 -h /dev/shm & wait"]
+    ports: ["127.0.0.1:{port}:80"]
   ballast:
     image: busybox:1.37
-    stop_signal: SIGKILL
-    command: ["sh", "-c", "x=$$(head -c 67108864 /dev/zero | tr '\\\\0' x); echo ready; while :; do sleep 60; done"]
+    command: ["sh", "-c", "x=\x60head -c 67108864 /dev/zero | tr '\\\\0' x\x60; echo ready; while :; do sleep 60; done"]
 """
 MANY = """
 services:
 """ + "".join(f"""  s{i}:
     image: busybox:1.37
-    init: true
-    command: ["sleep", "600"]
+    command: ["sh", "-c", "trap 'exit 0' TERM; sleep 600 & wait"]
 """ for i in range(25))
 gateways = []
 
@@ -73,16 +74,17 @@ def stop(p):
     gateways.remove(p)
 
 
+def rows():
+    return [r for r in map(json.loads, hatch("ps", "-a", "--format", "{{json .}}").splitlines()) if r["Project"] == KEY]
+
+
 def ids():
-    out = subprocess.run(["ctr", "-n", "hatch", "containers", "ls", "-q", f'labels."com.docker.compose.project"=={KEY}'], capture_output=True, text=True, check=True).stdout
-    return out.split()
+    return [r["ID"] for r in rows()]
 
 
 def task(name):
-    cid = next(i for i in ids() if hatch("inspect", "--format={{.Name}}", i).strip().strip("/") == f"{KEY}-{name}-1")
-    rows = subprocess.run(["ctr", "-n", "hatch", "tasks", "ls"], capture_output=True, text=True, check=True).stdout
-    pid = next((l.split()[1] for l in rows.splitlines() if l.startswith(cid)), None)
-    return cid, pid
+    row = next(r for r in rows() if r["Service"] == name)
+    return row["ID"], row["Pid"]
 
 
 def cgroup(pid):
@@ -102,17 +104,6 @@ def cpu(pid):
         except OSError:
             pass
     return total / 1e6
-
-
-def shim(cid):
-    for p in filter(str.isdigit, os.listdir("/proc")):
-        try:
-            c = open(f"/proc/{p}/cmdline").read()
-        except OSError:
-            continue
-        if "containerd-shim" in c and cid in c:
-            return int(p)
-    return None
 
 
 def state(service):
@@ -150,7 +141,7 @@ def available():
 
 def latency(result):
     open(work + "/compose.yaml", "w").write(COMPOSE)
-    hatch("compose", "-p", KEY, "up", "-d", "--pull", "never")
+    hatch("compose", "-p", KEY, "up", "-d")
     cid, _ = task("web")
     starts = []
     for _ in range(ROUNDS):
@@ -193,9 +184,7 @@ def latency(result):
         wait("ballast", "paused" if mode == "pause" else "stopped")
         time.sleep(1)
         after = int(open(group + "/memory.current").read()) if os.path.exists(group) else 0
-        left = shim(cid)
         result[f"{mode}_memory"] = {"cgroup_before_mib": round(before / 2**20, 1), "cgroup_after_mib": round(after / 2**20, 1),
-                                    "remaining_shim_rss_mib": round(rss(left) / 1024, 1) if left else 0,
                                     "host_available_change_mib": round((available() - host_before) / 1024, 1)}
     hatch("sleep", "disable", KEY)
     stop(p)
@@ -203,27 +192,26 @@ def latency(result):
 
 
 def overhead(result):
-    open(work + "/compose.yaml", "w").write(MANY)
-    daemon = int(subprocess.run(["pidof", "containerd"], capture_output=True, text=True).stdout.split()[0])
     result["overhead"] = []
     for count in (1, 10, 25):
-        hatch("compose", "-p", KEY, "up", "-d", "--pull", "never", *[f"s{i}" for i in range(count)])
+        open(work + "/compose.yaml", "w").write("services:\n" + "".join(MANY.splitlines(keepends=True)[2:2+count*3]))
+        hatch("compose", "-p", KEY, "up", "-d")
         time.sleep(3)
         # One sample per second instead of one in ten makes the cost measurable.
         for variant, options in (("no gateway", None), ("off", ["--no-insights"]), ("on", ["--insights-interval", "1"])):
             p = gateway(f"{variant}{count}", *options) if options else None
             time.sleep(2)
             # Threads that exit would lower the sum, so only the difference of long-lived ones counts.
-            begin, base, clock = cpu(p.pid) if p else 0, cpu(daemon), time.monotonic()
+            begin, clock = cpu(p.pid) if p else 0, time.monotonic()
             time.sleep(SECONDS)
             span = time.monotonic() - clock
             result["overhead"].append({
                 "containers": count, "insights": variant,
                 "gateway_cpu_ms_per_s": round((cpu(p.pid) - begin) / span, 3) if p else 0,
-                "containerd_cpu_ms_per_s": round((cpu(daemon) - base) / span, 3),
                 "gateway_rss_mib": round(rss(p.pid) / 1024, 1) if p else 0, "load": os.getloadavg()[0]})
             if p:
                 stop(p)
+        hatch("compose", "-p", KEY, "down")
 
 
 def main():

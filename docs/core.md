@@ -1,10 +1,10 @@
 # Hatch Core
 
-Fresh installations use Hatch Core, a Rust backend for isolated workloads with read-only root filesystems. Hatch manages the image catalog, container filesystems, lifecycle, logs and exit state. It calls crun for OCI execution. Loading a local OCI image and running it require neither Docker Desktop nor containerd.
+Fresh installations use Hatch Core, a Rust backend for isolated workloads with read-only root filesystems by default. Hatch manages the image catalog, container filesystems, lifecycle, logs and exit state. It calls crun for OCI execution. Loading a local OCI image and running it require neither Docker Desktop nor containerd.
 
 ## Standalone installation
 
-On Windows x64 with Ubuntu amd64 in WSL 2, use the Rust MSVC toolchain, Git, PowerShell 7.3+, curl, iproute2 and Ubuntu package indexes. Run these commands in the repository. The default installer sets up the Rust worker, crun, umoci and Skopeo without downloading nerdctl, CNI or the containerd shim. It leaves any installed compatibility backend in place.
+On Windows x64 with Ubuntu amd64 in WSL 2, use the Rust MSVC toolchain, Git, PowerShell 7.3+, curl, iproute2 and Ubuntu package indexes. Run these commands in the repository. The default installer sets up the Rust worker, crun, umoci and Skopeo without downloading nerdctl, CNI or the containerd shim. Use the [side-by-side installer](migration.md) if an existing installation still owns containerd workloads.
 
 ```powershell
 rustup target add x86_64-unknown-linux-musl
@@ -16,15 +16,15 @@ $h = (Resolve-Path .\target\release\hatch.exe).Path
 
 Short image names resolve against Docker Hub. Use a fully qualified reference for other public registries. The pull uses Skopeo with anonymous access, verified HTTPS and Linux amd64 selection. It stores the converted OCI layout in a private temporary directory and imports the unpacked image under the supplied name. The recorded digest describes the OCI copy. Registry manifest conversion can change that digest. Use trusted images. Only the pull step needs registry access.
 
-For a dedicated inventory session run `hatch daemon --core-only` in the foreground with the regular daemon stopped. Check `hatch client metrics` for `coreOnly: true`. This worker skips containerd event subscriptions and lists only Core workloads on the native inventory and task endpoints. Docker requests and the compatibility gateway need the default daemon. On mixed installations, launch the daemon and Diffy with `HATCH_CORE_ONLY=1` in their environment to route native CLI operations and the inventory to Core together. Setting it in one shell does not change running processes. Clear the variable and restart both for the combined inventory. The Docker CLI bridge remains separate. Existing containers and volumes are never migrated implicitly.
+Use `hatch daemon --core-only` to disable Docker operations on the inventory pipe. Both daemon modes serve the Core inventory. The explicit Docker CLI bridge is separate.
 
 The standalone CLI supports detached `run -d` and synchronous, network-disabled `run --rm` jobs. Diffy can use these for file listings and TAR transfers. Only a single regular Windows archive file under `/mnt` can be staged at `/archive.tar`. Export requires an empty file. Core supports `backup VOLUME SNAPSHOT`, `clone VOLUME NEW_VOLUME` and `restore SNAPSHOT NEW_VOLUME`. Stop writers before copying. Use trusted local snapshots.
 
-Core development services must work with a read-only root and no capabilities. For example, the standard nginx configuration writes to `/var/cache/nginx` and fails in this mode. Existing mixed installations keep the original `dev` implementation. Use `-Legacy` on the installer only when you need the older containerd integration. The adapter uses containerd, ctr and CNI directly. See the [migration limits](roadmap.md#legacy-compatibility).
+New Core services default to a read-only root and no capabilities. Use `--writable` for a private writable container root, or `read_only: false` in Compose. For example, the standard nginx configuration writes to `/var/cache/nginx` and fails in this mode. See [migration](migration.md) for the supported transition.
 
 ## Local builds
 
-Install `buildkitd` and `buildctl` under `/usr/bin`, `/usr/local/bin` or `/opt/hatch/buildkit/bin`. The existing compatibility bundle also provides both executables. They are optional and the Core installer does not fetch them.
+Install `buildkitd` and `buildctl` under `/usr/bin`, `/usr/local/bin` or `/opt/hatch/buildkit/bin`. The optional `-WithBuildKit` installer flag downloads pinned BuildKit tools.
 
 ```powershell
 hatch core build -t demo:v1 .
@@ -53,7 +53,7 @@ Only use trusted local images and layouts. The worker runs as root. Digest check
 hatch core load nginx:1.31.10-alpine-otel /path/to/oci-layout 1.31.10-alpine-otel
 ```
 
-Alternatively, use `hatch core import nginx:1.31.10-alpine-otel` to copy a tagged image already present in the native namespace. This one-time conversion uses Ubuntu's `/usr/bin/ctr` and containerd. Neither command pulls from a registry.
+`hatch core import IMAGE DIRECTORY TAG` accepts the same local OCI layout. Use `hatch core pull IMAGE` for a registry.
 
 ## Run a test process
 
@@ -72,7 +72,7 @@ hatch core wait $id
 hatch core rm $id
 ```
 
-Names start with `core-`. Use full IDs when working across backends. For repeated starts of an existing stopped container in PowerShell 7.3+, import the module once and use the pipe directly.
+Use unambiguous names or full IDs. Hexadecimal prefixes of 12 or more characters must be unique. For repeated starts of an existing stopped container in PowerShell 7.3+, import the module once and use the pipe directly.
 
 ```powershell
 Import-Module ./sdk/Hatch.psm1
@@ -99,7 +99,7 @@ Create the example container first. Use `-Kill` for immediate termination. Witho
 
 ## Compose in Rust
 
-Save this as `compose.yaml` in a new directory. The extension selects Core for `hatch compose` on mixed installations. Docker Compose ignores the extension. Use `hatch core compose` to explicitly choose Core with any supported file. With the compatibility backend absent, `hatch compose` selects Core automatically.
+Save this as `compose.yaml` in a new directory. The optional extension identifies Core projects. Docker Compose ignores the extension. Use `hatch core compose` to explicitly choose Core with any supported file. With the compatibility backend absent, `hatch compose` selects Core automatically.
 
 ```yaml
 name: demo
@@ -130,7 +130,7 @@ hatch core compose down
 
 Core pulls missing images anonymously. It starts up to four services at a time in dependency order. Dependencies wait for process start, without application readiness checks. Service names resolve through a generated hosts file. Repeating `up -d` reuses containers. Use `down` before applying changes to the file. This removes project containers and their bridge and preserves named volumes such as `core-demo-site`.
 
-Use `-f FILE` and `-p PROJECT` before the verb. Other verbs are `start`, `restart`, `stop` and `logs`. The preview accepts one file, a list-form command, environment values, named volumes, loopback TCP ports, memory limits and simple dependencies. Roots are read-only and capabilities are dropped. Advanced builds, interpolation, profiles, custom networks and health-based dependencies require the compatibility backend. Project names must be unique. Keep the file available for lifecycle commands.
+Use `-f FILE` and `-p PROJECT` before the verb. Other verbs are `start`, `restart`, `stop` and `logs`. The preview accepts one file, a list-form command, environment values, named volumes, loopback TCP ports, memory limits and simple dependencies. Core supports `restart`, `healthcheck` with `CMD` or `CMD-SHELL`, and `depends_on` with `service_started`, `service_healthy` or `service_completed_successfully`. Dependency waits time out after 180 seconds. Advanced builds, interpolation, profiles and custom networks require Docker Compose. Project names must be unique. Keep the file available for lifecycle commands.
 
 ## Outbound traffic
 
@@ -184,6 +184,7 @@ Use distinct names across backends. Diffy can list mount associations through th
 - By default each container has a private network namespace with no external networking, a read-only root, dropped capabilities, seccomp and no new privileges. Use `-e KEY=value` to override an environment variable.
 - Core keeps images and container copies in `/var/lib/hatch/core` and runtime state in `/run/hatch-core`. Creating a container copies the root filesystem. When reflinks are unavailable this costs a full copy in disk space and time. Removing an image with `hatch core rmi IMAGE` preserves existing containers. Combined logs have no rotation.
 - Diffy uses the shared Hatch inventory. Core supports basic lifecycle actions and a subset of inspect templates and statistics. Core does not expose a Docker Engine socket.
-- Keep the compatibility backend for advanced Compose options, general UDP, host mounts, health checks and restart policies. Existing containers stay on their original backend. Installing Core does not migrate data or stop any shared services.
+- Use `--restart no|always|unless-stopped|on-failure[:N]` and `--health-cmd`, `--health-interval`, `--health-timeout` and `--health-retries` for supervised services. Duration flags take integer ms, s or m. Manual stops cancel automatic restart. Policies run in the live monitor and do not restore services across host reboots. Test with `bash scripts/core-policy.sh`.
+- Use Docker Compose for advanced Compose options, general UDP and arbitrary host mounts. Existing containers stay on their original backend. Installing Core does not migrate data or stop any shared services.
 
 Run `wsl -d Ubuntu -u root --exec bash scripts/core-smoke.sh` with the example image loaded to check lifecycle operations with the containerd socket hidden in a private mount namespace.

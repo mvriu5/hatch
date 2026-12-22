@@ -43,11 +43,11 @@ pub fn allocate(stage: &Path, dir: &Path, net: &str, id: &str) -> Result<PathBuf
     }
     Ok(net_path(&endpoint(id)))
 }
-fn setup_link(ns: &str, sw: &str, ip_addr: &str, id: &str) -> Result<()> {
+fn setup_link(ns: &str, sw: &str, ip_addr: &str, id: &str, iface: &str) -> Result<()> {
     let peer = format!("v{}", &id[..13]);
     ip(&["-n", ns, "link", "set", "lo", "up"])?;
     ip(&[
-        "-n", ns, "link", "add", "eth0", "type", "veth", "peer", "name", &peer,
+        "-n", ns, "link", "add", iface, "type", "veth", "peer", "name", &peer,
     ])?;
     ip(&["-n", ns, "link", "set", &peer, "netns", sw])?;
     ip(&["-n", sw, "link", "set", &peer, "master", "br0", "up"])?;
@@ -58,9 +58,22 @@ fn setup_link(ns: &str, sw: &str, ip_addr: &str, id: &str) -> Result<()> {
         "add",
         &format!("{ip_addr}/24"),
         "dev",
-        "eth0",
+        iface,
     ])?;
-    ip(&["-n", ns, "link", "set", "eth0", "up"])
+    ip(&["-n", ns, "link", "set", iface, "up"])
+}
+fn switch(sw: &str) -> Result<()> {
+    if !net_path(sw).try_exists()? {
+        ip(&["netns", "add", sw])?;
+        let init = ip(&["-n", sw, "link", "add", "br0", "type", "bridge"])
+            .and_then(|_| ip(&["-n", sw, "link", "set", "br0", "up"]));
+        if let Err(e) = init {
+            let _ = ip(&["netns", "delete", sw]);
+            return Err(e);
+        }
+    }
+
+    Ok(())
 }
 pub fn prepare(dir: &Path, network: &Path) -> Result<()> {
     let id = dir
@@ -74,18 +87,24 @@ pub fn prepare(dir: &Path, network: &Path) -> Result<()> {
     ensure!(data["switch"] == sw, "Network changed");
     let addr = data["address"].as_str().context("Missing IP")?;
     let ns = endpoint(id);
-    if !net_path(&sw).try_exists()? {
-        ip(&["netns", "add", &sw])?;
-        let init = ip(&["-n", &sw, "link", "add", "br0", "type", "bridge"])
-            .and_then(|_| ip(&["-n", &sw, "link", "set", "br0", "up"]));
-        if let Err(e) = init {
-            let _ = ip(&["netns", "delete", &sw]);
-            return Err(e);
-        }
-    }
+    switch(&sw)?;
     if !net_path(&ns).try_exists()? {
         ip(&["netns", "add", &ns])?;
-        if let Err(e) = setup_link(&ns, &sw, addr, id).and_then(|_| {
+        if let Err(e) = setup_link(&ns, &sw, addr, id, "eth0").and_then(|_| {
+            let m = read(&dir.join("meta"))?;
+            if let Some(other) = m["SecondaryNetwork"].as_str() {
+                let second = net_id(&resource(NETWORK, other)?)?;
+                switch(&second)?;
+                setup_link(
+                    &ns,
+                    &second,
+                    m["SecondaryAddress"]
+                        .as_str()
+                        .context("Missing secondary address")?,
+                    id,
+                    "eth1",
+                )?;
+            }
             if dir.join("egress").try_exists()? {
                 egress::setup(&ns)
             } else {

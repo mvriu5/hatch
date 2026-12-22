@@ -5,7 +5,7 @@ use super::{
     runtime::Native,
     tls,
 };
-use crate::{BUILDKIT, CTR, TOOLS, isolated::CRUN};
+use crate::{BUILDKIT, isolated::CRUN};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -13,7 +13,6 @@ use std::{
     fs,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
 };
 
 #[derive(Clone, Debug, Serialize)]
@@ -74,17 +73,6 @@ impl Report {
         self.fixes.push((last.code, fix));
     }
 }
-fn output(program: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-}
 fn free(path: &str) -> Option<u64> {
     let path = std::ffi::CString::new(path).ok()?;
     let mut info = std::mem::MaybeUninit::<libc::statvfs>::uninit();
@@ -135,94 +123,27 @@ async fn inspect(paths: &Paths) -> Report {
         if missing.is_empty() { "cgroup v2 provides CPU, memory and I/O data".into() } else { format!("cgroup v2 controllers are missing: {}", missing.join(", ")) },
         "Insights shows the affected counters as unknown. Remove cgroup_no_v1 or v1 overrides from .wslconfig.");
 
-    for (code, area, path) in [
-        ("HATCH-T001", "versions", "/usr/bin/ctr".into()),
-        ("HATCH-T002", "cni", format!("{TOOLS}/libexec/cni/bridge")),
-        ("HATCH-T003", "buildkit", format!("{TOOLS}/bin/buildkitd")),
-        ("HATCH-T004", "versions", "/usr/bin/runc".into()),
-    ] {
-        let present = Path::new(&path).exists();
-        r.test(code, area, present, "error", format!("{} {path}", if present { "Found" } else { "Missing" }), "Run scripts/build.ps1 -InstallUbuntu from the Hatch repository. Install runc with the containerd package.");
-    }
-    r.test(
-        "HATCH-T005",
-        "versions",
-        Path::new(CRUN).exists(),
-        "info",
-        format!("crun at {CRUN}"),
-        "Isolated containers fall back to runc.",
-    );
-    if let Some(version) = output("/usr/bin/ctr", &["--version"]) {
-        r.test("HATCH-T006", "versions", true, "info", version, "");
-    }
-    let native = Native::new();
-    let listed = native.containers().await;
-    r.test(
-        "HATCH-C001",
-        "containerd",
-        listed.is_ok(),
-        "error",
-        match &listed {
-            Ok(l) => format!(
-                "containerd answers on {CTR}, {} Compose containers",
-                l.len()
-            ),
-            Err(e) => format!("containerd does not answer: {e:#}"),
-        },
-        "Start it with: wsl -d Ubuntu -u root systemctl start containerd",
-    );
-    if let Some(v) = output("/usr/bin/containerd", &["--version"]) {
-        let major = v.split_whitespace().find_map(|w| {
-            w.trim_start_matches('v')
-                .split('.')
-                .next()?
-                .parse::<u32>()
-                .ok()
-        });
+    for (code, path) in [("HATCH-T005", CRUN), ("HATCH-N003", "/usr/sbin/ip")] {
         r.test(
-            "HATCH-C002",
-            "containerd",
-            major.is_some_and(|m| m >= 2),
-            "warning",
-            v.split_whitespace().take(3).collect::<Vec<_>>().join(" "),
-            "Hatch is tested with containerd 2.x.",
+            code,
+            "runtime",
+            Path::new(path).is_file(),
+            "error",
+            format!("Required tool {path}"),
+            "Run scripts/build.ps1 -InstallUbuntu and install iproute2.",
         );
     }
-    let broken = fs::read_dir("/var/lib/hatch/cni/hatch")
-        .into_iter()
-        .flatten()
-        .chain(fs::read_dir("/var/lib/hatch/cni").into_iter().flatten())
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "conflist"))
-        .filter(|e| {
-            fs::read(e.path())
-                .ok()
-                .and_then(|d| serde_json::from_slice::<Value>(&d).ok())
-                .is_none_or(|v| !v["plugins"].is_array())
-        })
-        .map(|e| e.path().display().to_string())
-        .collect::<Vec<_>>();
+    let result = Native::new().containers().await;
     r.test(
-        "HATCH-N001",
-        "cni",
-        broken.is_empty(),
+        "HATCH-R003",
+        "runtime",
+        result.is_ok(),
         "error",
-        if broken.is_empty() {
-            "CNI network files are readable".into()
-        } else {
-            format!("Unreadable CNI networks: {}", broken.join(", "))
+        match result {
+            Ok(items) => format!("Core catalog readable, {} Compose containers", items.len()),
+            Err(e) => format!("Catalog error: {e}"),
         },
-        "Recreate the affected network with hatch network create.",
-    );
-    let filter = output("/usr/sbin/iptables", &["--version"])
-        .or_else(|| output("/sbin/iptables", &["--version"]));
-    r.test(
-        "HATCH-N002",
-        "cni",
-        filter.is_some(),
-        "error",
-        filter.unwrap_or_else(|| "iptables is missing".into()),
-        "Install it with apt install iptables. Port mappings need it.",
+        "Check /var/lib/hatch/core ownership and disk space.",
     );
     let build = Path::new(BUILDKIT.trim_start_matches("unix://"));
     r.test(
@@ -634,7 +555,7 @@ pub async fn run(paths: &Paths, args: &[String]) -> Result<()> {
     ensure!(result["ok"] == true, "{} checks failed", result["errors"]);
     if args.is_empty() {
         // Keep the version overview of earlier releases.
-        crate::check(std::process::Command::new("/usr/bin/ctr").arg("version"))?;
+        crate::check(std::process::Command::new(CRUN).arg("--version"))?;
     }
     Ok(())
 }

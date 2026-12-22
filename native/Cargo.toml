@@ -8,10 +8,9 @@ publish = false
 anyhow = "1"
 serde_json = "1"
 tokio = {version="1",features=["rt","net","process","io-util","io-std","macros","time","sync","signal"]}
-hyper = {version="1",features=["client","server","http1","http2"]}
+hyper = {version="1",features=["client","server","http1"]}
 hyper-util = {version="0.1",features=["tokio"]}
 http-body-util = "0.1"
-prost = "0.14"
 libc = "0.2"
 serde = {version="1",features=["derive"]}
 # TLS without a C toolchain, so the musl worker still builds from Windows.

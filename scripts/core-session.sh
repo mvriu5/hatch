@@ -1,7 +1,7 @@
 #!/bin/bash
 # Verify repeated starts through the real worker without altering host mounts.
 set -euo pipefail
-export HATCH_BIN=${HATCH_BIN:-/opt/hatch/hatch-linux}
+export HATCH_BIN=${HATCH_BIN:-/opt/hatch/hatch-core-linux}
 python3 - <<'PY'
 import json, os, statistics, subprocess, time
 h = os.environ["HATCH_BIN"]

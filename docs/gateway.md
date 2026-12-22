@@ -1,6 +1,6 @@
 # Domains, sleep, HTTPS, insights and doctor
 
-The Hatch gateway is one Linux process in the `hatch` containerd namespace. It routes local domains to Compose services, applies the optional sleep policy and records resource history. It needs neither Docker Desktop nor dockerd. The Docker compatibility layer does not use it.
+The Hatch gateway is one Linux process using the Core catalog. It routes local domains to Compose services, applies the optional sleep policy and records resource history. It needs neither Docker Desktop nor dockerd. The Docker compatibility layer does not use it.
 
 ~~~powershell
 & $hatch gateway start
@@ -72,7 +72,7 @@ A service is idle after `idle_seconds` without a request, open HTTP connection, 
 | Mode | Behavior | Memory |
 | --- | --- | --- |
 | `pause` | Freezes the processes. Resumes in tens of milliseconds. | Stays allocated |
-| `stop` | Stops dependents first and honors the stop signal and grace period. | Released, except for a containerd shim of about 12 MiB per container |
+| `stop` | Stops dependents first and uses the Core shutdown path. | Workload memory released |
 
 With `pause`, `stop_after_seconds` stops a service that stayed paused for that long.
 
@@ -80,7 +80,7 @@ The first request wakes the service and its dependencies. Independent services s
 
 After `max_attempts` failures for one service, Hatch waits 30 seconds before the next attempt. The delay doubles up to 5 minutes. `hatch wake PROJECT` resets it. Other services are not affected.
 
-Before each action Hatch writes its intent to disk atomically. After a crash it compares that record with containerd. Containers you stopped, paused or recreated yourself are left alone.
+Before each action Hatch writes its intent to disk atomically. After a crash it compares that record with Core. Containers you stopped, paused or recreated yourself are left alone.
 
 ### Error responses
 
@@ -117,7 +117,7 @@ Creating a CA does not change a trust store. Without `--yes`, the trust commands
 & $hatch insights shop --since 7d --csv --output usage.csv
 ~~~
 
-History covers CPU, RSS, memory limit, network, block I/O, restarts and time asleep. Windows look like `30m`, `24h` or `7d`, up to 30 days. Data comes from one containerd task query per interval, containerd events and cgroup v2 files. Hatch does not start a CLI for each container.
+History covers CPU, RSS, memory limit, network, block I/O, restarts and time asleep. Windows look like `30m`, `24h` or `7d`, up to 30 days. Data comes from Core task snapshots and cgroup v2 files. Very short tasks can finish between samples. Hatch does not start a CLI for each container.
 
 Minute values are kept for 24 hours and hourly values for 30 days, with a limit of 64 MiB. A missing counter is `null` in JSON and `unknown` in CSV. Hatch stores names, IDs and numbers, but no command lines, environment variables or labels. Nothing leaves the computer.
 
@@ -149,8 +149,8 @@ Repairs only cover Hatch's own files. They move unreadable gateway state aside a
 | W001 to W006 | WSL, the Windows service, optional Docker Desktop, the Linux worker, access from Windows |
 | L001 to L004 | Kernel, systemd, root rights, cgroup v2 |
 | T001 to T006 | Pinned tools and versions |
-| C001, C002 | containerd |
-| N001, N002 | CNI networks, iptables |
+| R003 | Core catalog |
+| N003 | iproute2 |
 | B001 | BuildKit |
 | S001 | Free storage |
 | P001, P002 | Permissions of private directories |
@@ -187,8 +187,8 @@ Disable sleep for every project first, so that no service stays asleep. The untr
 
 ~~~powershell
 .\scripts\test-linux.ps1
-wsl -d Ubuntu -u root python3 scripts/gateway-smoke.py /opt/hatch/hatch-linux
-wsl -d Ubuntu -u root python3 scripts/measure-gateway.py /opt/hatch/hatch-linux
+wsl -d Ubuntu -u root python3 scripts/gateway-smoke.py /opt/hatch/hatch-core-linux
+wsl -d Ubuntu -u root python3 scripts/measure-gateway.py /opt/hatch/hatch-core-linux
 ~~~
 
 The scripts need the images `nginx:1.31.10-alpine-otel` and `busybox:1.37`. They use temporary projects and private state directories and clean up after failures. To test a second build next to an installed one, set `HATCH_LINUX` and `HATCH_PIPE` on Windows, and `HATCH_STATE_DIR` and `HATCH_RUN_DIR` in Linux.

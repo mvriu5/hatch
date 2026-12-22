@@ -1,4 +1,4 @@
-//! Rust-owned lifecycle for isolated, read-only OCI workloads.
+//! Rust-owned lifecycle for isolated OCI workloads.
 use super::*;
 use std::{
     fs::{self, File, OpenOptions},
@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 #[path = "core_build.rs"]
-mod builder;
+pub(crate) mod builder;
 #[path = "core_cli.rs"]
 pub(crate) mod cli;
 #[path = "core_compose.rs"]
@@ -18,8 +18,12 @@ pub mod compose;
 pub mod device_cache;
 #[path = "core_image.rs"]
 pub(crate) mod image;
+#[path = "core_migrate.rs"]
+mod migrate;
 #[path = "core_once.rs"]
 mod once;
+#[path = "core_policy.rs"]
+mod policy;
 #[path = "core_resources.rs"]
 mod resources;
 pub use cli::{dispatch, run};
@@ -130,6 +134,15 @@ pub fn resolve(key: &str) -> Result<Option<String>> {
         return Ok(Path::new(BASE).join(key).is_dir().then(|| key.to_owned()));
     }
     if !identity::routable_name(key) {
+        if (12..64).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let mut matches = dirs(BASE)?
+                .into_iter()
+                .filter_map(|p| p.file_name()?.to_str().map(String::from))
+                .filter(|id| id.starts_with(key));
+            let id = matches.next();
+            ensure!(matches.next().is_none(), "Ambiguous container prefix");
+            return Ok(id);
+        }
         return Ok(None);
     }
     for dir in dirs(BASE)? {
@@ -186,6 +199,14 @@ fn state(dir: &Path) -> Result<Value> {
             }
         }
     }
+    if st["Running"] == true && st["HasHealth"] == true {
+        let mut h = read(&dir.join("health")).unwrap_or_default();
+        if h["Token"] != st["Token"] {
+            h = json!({"Status":"starting","FailingStreak":0})
+        }
+        h.as_object_mut().unwrap().remove("Token");
+        st["Health"] = h;
+    }
     Ok(st)
 }
 fn lock(dir: &Path) -> Result<File> {
@@ -210,14 +231,19 @@ pub fn monitor(id: &str, token: &str) -> Result<()> {
         "Invalid start generation"
     );
     let pidfile = Path::new(LIVE).join(format!("{id}.pid"));
+    let begin = Instant::now();
     let result = resources::bridge::publish(&dir, id).and_then(|proxy| {
         let outgoing = resources::bridge::egress::launch(&dir, id)?;
-        let outcome = crun()
-            .current_dir(&dir)
-            .args(["run", "--pid-file"])
-            .arg(&pidfile)
-            .arg(id)
-            .status();
+        let outcome = policy::supervise(
+            crun()
+                .current_dir(&dir)
+                .args(["run", "--pid-file"])
+                .arg(&pidfile)
+                .arg(id),
+            &dir,
+            id,
+            token,
+        );
         if let Some(outgoing) = outgoing {
             outgoing.stop()
         }
@@ -232,16 +258,30 @@ pub fn monitor(id: &str, token: &str) -> Result<()> {
     }
     let _guard = File::open(dir.join("monitor.lock"))?;
     _guard.lock()?;
+    let retry = if pidfile.exists() && result.is_ok() {
+        policy::pending(&dir, code)?
+    } else {
+        None
+    };
     if read(&dir.join("state"))?["Token"] == token {
         write(
             &dir.join("state"),
-            &json!({"Status":"exited","Running":false,"Pid":0,"ExitCode":code,"StartedAt":start["StartedAt"],"FinishedAt":logger::timestamp()?,"Token":token}),
+            &json!({"Status":"exited","Running":false,"Pid":0,"ExitCode":code,"Restarting":retry.is_some(),"StartedAt":start["StartedAt"],"FinishedAt":logger::timestamp()?,"Token":token}),
         )?;
     }
+    drop(_guard);
     result?;
+    if let Some(n) = retry {
+        policy::restart(&dir, id, token, n, begin.elapsed())?;
+    }
     Ok(())
 }
-fn start(id: &str, dir: &Path) -> Result<()> {
+pub(crate) fn policy_start(id: &str, pid: u32) -> bool {
+    identity::full_id(id)
+        && read(&Path::new(BASE).join(id).join("state"))
+            .is_ok_and(|s| s["Pid"] == pid && s["PolicyStart"] == true)
+}
+fn start(id: &str, dir: &Path, policy: bool) -> Result<()> {
     ensure!(
         isolated::crun_available(),
         "Core requires the pinned crun runtime on a supported host"
@@ -249,6 +289,14 @@ fn start(id: &str, dir: &Path) -> Result<()> {
     mkdir(Path::new(LIVE))?;
     let prev = state(dir)?;
     ensure!(prev["Running"] != true, "Already running");
+    let meta = read(&dir.join("meta"))?;
+    if let Some(owner) = meta["NetworkOwner"].as_str() {
+        ensure!(
+            identity::full_id(owner) && state(&Path::new(BASE).join(owner))?["Running"] == true,
+            "Start the network owner first"
+        );
+    }
+    let health = !meta["Healthcheck"].is_null() && meta["Healthcheck"]["Test"][0] != "NONE";
     resources::prepare(dir)?;
     let old = runstate(id)?;
     if !old.is_null() {
@@ -325,14 +373,34 @@ fn start(id: &str, dir: &Path) -> Result<()> {
     let pid = pid.with_context(|| format!("Core launch failed. See hatch core logs {id}"))?;
     write(
         &dir.join("state"),
-        &json!({"Status":"running","Running":true,"Pid":pid,"StartedAt":time,"Token":token,"ExitCode":0}),
+        &json!({"Status":"running","Running":true,"Pid":pid,"StartedAt":time,"Token":token,"ExitCode":0,"PolicyStart":policy,"HasHealth":health}),
     )?;
     Ok(())
 }
 fn stop(id: &str, dir: &Path, kill: bool) -> Result<()> {
     let st = state(dir)?;
+    fs::write(dir.join("manual-stop"), b"1")?;
+    if st["Restarting"] == true {
+        let mut st = st;
+        st["Restarting"] = json!(false);
+        write(&dir.join("state"), &st)?;
+        return Ok(());
+    }
     ensure!(st["Running"] == true, "Not running");
-    check(crun().args(["kill", id, if kill { "KILL" } else { "TERM" }]))?;
+    let meta = read(&dir.join("meta"))?;
+    let sig = meta["StopSignal"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("TERM");
+    check(crun().args([
+        "kill",
+        id,
+        if kill {
+            "KILL"
+        } else {
+            sig.trim_start_matches("SIG")
+        },
+    ]))?;
     let begin = Instant::now();
     let mut forced = kill;
     while read(&dir.join("state"))?["Running"] == true {
@@ -352,14 +420,23 @@ pub fn mutate(op: &str, id: &str) -> Result<()> {
     ensure!(identity::full_id(id), "Invalid Core id");
     let dir = Path::new(BASE).join(id);
     let _lock = lock(&dir)?;
+    if matches!(op, "start" | "wake" | "restart") {
+        for file in ["manual-stop", "restarts"] {
+            let p = dir.join(file);
+            if p.try_exists()? {
+                fs::remove_file(p)?;
+            }
+        }
+    }
     match op {
-        "start" => start(id, &dir)?,
+        "start" | "wake" => start(id, &dir, op == "wake")?,
         "stop" | "kill" => stop(id, &dir, op == "kill")?,
         "restart" => {
             if state(&dir)?["Running"] == true {
                 stop(id, &dir, false)?;
+                fs::remove_file(dir.join("manual-stop"))?;
             }
-            start(id, &dir)?;
+            start(id, &dir, false)?;
         }
         "pause" | "unpause" => {
             let mut st = state(&dir)?;
@@ -373,6 +450,12 @@ pub fn mutate(op: &str, id: &str) -> Result<()> {
             write(&dir.join("state"), &st)?;
         }
         "rm" | "force-rm" => {
+            ensure!(
+                !dirs(BASE)?
+                    .iter()
+                    .any(|p| read(&p.join("meta")).is_ok_and(|m| m["NetworkOwner"] == id)),
+                "Network namespace still shared"
+            );
             if op == "force-rm" && state(&dir)?["Running"] == true {
                 stop(id, &dir, true)?;
             }
@@ -401,8 +484,12 @@ pub fn rows() -> Result<Vec<Value>> {
         let meta = read(&dir.join("meta"))?;
         let st = state(&dir)?;
         let status = match st["Status"].as_str() {
-            Some("running") => "Up".to_owned(),
+            Some("running") => st["Health"]["Status"]
+                .as_str()
+                .map_or_else(|| "Up".to_owned(), |h| format!("Up ({h})")),
             Some("paused") => "Up (Paused)".to_owned(),
+            Some("exited") if st["Restarting"] == true => "Restarting".into(),
+            Some("exited") if st["ExitCode"].is_null() => "Exited".into(),
             Some("exited") => format!("Exited ({})", st["ExitCode"]),
             _ => "Created".into(),
         };

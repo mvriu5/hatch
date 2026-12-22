@@ -9,61 +9,71 @@ containers are compared before and after the run.
 """
 import json, os, shutil, signal, socket, ssl, subprocess, sys, tempfile, threading, time, uuid
 
-BIN = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else "/opt/hatch/hatch-linux"
+BIN = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else "/opt/hatch/hatch-core-linux"
 KEY = "hatch-test-" + uuid.uuid4().hex[:8]
 OTHER = KEY + "-other"
 PORT = 17080
 work = tempfile.mkdtemp(prefix=KEY)
 env = dict(os.environ, HATCH_STATE_DIR=work + "/state", HATCH_RUN_DIR=work + "/run")
-COMPOSE = r"""
-services:
-  web:
-    image: nginx:1.31.10-alpine-otel
-    ports: ["127.0.0.1::80"]
-    depends_on: [api]
-    command:
-      - sh
-      - -c
-      - |
-        head -c 60000 /dev/zero > /usr/share/nginx/html/slow
-        echo 'server { listen 80; root /usr/share/nginx/html;
-          location = /slow { limit_rate 10k; limit_rate_after 1; }
-          location = /post { return 200 "posted"; }
-          location = /echo { return 200 "$$http_host|$$http_x_forwarded_for|$$http_x_forwarded_proto|$$http_forwarded|$$http_x_real_ip"; } }' > /etc/nginx/conf.d/default.conf
-        exec nginx -g 'daemon off;'
-  api:
-    image: nginx:1.31.10-alpine-otel
-    depends_on: [db]
-  db:
-    image: busybox:1.37
-    stop_grace_period: 5s
-    command: ["sh", "-c", "trap 'echo got-term; exit 0' TERM; httpd -p 5432; while :; do sleep 0.1; done"]
-  # A minimal upgrade server. The payload after the 101 response is echoed.
-  ws:
-    image: busybox:1.37
-    init: true
-    ports: ["127.0.0.1::8080"]
-    command:
-      - sh
-      - -c
-      - |
-        printf '#!/bin/sh\nwhile read -r l; do [ "$${#l}" -le 1 ] && break; done\nprintf "HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\n\\r\\n"\nexec cat\n' > /tmp/s
-        chmod +x /tmp/s
-        exec nc -lk -p 8080 -e /tmp/s
-  broken:
-    image: nginx:1.31.10-alpine-otel
-    ports: ["127.0.0.1::80"]
-  worker:
-    image: busybox:1.37
-    init: true
-    command: ["sleep", "600"]
+def fixture(second=False):
+    # Keep the tmpfs-only test workloads compatible with a read-only rootfs.
+    import base64
+    def public(port):
+        with socket.create_server(("127.0.0.1", 0)) as sock:
+            return [f"127.0.0.1:{sock.getsockname()[1]}:{port}"]
+
+    def command(script):
+        data = base64.b64encode(script.encode()).decode()
+        return ["sh", "-c", f"trap 'exit 0' TERM; echo {data} | base64 -d | sh & wait"]
+
+    busy = "busybox:1.37"
+    server = {"image": busy, "command": ["sh","-c","trap 'exit 0' TERM; echo ok >/dev/shm/index.html; httpd -f -p 80 -h /dev/shm & wait"]}
+    if second:
+        return json.dumps({"services":{"web":dict(server,ports=public(80))}})
+    config = r"""
+pid /dev/shm/site.pid;
+user root root;
+error_log stderr;
+worker_processes 1;
+events { worker_connections 512; }
+http {
+    client_body_temp_path /dev/shm/client;
+    proxy_temp_path /dev/shm/proxy;
+    fastcgi_temp_path /dev/shm/fastcgi;
+    uwsgi_temp_path /dev/shm/uwsgi;
+    scgi_temp_path /dev/shm/scgi;
+    access_log /dev/stdout combined;
+    server {
+       listen 80;
+       root /dev/shm;
+       location = /slow { limit_rate 10k; limit_rate_after 1; }
+       location = /post { return 200 "posted"; }
+       location = /echo { return 200 "$http_host|$http_x_forwarded_for|$http_x_forwarded_proto|$http_forwarded|$http_x_real_ip"; }
+    }
+}"""
+    web = """head -c 60000 /dev/zero >/dev/shm/slow
+echo ok >/dev/shm/index.html
+cat >/dev/shm/test.conf <<'EOF'
+""" + config + """
+EOF
+exec nginx -e stderr -c /dev/shm/test.conf -g 'daemon off;'
 """
-OTHER_COMPOSE = """
-services:
-  web:
-    image: nginx:1.31.10-alpine-otel
-    ports: ["127.0.0.1::80"]
+    ws = r"""cat >/dev/shm/echo <<'EOF'
+while read -r l; do [ "${#l}" -le 1 ] && break; done
+printf 'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n'
+exec cat
+EOF
+exec nc -lk -p 8080 -e sh /dev/shm/echo
 """
+    return json.dumps({"services":{
+        "web":{"image":"nginx:1.31.10-alpine-otel","ports":public(80),"depends_on":["api"],"command":command(web)},
+        "api":dict(server,depends_on=["db"]),
+        "db":{"image":busy,"command":["sh","-c","trap 'echo got-term; exit 0' TERM; httpd -p 5432 -h /dev/shm; while :; do sleep 0.1; done"]},
+        "ws":{"image":busy,"ports":public(8080),"command":command(ws)},
+        "broken":dict(server,ports=public(80)),
+        "worker":{"image":busy,"command":["sh","-c","trap 'exit 0' TERM; sleep 600 & wait"]}}})
+
+
 CONFIG = {
     "version": 1,
     "domains": {"services": {"web": {"aliases": [KEY + ".localhost"]}}},
@@ -90,22 +100,20 @@ def hatch(*args, cwd=None, ok=True):
     return r
 
 
-def ctr(*args):
-    return subprocess.run(["ctr", "-n", "hatch", *args], capture_output=True, text=True, check=True).stdout
+def inventory():
+    return [json.loads(line) for line in hatch("ps","-a","--format","{{json .}}").stdout.splitlines()]
 
 
 def ids(project):
-    return set(ctr("containers", "ls", "-q", f'labels."com.docker.compose.project"=={project}').split())
+    return {r["ID"] for r in inventory() if r["Project"] == project}
 
 
 def tasks():
-    return {l.split()[0]: (l.split()[1], l.split()[2]) for l in ctr("tasks", "ls").splitlines()[1:]}
+    return {r["ID"]:(r["Pid"],r["State"].upper()) for r in inventory() if r["State"] in ("running","paused")}
 
 
 def foreign():
-    mine = ids(KEY) | ids(OTHER)
-    everything = set(ctr("containers", "ls", "-q").split()) - mine
-    # The other project belongs to the test but must stay untouched as well.
+    everything = {r["ID"] for r in inventory() if r["Project"] not in (KEY,OTHER)}
     return everything, {k: v for k, v in tasks().items() if k in everything}
 
 
@@ -171,7 +179,7 @@ def cleanup():
             gateway.wait(60)
         except subprocess.TimeoutExpired:
             gateway.kill()
-    jobs = [subprocess.Popen([BIN, "compose", "-p", p, "down", "-v"], cwd=d, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    jobs = [subprocess.Popen([BIN, "compose", "-p", p, "down"], cwd=d, env=env, stdout=subprocess.DEVNULL)
             for p, d in ((KEY, work), (OTHER, work + "/other")) if os.path.exists(d + "/compose.yaml")]
     for j in jobs:
         j.wait(120)
@@ -186,14 +194,17 @@ def main():
     global status_port
     before = foreign()
     os.mkdir(work + "/other")
-    open(work + "/compose.yaml", "w").write(COMPOSE)
-    open(work + "/other/compose.yaml", "w").write(OTHER_COMPOSE)
+    open(work + "/compose.yaml", "w").write(fixture())
+    open(work + "/other/compose.yaml", "w").write(fixture(True))
     json.dump(CONFIG, open(work + "/hatch.json", "w"))
-    ups = [subprocess.Popen([BIN, "compose", "-p", p, "up", "-d", "--pull", "never"], cwd=d, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ups = [subprocess.Popen([BIN, "compose", "-p", p, "up", "-d"], cwd=d, env=env, stdout=subprocess.DEVNULL)
            for p, d in ((KEY, work), (OTHER, work + "/other"))]
     for u in ups:
         expect(u.wait(90), 0, "compose up")
     other = {i: tasks()[i] for i in ids(OTHER)}
+    for row in inventory():
+        if row["Project"] == KEY and row["State"] != "running":
+            raise SystemExit(row["Service"] + ": " + hatch("logs", row["ID"]).stdout)
     step("two projects are up")
 
     plan = json.loads(hatch("sleep", "plan", KEY, "--json").stdout)
@@ -245,7 +256,7 @@ def main():
     expect(ws.recv(16), b"ping", "tunnel")
     ws.close()
     expect(service("worker")["state"], "awake", "worker")
-    log = hatch("logs", KEY + "-db-1").stdout
+    log = hatch("logs", "core-" + KEY + "-db-1").stdout
     expect(log.count("got-term"), 1, "orderly stop signal")
     step("idle services stopped in order, the WebSocket stayed open")
 
@@ -264,7 +275,7 @@ def main():
     expect(row["wakes"] - wakes, 1, "wakes for 50 requests")
     expect(row["services"]["broken"]["state"], "stopped", "unrelated service")
     time.sleep(0.3)
-    log = hatch("logs", KEY + "-web-1").stdout
+    log = hatch("logs", "core-" + KEY + "-web-1").stdout
     expect([log.count(f"probe-{i}-end") for i in range(50)], [1] * 50, "each POST runs once")
     step(f"50 concurrent POST requests woke the project once in {row['last_wake_ms']} ms")
 
@@ -303,13 +314,13 @@ def main():
     expect(http(web, "/")[0], 200, "wake after a crash")
     timings["stop_wake_first_response_s"] = round(time.monotonic() - begin, 3)
     # A manual stop is final until the user starts the service again.
-    hatch("stop", KEY + "-web-1")
+    hatch("stop", "core-" + KEY + "-web-1")
     wait("web", "off")
     code, _, body = http(web, "/")
     expect((code, json.loads(body)["error"]), (503, "service_stopped"), "manual stop")
     time.sleep(1.5)
     expect(service("web")["state"], "off", "manual stop stays")
-    hatch("start", KEY + "-web-1")
+    hatch("start", "core-" + KEY + "-web-1")
     wait("web", "awake")
     step("abandoned request, crash recovery and manual stop")
 

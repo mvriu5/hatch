@@ -3,7 +3,7 @@ $ErrorActionPreference='Stop'
 $exe=Join-Path $PSScriptRoot '..\target\release\hatch.exe'
 $image='nginx:1.31.10-alpine-otel'
 if ($PublishResults -and !$CompareDesktop) { throw 'Include -CompareDesktop to refresh the chart' }
-$targets=@('Ubuntu','Native','Core','Daemon')
+$targets=@('Ubuntu','Core','Daemon')
 if ($CompareDesktop) { $targets=@('Desktop')+$targets }
 if ($CoreOnly) {
     if ($CompareDesktop -or $PublishResults -or $MeasureLauncher) {
@@ -16,12 +16,6 @@ function Invoke-Backend($target,$params) {
         Desktop {docker.exe --context desktop-linux @params}
         Ubuntu {wsl.exe -d Ubuntu --exec /usr/bin/docker -H unix:///var/run/docker.sock @params}
         Core {& $exe core @params}
-        Native {
-            if (@($params)[0] -eq 'running') {
-                $reply = & $exe client tasks | ConvertFrom-Json
-                $reply.tasks | Where-Object status -eq 2 | ForEach-Object id
-            } else { & $exe native @params }
-        }
         Daemon {& $exe client @params}
     }
     if ($LASTEXITCODE) { throw "$target $params failed" }
@@ -105,7 +99,7 @@ try {
             $target=$targets[($r+$i)%$targets.Count]
             $entry=$allocated[$target]
             $id=$entry.id
-            $list=if ($target -in 'Native','Daemon','Core'){'running'}else{@('ps','-q','--no-trunc')}
+            $list=if ($target -in 'Daemon','Core'){'running'}else{@('ps','-q','--no-trunc')}
             $watch=[Diagnostics.Stopwatch]::StartNew()
             $null=Invoke-Backend $target @('start',$id)
             $start=$watch.Elapsed.TotalMilliseconds
@@ -147,7 +141,7 @@ $rows | Export-Csv -LiteralPath (Join-Path $PSScriptRoot "timings-$([DateTime]::
 
 if ($PublishResults) {
     $memory = @(& (Join-Path $PSScriptRoot 'measure-memory.ps1'))
-    $report = @{cpuPercent=@{average=$avg;rounds=$cpu};memoryKiB=$memory; date=Get-Date -Format yyyy-MM-dd; image=$image; digest=$hash; samples=$rows}
+    $report = @{engine="core";cpuPercent=@{average=$avg;rounds=$cpu};memoryKiB=$memory; date=Get-Date -Format yyyy-MM-dd; image=$image; digest=$hash; samples=$rows}
     if ($LowLoad) { $report.cpuPercent.preflight=$baseline; $report.cpuPercent.background=$background }
     if ($MeasureLauncher) { $report.launcherMs = $launcher }
     $report | ConvertTo-Json -Depth 4 | node (Join-Path $PSScriptRoot 'chart.mjs') --update

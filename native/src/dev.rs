@@ -10,35 +10,12 @@ use tokio::{
     task::JoinSet,
     time::{sleep, timeout},
 };
-struct Legacy(String);
-impl Drop for Legacy {
-    fn drop(&mut self) {
-        let _ = legacy_command()
-            .args(["rm", "-f", &self.0])
-            .stdout(std::process::Stdio::null())
-            .status();
-    }
-}
-enum Instance {
-    Core(Container),
-    Existing(Legacy, grpc::Grpc),
-}
-impl Instance {
+impl Container {
     async fn pause(&self, paused: bool) -> Result<()> {
-        match self {
-            Self::Core(c) => core::mutate(
-                if paused { "pause" } else { "unpause" },
-                c.id.as_deref().context("Missing container")?,
-            ),
-            Self::Existing(c, client) => {
-                timeout(
-                    Duration::from_secs(3),
-                    client.clone().pause_dev(&c.0, paused),
-                )
-                .await??;
-                Ok(())
-            }
-        }
+        core::mutate(
+            if paused { "pause" } else { "unpause" },
+            self.id.as_deref().context("Missing container")?,
+        )
     }
 }
 struct Container {
@@ -91,28 +68,7 @@ pub async fn run(a: &[String]) -> Result<()> {
     let public = listener.local_addr()?.port();
     let mut term = signal(SignalKind::terminate())?;
     let mut ints = signal(SignalKind::interrupt())?;
-    let (instance, target) = if compat_available() {
-        let endpoint = TcpListener::bind(("127.0.0.1", 0)).await?;
-        let target = endpoint.local_addr()?;
-        let id = legacy::create(
-            &[
-                "create".into(),
-                "--name".into(),
-                format!("hatch-dev-{n}"),
-                image.clone(),
-            ],
-            Some((target.port(), port)),
-        )
-        .await?;
-        let c = Legacy(id);
-        drop(endpoint);
-        let rpc = grpc::Grpc::connect(UnixStream::connect(CTR).await?).await?;
-        ensure!(
-            fast::start(rpc.clone(), &c.0, None).await?,
-            "Unable to start dev container"
-        );
-        (Instance::Existing(c, rpc), target)
-    } else {
+    let (instance, target) = {
         let network = format!("core-dev-{}-{n}", std::process::id());
         let endpoint = TcpListener::bind(("127.0.0.1", 0)).await?;
         let target = endpoint.local_addr()?;
@@ -139,7 +95,7 @@ pub async fn run(a: &[String]) -> Result<()> {
         c.id = Some(id.clone());
         drop(endpoint);
         core::mutate("start", &id)?;
-        (Instance::Core(c), target)
+        (c, target)
     };
     println!("http://{n}.hatch.localhost:{public} (127.0.0.1:{public})");
     let mut connections = JoinSet::new();

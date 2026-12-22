@@ -8,9 +8,9 @@ hatch network endpoints
 hatch compose start-parallel demo web worker
 ```
 
-- `follow` emits the initial inventory, then newline-delimited JSON snapshots on containerd events. It coalesces bursts for 60 ms and reconciles every 30 seconds. Rust reads the containerd catalog directly. The worker caches encoded replies and invalidates them on events and local writes. Linux caches inventory for up to two seconds and native tasks for up to 100 ms. A Windows reader can reuse the last reply for an additional 10 ms between writes. Use a fresh inspect for decisions that require the current state.
-- `network endpoints` reads TCP listeners from Linux network namespaces and checks task identity against containerd twice. It excludes host networking. A listener may be bound to loopback or shared by containers in one namespace. This command does not publish ports or change CNI.
-- `start-parallel` starts existing, independent services by exact project and service labels. It validates the selection first, skips running containers, and starts up to four at once through containerd. It does not parse dependencies or wait for readiness. Use ordinary Compose for builds, ordered starts, migrations and health checks. On failure, inspect already started services before retrying.
+- `follow` emits the initial inventory, then newline-delimited JSON snapshots when the Core inventory changes. It polls at 350 ms with a two-second inventory cache. Local writes invalidate the worker cache. Linux caches inventory for up to two seconds and native tasks for up to 100 ms. A Windows reader can reuse the last reply for an additional 10 ms between writes. Use a fresh inspect for decisions that require the current state.
+- `network endpoints` reads TCP listeners from Linux network namespaces and checks task identity against Core twice. It excludes host networking. A listener may be bound to loopback or shared by containers in one namespace. This command does not publish ports.
+- `start-parallel` starts existing, independent services by exact project and service labels. It validates the selection first, skips running containers, and starts up to four at once through the Core worker. It does not parse dependencies or wait for readiness. Use ordinary Compose for builds, ordered starts, migrations and health checks. On failure, inspect already started services before retrying.
 
 ## Docker clients on Windows
 

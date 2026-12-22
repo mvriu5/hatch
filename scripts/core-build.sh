@@ -1,7 +1,7 @@
 #!/bin/bash
 # WSL root, BusyBox 1.37 in Core, BuildKit tools and crun installed.
 set -euo pipefail
-h=${HATCH_BIN:-/opt/hatch/hatch-linux}
+h=${HATCH_BIN:-/opt/hatch/hatch-core-linux}
 if [[ ${1:-} != inside ]]; then
     exec unshare --mount --propagation private bash "$0" inside "$(readlink /proc/self/ns/mnt)"
 fi

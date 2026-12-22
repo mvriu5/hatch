@@ -1,7 +1,7 @@
 #!/bin/bash
 # Run inside Ubuntu as root with only the native benchmark image preloaded.
 set -euo pipefail
-h=/opt/hatch/hatch-linux
+h=/opt/hatch/hatch-core-linux
 key=hatch-bench-$(cat /proc/sys/kernel/random/uuid)
 img=nginx:1.31.10-alpine-otel
 id=$("$h" create --net none --pull=never --name "$key" --cap-drop ALL --read-only --security-opt no-new-privileges=true "$img" sleep 180)

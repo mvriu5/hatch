@@ -14,14 +14,15 @@ fn ports(table: &str) -> BTreeSet<u16> {
         .collect()
 }
 pub async fn show() -> Result<()> {
-    let mut rpc = grpc::Grpc::connect(UnixStream::connect(CTR).await?).await?;
     let host = fs::read_link("/proc/self/ns/net")?;
     let mut rows = vec![];
-    for task in rpc.list("hatch").await?.tasks {
-        if task.pid == 0 {
+    for task in core::tasks()? {
+        let pid = task["pid"].as_u64().context("No PID")?;
+        let id = task["id"].as_str().context("No ID")?.to_owned();
+        if pid == 0 {
             continue;
         }
-        let base = format!("/proc/{}", task.pid);
+        let base = format!("/proc/{}", pid);
         let Ok(ns) = fs::read_link(format!("{base}/ns/net")) else {
             continue;
         };
@@ -36,13 +37,13 @@ pub async fn show() -> Result<()> {
             listening.extend(ports(&v6));
         }
         if fs::read_link(format!("{base}/ns/net")).ok() == Some(ns) {
-            rows.push((task.id, task.pid, listening));
+            rows.push((id, pid, listening));
         }
     }
-    let current = rpc.list("hatch").await?.tasks;
+    let current = core::tasks()?;
     let result = rows
         .into_iter()
-        .filter(|(id, pid, _)| current.iter().any(|t| t.id == *id && t.pid == *pid))
+        .filter(|(id, pid, _)| current.iter().any(|t| t["id"] == *id && t["pid"] == *pid))
         .map(|(id, _, tcp)| json!({"id":id,"tcp":tcp}))
         .collect::<Vec<_>>();
     println!("{}", json!(result));

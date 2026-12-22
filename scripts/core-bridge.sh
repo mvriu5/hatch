@@ -1,12 +1,12 @@
 #!/bin/bash
 # WSL root. Exercise a real bridge without access to the containerd socket.
 set -euo pipefail
-h=${HATCH_BIN:-/opt/hatch/hatch-linux}
+h=${HATCH_BIN:-/opt/hatch/hatch-core-linux}
 if [[ ${1:-} != inside ]];then
     exec unshare --mount --propagation private bash "$0" inside "$(readlink /proc/self/ns/mnt)"
 fi
 test "$(readlink /proc/self/ns/mnt)" != "$2"
-mount -t tmpfs -o size=1m tmpfs /run/containerd
+if [[ -d /run/containerd ]];then mount -t tmpfs -o size=1m tmpfs /run/containerd;fi
 test ! -S /run/containerd/containerd.sock
 name=core-br-$$
 port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')

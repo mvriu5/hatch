@@ -1,47 +1,40 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1142" viewBox="0 0 1200 1142" role="img" aria-labelledby="title">
-<title id="title">Median start and running ID query times in milliseconds. Hatch Core 27.50 / 17.64, Hatch native 65.02 / 29.24, Hatch + Docker 152.70 / 20.15, Docker Desktop 195.41 / 120.54, Docker in WSL 2 265.68 / 169.96</title>
+<title id="title">Median start and running ID query times in milliseconds. Hatch Core 26.62 / 17.61, Hatch + Docker 133.25 / 30.39, Docker Desktop 198.13 / 94.48, Docker in WSL 2 235.80 / 153.00</title>
 <rect width="1200" height="1142" fill="#090e10"/>
 <g font-family="Consolas,monospace" fill="#a6b9b6" font-size="19">
 <path d="M60 36h14L60 63H46ZM82 36h14L82 63H68Z" fill="#79ffb4"/>
 <text x="112" y="57" letter-spacing="2" fill="#79ffb4">WINDOWS CLI</text>
-<text x="1150" y="57" text-anchor="end">2026-12-22  /  MEDIAN OF 9  /  GATED / CPU 14.7% BEFORE / 35.4% ACTIVE</text>
+<text x="1150" y="57" text-anchor="end">2026-12-22  /  MEDIAN OF 9  /  GATED / CPU 10.3% BEFORE / 26.9% ACTIVE</text>
 <path stroke="#34403f" d="M48 88H1152M48 372H1152"/>
 <text x="48" y="132">BACKEND</text><text x="304" y="132">CLI + START (ms)</text><text x="748" y="132">LIST RUNNING IDs (ms)</text>
 <text x="48" y="173" fill="#f4f8f6" font-size="23">Hatch Core</text>
 <rect x="304" y="155" width="288" height="20" fill="#1b2829"/>
-<rect x="304" y="155" width="29.81" height="20" fill="#79ffb4"/>
-<text x="706" y="173" font-size="22" fill="#79ffb4" text-anchor="end">27.50</text>
+<rect x="304" y="155" width="32.51" height="20" fill="#79ffb4"/>
+<text x="706" y="173" font-size="22" fill="#79ffb4" text-anchor="end">26.62</text>
 <rect x="748" y="155" width="288" height="20" fill="#1b2829"/>
-<rect x="748" y="155" width="19.12" height="20" fill="#79ffb4"/>
-<text x="1150" y="173" font-size="22" fill="#79ffb4" text-anchor="end">17.64</text>
-<text x="48" y="216" fill="#f4f8f6" font-size="23">Hatch native</text>
-<rect x="304" y="198" width="288" height="20" fill="#1b2829"/>
-<rect x="304" y="198" width="70.48" height="20" fill="#40ca8c"/>
-<text x="706" y="216" font-size="22" fill="#40ca8c" text-anchor="end">65.02</text>
-<rect x="748" y="198" width="288" height="20" fill="#1b2829"/>
-<rect x="748" y="198" width="31.70" height="20" fill="#40ca8c"/>
-<text x="1150" y="216" font-size="22" fill="#40ca8c" text-anchor="end">29.24</text>
-<text x="48" y="259" fill="#f4f8f6" font-size="23">Hatch + Docker</text>
-<rect x="304" y="241" width="288" height="20" fill="#1b2829"/>
-<rect x="304" y="241" width="165.53" height="20" fill="#55b9ae"/>
-<text x="706" y="259" font-size="22" fill="#55b9ae" text-anchor="end">152.70</text>
-<rect x="748" y="241" width="288" height="20" fill="#1b2829"/>
-<rect x="748" y="241" width="21.84" height="20" fill="#55b9ae"/>
-<text x="1150" y="259" font-size="22" fill="#55b9ae" text-anchor="end">20.15</text>
-<text x="48" y="302" fill="#f4f8f6" font-size="23">Docker Desktop</text>
-<rect x="304" y="284" width="288" height="20" fill="#1b2829"/>
-<rect x="304" y="284" width="211.83" height="20" fill="#aebfce"/>
-<text x="706" y="302" font-size="22" fill="#aebfce" text-anchor="end">195.41</text>
-<rect x="748" y="284" width="288" height="20" fill="#1b2829"/>
-<rect x="748" y="284" width="130.67" height="20" fill="#aebfce"/>
-<text x="1150" y="302" font-size="22" fill="#aebfce" text-anchor="end">120.54</text>
-<text x="48" y="345" fill="#f4f8f6" font-size="23">Docker in WSL 2</text>
-<rect x="304" y="327" width="288" height="20" fill="#1b2829"/>
-<rect x="304" y="327" width="288.00" height="20" fill="#8399af"/>
-<text x="706" y="345" font-size="22" fill="#8399af" text-anchor="end">265.68</text>
-<rect x="748" y="327" width="288" height="20" fill="#1b2829"/>
-<rect x="748" y="327" width="184.24" height="20" fill="#8399af"/>
-<text x="1150" y="345" font-size="22" fill="#8399af" text-anchor="end">169.96</text>
+<rect x="748" y="155" width="21.51" height="20" fill="#79ffb4"/>
+<text x="1150" y="173" font-size="22" fill="#79ffb4" text-anchor="end">17.61</text>
+<text x="48" y="229" fill="#f4f8f6" font-size="23">Hatch + Docker</text>
+<rect x="304" y="211" width="288" height="20" fill="#1b2829"/>
+<rect x="304" y="211" width="162.75" height="20" fill="#40ca8c"/>
+<text x="706" y="229" font-size="22" fill="#40ca8c" text-anchor="end">133.25</text>
+<rect x="748" y="211" width="288" height="20" fill="#1b2829"/>
+<rect x="748" y="211" width="37.12" height="20" fill="#40ca8c"/>
+<text x="1150" y="229" font-size="22" fill="#40ca8c" text-anchor="end">30.39</text>
+<text x="48" y="285" fill="#f4f8f6" font-size="23">Docker Desktop</text>
+<rect x="304" y="267" width="288" height="20" fill="#1b2829"/>
+<rect x="304" y="267" width="241.99" height="20" fill="#55b9ae"/>
+<text x="706" y="285" font-size="22" fill="#55b9ae" text-anchor="end">198.13</text>
+<rect x="748" y="267" width="288" height="20" fill="#1b2829"/>
+<rect x="748" y="267" width="115.40" height="20" fill="#55b9ae"/>
+<text x="1150" y="285" font-size="22" fill="#55b9ae" text-anchor="end">94.48</text>
+<text x="48" y="341" fill="#f4f8f6" font-size="23">Docker in WSL 2</text>
+<rect x="304" y="323" width="288" height="20" fill="#1b2829"/>
+<rect x="304" y="323" width="288.00" height="20" fill="#aebfce"/>
+<text x="706" y="341" font-size="22" fill="#aebfce" text-anchor="end">235.80</text>
+<rect x="748" y="323" width="288" height="20" fill="#1b2829"/>
+<rect x="748" y="323" width="186.87" height="20" fill="#aebfce"/>
+<text x="1150" y="341" font-size="22" fill="#aebfce" text-anchor="end">153.00</text>
 <text x="48" y="414">Warm engines   /   Pre-created containers   /   Same image digest   /   Shared scale</text>
 <path stroke="#34403f" d="M48 444H1152M48 748H1152"/>
 <text x="48" y="489" fill="#79ffb4" letter-spacing="2">SERVICE RAM</text>
@@ -49,48 +42,40 @@
 <text x="748" y="489">WINDOWS WORKING SET (MiB)</text>
 <text x="48" y="533" fill="#f4f8f6" font-size="23">Hatch Core</text>
 <rect x="304" y="515" width="288" height="20" fill="#1b2829"/>
-<rect x="304" y="515" width="4.08" height="20" fill="#79ffb4"/>
-<text x="706" y="533" font-size="22" fill="#79ffb4" text-anchor="end">5.0</text>
+<rect x="304" y="515" width="4.94" height="20" fill="#79ffb4"/>
+<text x="706" y="533" font-size="22" fill="#79ffb4" text-anchor="end">3.9</text>
 <rect x="748" y="515" width="288" height="20" fill="#1b2829"/>
-<rect x="748" y="515" width="2.42" height="20" fill="#79ffb4"/>
-<text x="1150" y="533" font-size="22" fill="#79ffb4" text-anchor="end">7.4</text>
-<text x="48" y="578" fill="#f4f8f6" font-size="23">Hatch native</text>
-<rect x="304" y="560" width="288" height="20" fill="#1b2829"/>
-<rect x="304" y="560" width="70.31" height="20" fill="#40ca8c"/>
-<text x="706" y="578" font-size="22" fill="#40ca8c" text-anchor="end">86.6</text>
-<rect x="748" y="560" width="288" height="20" fill="#1b2829"/>
-<rect x="748" y="560" width="2.42" height="20" fill="#40ca8c"/>
-<text x="1150" y="578" font-size="22" fill="#40ca8c" text-anchor="end">7.4</text>
-<text x="48" y="623" fill="#f4f8f6" font-size="23">Hatch + Docker</text>
-<rect x="304" y="605" width="288" height="20" fill="#1b2829"/>
-<rect x="304" y="605" width="150.70" height="20" fill="#55b9ae"/>
-<text x="706" y="623" font-size="22" fill="#55b9ae" text-anchor="end">185.7</text>
-<rect x="748" y="605" width="288" height="20" fill="#1b2829"/>
-<rect x="748" y="605" width="2.42" height="20" fill="#55b9ae"/>
-<text x="1150" y="623" font-size="22" fill="#55b9ae" text-anchor="end">7.4</text>
-<text x="48" y="668" fill="#f4f8f6" font-size="23">Docker Desktop</text>
-<rect x="304" y="650" width="288" height="20" fill="#1b2829"/>
-<rect x="304" y="650" width="288.00" height="20" fill="#aebfce"/>
-<text x="706" y="668" font-size="22" fill="#aebfce" text-anchor="end">354.9</text>
-<rect x="748" y="650" width="288" height="20" fill="#1b2829"/>
-<rect x="748" y="650" width="288.00" height="20" fill="#aebfce"/>
-<text x="1150" y="668" font-size="22" fill="#aebfce" text-anchor="end">885.5</text>
-<text x="48" y="713" fill="#f4f8f6" font-size="23">Docker in WSL 2</text>
-<rect x="304" y="695" width="288" height="20" fill="#1b2829"/>
-<rect x="304" y="695" width="146.62" height="20" fill="#8399af"/>
-<text x="706" y="713" font-size="22" fill="#8399af" text-anchor="end">180.7</text>
-<text x="1150" y="713" font-size="22" fill="#8399af" text-anchor="end">N/A</text>
+<rect x="748" y="515" width="2.35" height="20" fill="#79ffb4"/>
+<text x="1150" y="533" font-size="22" fill="#79ffb4" text-anchor="end">7.3</text>
+<text x="48" y="592" fill="#f4f8f6" font-size="23">Hatch + Docker</text>
+<rect x="304" y="574" width="288" height="20" fill="#1b2829"/>
+<rect x="304" y="574" width="233.40" height="20" fill="#40ca8c"/>
+<text x="706" y="592" font-size="22" fill="#40ca8c" text-anchor="end">186.1</text>
+<rect x="748" y="574" width="288" height="20" fill="#1b2829"/>
+<rect x="748" y="574" width="2.35" height="20" fill="#40ca8c"/>
+<text x="1150" y="592" font-size="22" fill="#40ca8c" text-anchor="end">7.3</text>
+<text x="48" y="651" fill="#f4f8f6" font-size="23">Docker Desktop</text>
+<rect x="304" y="633" width="288" height="20" fill="#1b2829"/>
+<rect x="304" y="633" width="288.00" height="20" fill="#55b9ae"/>
+<text x="706" y="651" font-size="22" fill="#55b9ae" text-anchor="end">229.6</text>
+<rect x="748" y="633" width="288" height="20" fill="#1b2829"/>
+<rect x="748" y="633" width="288.00" height="20" fill="#55b9ae"/>
+<text x="1150" y="651" font-size="22" fill="#55b9ae" text-anchor="end">895.9</text>
+<text x="48" y="710" fill="#f4f8f6" font-size="23">Docker in WSL 2</text>
+<rect x="304" y="692" width="288" height="20" fill="#1b2829"/>
+<rect x="304" y="692" width="228.46" height="20" fill="#aebfce"/>
+<text x="706" y="710" font-size="22" fill="#aebfce" text-anchor="end">182.2</text>
+<text x="1150" y="710" font-size="22" fill="#aebfce" text-anchor="end">N/A</text>
 <text x="48" y="771" font-size="18">Median of 5   /   Separate scales   /   Excludes VM and workload memory</text>
-<text x="48" y="802" font-size="18" fill="#79ffb4">CORE   /   Worker only     •     NATIVE   /   Worker + containerd 81.6 MiB</text>
+<text x="48" y="802" font-size="18" fill="#79ffb4">CORE   /   Hatch worker only     •     Docker rows include Docker runtime services</text>
 <path stroke="#34403f" d="M48 822H1152"/><text x="48" y="869" fill="#79ffb4" letter-spacing="2">KILL (ms)</text>
-<text x="304" y="870" fill="#f4f8f6" font-size="21">Hatch Core</text><text x="706" y="870" fill="#a6b9b6" text-anchor="end" font-size="21">38.90</text>
-<text x="748" y="870" fill="#f4f8f6" font-size="21">Hatch native</text><text x="1150" y="870" fill="#a6b9b6" text-anchor="end" font-size="21">52.69</text>
-<text x="304" y="914" fill="#f4f8f6" font-size="21">Hatch + Docker</text><text x="706" y="914" fill="#a6b9b6" text-anchor="end" font-size="21">216.51</text>
-<text x="748" y="914" fill="#f4f8f6" font-size="21">Docker Desktop</text><text x="1150" y="914" fill="#a6b9b6" text-anchor="end" font-size="21">149.91</text>
-<text x="304" y="958" fill="#f4f8f6" font-size="21">Docker in WSL 2</text><text x="706" y="958" fill="#a6b9b6" text-anchor="end" font-size="21">209.22</text>
+<text x="304" y="870" fill="#f4f8f6" font-size="21">Hatch Core</text><text x="706" y="870" fill="#a6b9b6" text-anchor="end" font-size="21">37.82</text>
+<text x="748" y="870" fill="#f4f8f6" font-size="21">Hatch + Docker</text><text x="1150" y="870" fill="#a6b9b6" text-anchor="end" font-size="21">193.99</text>
+<text x="304" y="914" fill="#f4f8f6" font-size="21">Docker Desktop</text><text x="706" y="914" fill="#a6b9b6" text-anchor="end" font-size="21">134.68</text>
+<text x="748" y="914" fill="#f4f8f6" font-size="21">Docker in WSL 2</text><text x="1150" y="914" fill="#a6b9b6" text-anchor="end" font-size="21">196.76</text>
 <path stroke="#34403f" d="M48 1001H1152"/>
-<text x="48" y="1044" fill="#79ffb4" letter-spacing="2">NATIVE SDK</text>
-<text x="304" y="1044" fill="#f4f8f6">Start by ID</text><text x="706" y="1044" text-anchor="end" fill="#79ffb4" font-size="23">48.60 ms</text>
-<text x="748" y="1044" fill="#f4f8f6">Start by name</text><text x="1150" y="1044" text-anchor="end" fill="#79ffb4" font-size="23">49.56 ms</text>
+<text x="48" y="1044" fill="#79ffb4" letter-spacing="2">CORE SDK</text>
+<text x="304" y="1044" fill="#f4f8f6">Start by ID</text><text x="706" y="1044" text-anchor="end" fill="#79ffb4" font-size="23">8.70 ms</text>
+<text x="748" y="1044" fill="#f4f8f6">Start by name</text><text x="1150" y="1044" text-anchor="end" fill="#79ffb4" font-size="23">8.66 ms</text>
 <text x="48" y="1096">Median of 9   /   Windows named pipe   /   Running client   /   No CLI launch</text>
 </g></svg>

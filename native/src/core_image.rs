@@ -1,7 +1,6 @@
 //! One-time conversion of a trusted local image. The runtime never opens
 //! containerd storage and only reads Hatch-owned copies.
 use super::*;
-use std::process::Stdio;
 
 fn output(cmd: &mut Command) -> Result<String> {
     let out = cmd.output()?;
@@ -143,37 +142,8 @@ pub fn import(image: &str, layout: Option<(&str, &str)>) -> Result<()> {
         );
     }
     let temp = Stage::new(ROOT)?;
-    let (source, tag) = if let Some((path, tag)) = layout {
-        (fs::canonicalize(path)?, tag)
-    } else {
-        let dest = temp.0.join("archive");
-        fs::create_dir(&dest)?;
-        let mut save = Command::new("/usr/bin/ctr")
-            .args([
-                "--address",
-                CTR,
-                "--namespace",
-                "hatch",
-                "images",
-                "export",
-                "--platform",
-                "linux/amd64",
-                "-",
-                &qualified(image),
-            ])
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let unpack = Command::new("/usr/bin/tar")
-            .args(["-xf", "-", "--no-same-owner", "--no-same-permissions"])
-            .current_dir(&dest)
-            .stdin(save.stdout.take().unwrap())
-            .status();
-        ensure!(
-            save.wait()?.success() && unpack?.success(),
-            "Local image export failed"
-        );
-        (dest, image.rsplit(':').next().context("Specify a tag")?)
-    };
+    let (path, tag) = layout.context("Expected OCI layout and tag")?;
+    let source = fs::canonicalize(path)?;
     let index = read(&source.join("index.json"))?;
     let root = select(&index, Some(tag))?;
     let mut desc = root.clone();
@@ -188,10 +158,6 @@ pub fn import(image: &str, layout: Option<(&str, &str)>) -> Result<()> {
         "Linux amd64 required"
     );
     let cfg = &conf["config"];
-    ensure!(
-        cfg["Volumes"].is_null() && cfg["Healthcheck"].is_null(),
-        "Volumes and health checks require the compatibility runtime"
-    );
     let selected = temp.0.join("selected");
     fs::create_dir(&selected)?;
     std::os::unix::fs::symlink(source.join("blobs"), selected.join("blobs"))?;
@@ -258,13 +224,42 @@ pub fn create_for(args: &[String], project: Option<(&str, &str, &Path)>) -> Resu
     let mut it = args.iter().peekable();
     let mut name = None;
     let mut memory = None;
+    let mut quota = None;
+    let mut labels = json!({});
     let mut env = vec![];
     let mut publish = vec![];
     let mut network = "none";
     let mut volumes = vec![];
+    let mut writable = false;
+    let mut restart = "no";
+    let mut health = Value::Null;
     while it.peek().is_some_and(|a| a.starts_with('-')) {
         let flag = it.next().unwrap();
         match flag.as_str() {
+            "--writable" => writable = true,
+            "--restart" => restart = it.next().context("Missing restart policy")?,
+            "--health-cmd" => {
+                health["Test"] = json!(["CMD-SHELL", it.next().context("Missing command")?])
+            }
+            "--health-test" => {
+                health["Test"] = serde_json::from_str(it.next().context("Missing test")?)?
+            }
+            "--health-interval"
+            | "--health-timeout"
+            | "--health-start-period"
+            | "--health-start-interval" => {
+                let key = match flag.as_str() {
+                    "--health-timeout" => "Timeout",
+                    "--health-start-period" => "StartPeriod",
+                    "--health-start-interval" => "StartInterval",
+                    _ => "Interval",
+                };
+                health[key] = json!(policy::duration(it.next().context("Missing duration")?)?);
+            }
+            "--health-retries" => {
+                health["Retries"] = json!(it.next().context("Missing retries")?.parse::<u32>()?)
+            }
+            "--no-healthcheck" => health = json!({"Test":["NONE"]}),
             "-p" | "--publish" => {
                 let p = resources::bridge::port(it.next().context("Expected HOST:CONTAINER")?)?;
                 ensure!(
@@ -273,7 +268,24 @@ pub fn create_for(args: &[String], project: Option<(&str, &str, &Path)>) -> Resu
                 );
                 publish.push(p)
             }
-            "--name" => name = it.next(),
+            "--name" => name = Some(it.next().context("Missing name")?),
+            "--cpus" => {
+                let n = it.next().context("Missing CPU limit")?.parse::<f64>()?;
+                ensure!((0.01..=1024.0).contains(&n), "Invalid CPU limit");
+                quota = Some((n * 100000.0).round() as u64);
+            }
+            "--label" | "-l" => {
+                let (key, value) = it
+                    .next()
+                    .context("Missing label")?
+                    .split_once('=')
+                    .context("Use KEY=value")?;
+                ensure!(
+                    !key.is_empty() && !key.starts_with("com.docker.compose."),
+                    "Empty or reserved label"
+                );
+                labels[key] = json!(value);
+            }
             "--network" | "--net" => network = it.next().context("Expected network")?,
             "-v" | "--volume" => volumes.push(it.next().context("Expected volume")?.as_str()),
             option if option.starts_with("--network=") => network = &option[10..],
@@ -285,7 +297,8 @@ pub fn create_for(args: &[String], project: Option<(&str, &str, &Path)>) -> Resu
                 it.next().is_some_and(|s| s == "no-new-privileges=true"),
                 "Unsupported security option"
             ),
-            "--read-only" | "--pull=never" => {}
+            "--read-only" => writable = false,
+            "--pull=never" => {}
             "--memory" => {
                 let s = it.next().context("Missing memory limit")?;
                 let n = s.trim_end_matches(['M', 'm']).parse::<u64>()?;
@@ -303,7 +316,7 @@ pub fn create_for(args: &[String], project: Option<(&str, &str, &Path)>) -> Resu
                 );
                 env.push(pair);
             }
-            _ => anyhow::bail!("Option {flag} requires the compatibility runtime"),
+            _ => anyhow::bail!("Unsupported Core option {flag}"),
         }
     }
     let image = it.next().context("Expected imported image")?;
@@ -315,14 +328,28 @@ pub fn create_for(args: &[String], project: Option<(&str, &str, &Path)>) -> Resu
         identity::routable_name(name),
         "Use a name starting with core-"
     );
-    ensure!(
-        resolve(name)?.is_none() && !Path::new(isolated::NAMES).join(name).exists(),
-        "Name in use"
-    );
+    ensure!(resolve(name)?.is_none(), "Name in use");
     let mut spec = read(&src.join("spec"))?;
     validate(&spec)?;
     let metadata = read(&src.join("image"))?;
     let config = &metadata["info"][0]["Config"];
+    if writable {
+        spec["root"]["readonly"] = json!(false);
+    }
+    if health.is_null() {
+        health = config["Healthcheck"].clone();
+    }
+    policy::validate(restart, &health)?;
+    if let Some(paths) = config["Volumes"].as_object() {
+        for path in paths.keys() {
+            ensure!(
+                volumes
+                    .iter()
+                    .any(|v| v.split(':').nth(1) == Some(path.as_str())),
+                "Supply a named volume for {path}"
+            );
+        }
+    }
     if it.peek().is_some() {
         let mut args = config["Entrypoint"].as_array().cloned().unwrap_or_default();
         args.extend(it.map(|a| json!(a)));
@@ -338,6 +365,10 @@ pub fn create_for(args: &[String], project: Option<(&str, &str, &Path)>) -> Resu
     }
     if let Some(limit) = memory {
         spec["linux"]["resources"]["memory"]["limit"] = json!(limit);
+    }
+    if let Some(limit) = quota {
+        spec["linux"]["resources"]["cpu"]["period"] = json!(100000);
+        spec["linux"]["resources"]["cpu"]["quota"] = json!(limit);
     }
     spec["hostname"] = json!(&id[..12]);
     spec["linux"]["cgroupsPath"] = json!(format!("/hatch-core/{id}"));
@@ -366,7 +397,7 @@ pub fn create_for(args: &[String], project: Option<(&str, &str, &Path)>) -> Resu
     write(&stage.0.join("config.json"), &spec)?;
     write(
         &stage.0.join("meta"),
-        &json!({"id":id,"name":name,"image":image,"Project":project,"Service":service,"Folder":folder,"NetworkMode":network,"IPAddress":addr,"Publish":publish,"Mounts":mounts,"created":logger::timestamp()?}),
+        &json!({"id":id,"name":name,"RestartPolicy":restart,"StopSignal":config["StopSignal"],"Healthcheck":health,"image":image,"Labels":labels,"Project":project,"Service":service,"Folder":folder,"NetworkMode":network,"IPAddress":addr,"Publish":publish,"Mounts":mounts,"created":logger::timestamp()?}),
     )?;
     stage.commit(BASE, &id)?;
     Ok(id)

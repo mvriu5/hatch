@@ -23,7 +23,7 @@ fn validate_full_id() {
     }
 }
 
-// Leave ambiguous ID prefixes and oversized commands to nerdctl.
+// Resolve ambiguous ID prefixes and oversized commands in the worker.
 pub fn routable_name(value: &str) -> bool {
     value.len() <= 78
         && value

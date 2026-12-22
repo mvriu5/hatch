@@ -14,7 +14,6 @@ use tokio::{
 };
 mod daemon;
 mod docker;
-mod grpc;
 mod host;
 mod identity;
 mod pipe;
@@ -35,7 +34,7 @@ static LINUX: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     std::env::var("HATCH_LINUX")
         .ok()
         .filter(|p| p.starts_with('/'))
-        .unwrap_or_else(|| "/opt/hatch/hatch-linux".into())
+        .unwrap_or_else(|| "/opt/hatch/hatch-core-linux".into())
 });
 fn linux() -> Command {
     let mut c = Command::new(r"C:\Windows\System32\wsl.exe");

@@ -354,13 +354,9 @@ async fn serve(paths: Paths, args: &[String]) -> Result<()> {
         }
     }
     let events = collector.clone();
-    let source = gateway.native.clone();
-    tokio::spawn(gateway.native.clone().follow(move |event| {
+    tokio::spawn(gateway.native.clone().follow(move |event, policy| {
         if let Some(c) = &events {
-            let id = match &event {
-                runtime::Event::Started(id) | runtime::Event::Oom(id) => id.clone(),
-            };
-            c.event(event, source.expected(&id));
+            c.event(event, policy);
         }
     }));
     if let Some(c) = collector.clone() {

@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-h=${HATCH_BIN:-/opt/hatch/hatch-linux}
+h=${HATCH_BIN:-/opt/hatch/hatch-core-linux}
 name=core-test-$(cat /proc/sys/kernel/random/uuid)
 vol=$name-data
 net=$name-net

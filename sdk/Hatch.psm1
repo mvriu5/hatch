@@ -20,7 +20,9 @@ function Open-HatchCore {
     $config.RedirectStandardInput=$true
     $config.RedirectStandardOutput=$true
     $config.CreateNoWindow=$true
-    $config.Arguments='-d Ubuntu -u root --cd / --exec /opt/hatch/hatch-linux core-session'
+    $worker=if ($env:HATCH_LINUX) { $env:HATCH_LINUX } else { '/opt/hatch/hatch-core-linux' }
+    if (!$worker.StartsWith('/')) {throw 'Expected an absolute Hatch worker path'}
+    foreach ($arg in '-d','Ubuntu','-u','root','--cd','/','--exec',$worker,'core-session') { $config.ArgumentList.Add($arg) }
     $script:CoreProcess=[Diagnostics.Process]::Start($config)
     try {
         $reply=Invoke-CoreRequest metrics
@@ -68,7 +70,9 @@ function Start-HatchContainer {
         if ($reply.core -cne $Container) {throw 'Unexpected start response'}
         return $reply.id
     }
-    $stream=[IO.Pipes.NamedPipeClientStream]::new('.','wsl-inventory-v1',[IO.Pipes.PipeDirection]::InOut,[IO.Pipes.PipeOptions]::Asynchronous,[Security.Principal.TokenImpersonationLevel]::Anonymous)
+    $pipe=if ($env:HATCH_PIPE) { $env:HATCH_PIPE } else { 'wsl-inventory-v1' }
+    if ($pipe -notmatch '\A[a-zA-Z0-9-]{1,64}\z') { throw 'Invalid Hatch pipe name' }
+    $stream=[IO.Pipes.NamedPipeClientStream]::new('.',$pipe,[IO.Pipes.PipeDirection]::InOut,[IO.Pipes.PipeOptions]::Asynchronous,[Security.Principal.TokenImpersonationLevel]::Anonymous)
     $deadline=[Threading.CancellationTokenSource]::new(40000)
     try {
         $stream.Connect(1500)

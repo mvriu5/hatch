@@ -16,7 +16,7 @@ use hyper::{
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::json;
 use std::{
-    net::{IpAddr, SocketAddr},
+    net::IpAddr,
     pin::Pin,
     sync::Arc,
     task::{Context as Cx, Poll},
@@ -209,10 +209,10 @@ fn forwarded(headers: &mut HeaderMap, host: &str, peer: IpAddr, origin: Origin) 
     Ok(())
 }
 /// Retry only while no connection exists, so no request byte was sent.
-async fn connect(addr: SocketAddr, limit: Duration) -> std::io::Result<TcpStream> {
+async fn connect(addr: super::runtime::Endpoint, limit: Duration) -> std::io::Result<TcpStream> {
     let begin = Instant::now();
     loop {
-        let attempt = tokio::time::timeout(limit, TcpStream::connect(addr)).await;
+        let attempt = tokio::time::timeout(limit, addr.connect()).await;
         match attempt {
             Ok(Ok(s)) => {
                 let _ = s.set_nodelay(true);

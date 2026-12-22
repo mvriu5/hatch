@@ -1,20 +1,18 @@
 #!/bin/bash
 # Re-exec in a private namespace before hiding the host socket.
 set -euo pipefail
-h=${HATCH_BIN:-/opt/hatch/hatch-linux}
+h=${HATCH_BIN:-/opt/hatch/hatch-core-linux}
 if [[ ${1:-} != --inside ]];then
  unshare --mount --propagation private bash "$0" --inside "$(readlink /proc/self/ns/mnt)"
- if [[ -S /run/containerd/containerd.sock ]]; then
     id=$("$h" core create nginx:1.31.10-alpine-otel sleep 120)
     trap '"$h" core rm -f "$id"' EXIT
     stale=$("$h" core create nginx:1.31.10-alpine-otel sleep 120)
     "$h" core rm "$stale"
     "$h" container inspect --format $'{{json .Name}}\t{{json .Mounts}}' "$id" "$stale" | grep -F "core-${id:0:12}"
- fi
  exit 0
 fi
 test "$(readlink /proc/self/ns/mnt)" != "$2"
-mount -t tmpfs -o size=1m tmpfs /run/containerd
+if [[ -d /run/containerd ]]; then mount -t tmpfs -o size=1m tmpfs /run/containerd;fi
 test ! -S /run/containerd/containerd.sock
 img=nginx:1.31.10-alpine-otel
 key=core-check-$$

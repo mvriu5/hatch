@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-h=/opt/hatch/hatch-linux
+h=/opt/hatch/hatch-core-linux
 log=$(mktemp)
 "$h" dev "probe-$$" nginx:1.31.10-alpine-otel 80 1 >"$log" 2>&1 &
 pid=$!

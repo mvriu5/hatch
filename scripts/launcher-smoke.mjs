@@ -9,8 +9,6 @@ const native=(...args)=>execFileSync(exe,['native',...args],{encoding:'utf8',tim
 const name='hatch-launch-'+randomUUID()
 const id=native('create','--name',name,'--network','none','--read-only','--cap-drop','ALL','--security-opt','no-new-privileges=true','nginx:1.31.10-alpine-otel','sleep','120')
 assert.match(id,/^[0-9a-f]{64}$/)
-const linux=(...args)=>execFileSync('wsl.exe',['-d','Ubuntu','-u','root','--exec',...args],{encoding:'utf8',timeout:10000})
-const socket='/run/containerd/s/hatch-'+id
 const times={id:[],name:[]}
 const inventory=async state=>{
   const response=await query('native')
@@ -33,12 +31,10 @@ try {
       if(round===0){
         await inventory('running')
         assert.equal(native('exec',id,'echo','ok'),'ok')
-        const metadata=JSON.parse(linux('cat','/run/containerd/io.containerd.runtime.v2.task/hatch/'+id+'/bootstrap.json'))
-        assert.equal(metadata.address,'unix://'+socket)
       }
       native('kill',id)
       if(!round)await inventory('exited')
-      linux('test','!','-S',socket)
+      assert(!(await query('tasks')).tasks.some(t=>t.id===id))
     }
   }
   if(process.argv.includes('--json'))console.log(JSON.stringify(times))

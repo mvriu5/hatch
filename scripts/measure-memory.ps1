@@ -28,11 +28,10 @@ foreach ($sample in 1..5) {
     $win=Get-Process -Id $service.windowsPid
     if($win.ProcessName -ne 'hatch'){throw 'Unexpected server PID'}
     $rss=wsl.exe -d Ubuntu -u root --exec ps -p $service.linuxPid -o comm=,rss=
-    if($rss -notmatch '^hatch-linux\s+(\d+)\s*\z'){throw 'Worker changed during measurement'}
+    if($rss -notmatch '^hatch-(?:linux|core-linu[x]?)\s+(\d+)\s*\z'){throw 'Worker changed during measurement'}
     $worker=[int]$Matches[1]
     $u=Read-LinuxServices Ubuntu
     $d=Read-LinuxServices docker-desktop
-    if (!$u['hatch-linux']) {throw 'Hatch worker unavailable'}
     [pscustomobject]@{
         UbuntuContainerd=$u.containerd
         UbuntuDocker=$u.dockerd

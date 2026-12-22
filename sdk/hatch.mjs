@@ -24,7 +24,9 @@ export async function startNative(key, {timeout = 40000} = {}) {
 
 function exchange(command, timeout) {
   return new Promise((resolve, reject) => {
-    const endpoint = process.platform === 'win32' ? '\\\\.\\pipe\\wsl-inventory-v1' : '/run/hatch/api.sock'
+    const pipe = process.env.HATCH_PIPE || 'wsl-inventory-v1'
+    if (!/^[a-zA-Z0-9-]{1,64}$/.test(pipe)) throw new TypeError('Invalid Hatch pipe name')
+    const endpoint = process.platform === 'win32' ? '\\\\.\\pipe\\' + pipe : '/run/hatch/api.sock'
     const socket = createConnection(endpoint)
     let header = Buffer.alloc(4)
     let offset = 0

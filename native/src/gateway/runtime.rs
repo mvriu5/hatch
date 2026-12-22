@@ -1,17 +1,15 @@
-//! containerd access for the gateway. Lists use one RPC for all containers and
-//! activity comes from /proc and cgroup v2, so nothing here runs per interval
-//! as a separate process. Lifecycle requests stay in the Hatch namespace.
+//! Core catalog and process observations for the gateway.
 use super::{
     config::Health,
     policy::{Fut, Observed, Runtime, Status, Unit},
 };
-use crate::{CTR, grpc::Grpc, legacy_command};
+use crate::core;
 use anyhow::{Context, Result, ensure};
-use prost::Message;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::Ipv4Addr,
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::PathBuf,
     process::Stdio,
     sync::{
@@ -20,10 +18,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::net::{TcpStream, UnixStream};
-
-pub const PROJECT: &str = "com.docker.compose.project";
-pub const SERVICE: &str = "com.docker.compose.service";
+use tokio::net::TcpStream;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Container {
@@ -44,63 +39,10 @@ pub struct Task {
     pub pid: u32,
     pub state: i32,
 }
-#[derive(Message)]
-struct Listed {
-    #[prost(message, repeated, tag = "1")]
-    containers: Vec<Meta>,
-}
-// The OCI spec holds environment variables and command lines. It is not
-// declared here, so prost skips those bytes.
-#[derive(Message)]
-struct Meta {
-    #[prost(string, tag = "1")]
-    id: String,
-    #[prost(map = "string, string", tag = "2")]
-    labels: HashMap<String, String>,
-    #[prost(string, tag = "3")]
-    image: String,
-}
-#[derive(Message)]
-struct Filters {
-    #[prost(string, repeated, tag = "1")]
-    filters: Vec<String>,
-}
-#[derive(Message)]
-struct Key {
-    #[prost(string, tag = "1")]
-    id: String,
-}
-#[derive(Message)]
-struct Got {
-    #[prost(message, optional, tag = "1")]
-    container: Option<Meta>,
-}
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Event {
     Started(String),
     Oom(String),
-}
-/// Decode the few event types the history needs. Exec events are ignored.
-pub fn event(envelope: &[u8]) -> Option<Event> {
-    #[derive(Message)]
-    struct Envelope {
-        #[prost(string, tag = "3")]
-        topic: String,
-        #[prost(message, optional, tag = "4")]
-        event: Option<Any>,
-    }
-    #[derive(Message)]
-    struct Any {
-        #[prost(bytes, tag = "2")]
-        value: Vec<u8>,
-    }
-    let e = Envelope::decode(envelope).ok()?;
-    let id = Key::decode(e.event?.value.as_slice()).ok()?.id;
-    match e.topic.as_str() {
-        "/tasks/start" => Some(Event::Started(id)),
-        "/tasks/oom" => Some(Event::Oom(id)),
-        _ => None,
-    }
 }
 
 struct Cached {
@@ -121,7 +63,7 @@ struct Route {
     revision: u64,
     pid: u32,
     born: u64,
-    addr: SocketAddr,
+    addr: Endpoint,
 }
 /// Start time of a live process. Together with the PID it survives PID reuse.
 fn born(stat: &str) -> Option<u64> {
@@ -134,116 +76,105 @@ fn born(stat: &str) -> Option<u64> {
 fn alive(pid: u32) -> Option<u64> {
     born(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
 }
+/// The same private IP may exist on several project bridges. Pin the
+/// endpoint namespace and create only the socket on a dedicated thread.
+#[derive(Clone)]
+pub struct Endpoint {
+    net: Arc<fs::File>,
+    port: u16,
+}
+impl Endpoint {
+    fn open(id: &str, pid: u32, port: u16) -> Result<Self> {
+        ensure!(
+            crate::identity::full_id(id) && pid > 1,
+            "Invalid task identity"
+        );
+        let net = fs::File::open(format!("/run/netns/hatch-ep-{id}"))
+            .context("Gateway routes require a Core bridge")?;
+        let m = net.metadata()?;
+        let ns = fs::metadata(format!("/proc/{pid}/ns/net"))?;
+        let host = fs::metadata("/proc/self/ns/net")?;
+        let key = |v: &fs::Metadata| (v.dev(), v.ino());
+        ensure!(
+            key(&m) == key(&ns) && key(&ns) != key(&host),
+            "Task network changed"
+        );
+        Ok(Self {
+            net: Arc::new(net),
+            port,
+        })
+    }
+    pub async fn connect(&self) -> std::io::Result<TcpStream> {
+        let net = self.net.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("hatch-connect".into())
+            .spawn(move || {
+                // SAFETY: net owns the namespace descriptor. The thread exits
+                // immediately after creating a socket and never joins a pool.
+                let socket = if unsafe { libc::setns(net.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    tokio::net::TcpSocket::new_v4()
+                };
+                let _ = tx.send(socket);
+            })?;
+        rx.await
+            .map_err(std::io::Error::other)??
+            .connect((Ipv4Addr::LOCALHOST, self.port).into())
+            .await
+    }
+}
 pub struct Native {
     routes: Mutex<HashMap<(String, String, u16), Route>>,
-    grpc: tokio::sync::Mutex<Option<Grpc>>,
     cache: tokio::sync::Mutex<Option<Cached>>,
     pub revision: AtomicU64,
     /// Ports to probe, set by the gateway when routes change.
     pub ports: Mutex<BTreeMap<(String, String), u16>>,
     probes: Mutex<HashMap<String, Probe>>,
-    /// Containers the sleep policy starts, so that history can tell them apart.
-    starting: Mutex<HashSet<String>>,
-}
-fn ports(meta: &Meta) -> (Vec<u16>, Vec<u16>) {
-    let read = |text: &str| serde_json::from_str::<serde_json::Value>(text).ok();
-    let mut published = meta
-        .labels
-        .get("nerdctl/state-dir")
-        .and_then(|dir| fs::read_to_string(PathBuf::from(dir).join("network-config.json")).ok())
-        .and_then(|s| read(&s))
-        .and_then(|v| v["portMappings"].as_array().cloned())
-        .unwrap_or_default()
-        .iter()
-        .filter(|p| p["Protocol"] == "tcp")
-        .filter_map(|p| p["ContainerPort"].as_u64()?.try_into().ok())
-        .collect::<Vec<u16>>();
-    published.sort_unstable();
-    published.dedup();
-    let mut exposed = meta
-        .labels
-        .get("nerdctl/exposed-ports")
-        .and_then(|s| read(s))
-        .and_then(|v| {
-            v.as_object().map(|m| {
-                m.keys()
-                    .filter_map(|k| k.strip_suffix("/tcp")?.parse().ok())
-                    .collect::<Vec<u16>>()
-            })
-        })
-        .unwrap_or_default();
-    exposed.sort_unstable();
-    (published, exposed)
 }
 impl Native {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            grpc: Default::default(),
             cache: Default::default(),
             revision: AtomicU64::new(1),
             routes: Mutex::default(),
             ports: Mutex::default(),
             probes: Mutex::default(),
-            starting: Mutex::default(),
         })
-    }
-    /// Whether the last start of this container came from the sleep policy.
-    pub fn expected(&self, id: &str) -> bool {
-        self.starting.lock().unwrap().remove(id)
-    }
-    async fn connection(&self) -> Result<Grpc> {
-        let mut slot = self.grpc.lock().await;
-        if slot.is_none() {
-            *slot = Some(
-                Grpc::connect(
-                    UnixStream::connect(CTR)
-                        .await
-                        .context("containerd is not reachable")?,
-                )
-                .await?,
-            );
-        }
-        Ok(slot.as_ref().unwrap().clone())
-    }
-    /// Reads may retry once on a fresh connection.
-    async fn read(&self, method: &str, payload: &impl Message) -> Result<hyper::body::Bytes> {
-        if let Ok(v) = self.connection().await?.hatch(method, payload).await {
-            return Ok(v);
-        }
-        *self.grpc.lock().await = None;
-        self.connection().await?.hatch(method, payload).await
     }
     pub async fn containers(&self) -> Result<Arc<Vec<Container>>> {
         let mut cache = self.cache.lock().await;
         let revision = self.revision.load(Ordering::Acquire);
         if let Some(c) = &*cache
             && c.revision == revision
-            && c.at.elapsed() < Duration::from_secs(30)
+            && c.at.elapsed() < Duration::from_secs(1)
         {
             return Ok(c.list.clone());
         }
-        let filter = Filters {
-            filters: vec![format!("labels.\"{PROJECT}\"")],
-        };
-        let data = self.read("containers.v1.Containers/List", &filter).await?;
-        let mut list = Listed::decode(data)?
-            .containers
+        let mut list = core::rows()?
             .into_iter()
-            .filter(|m| crate::identity::full_id(&m.id))
-            .filter_map(|m| {
-                let label = |k: &str| m.labels.get(k).cloned().unwrap_or_default();
-                let (published, exposed) = ports(&m);
+            .filter_map(|r| {
+                let field = |key: &str| r[key].as_str().unwrap_or_default().to_owned();
+                let project = field("Project");
+                let service = field("Service");
+                if project.is_empty() || service.is_empty() {
+                    return None;
+                }
+                let ports = field("Ports");
+                let published = ports
+                    .split(',')
+                    .filter_map(|v| v.split_once("->")?.1.split_once('/')?.0.parse().ok())
+                    .collect();
                 Some(Container {
-                    name: label("nerdctl/name"),
-                    project: m.labels.get(PROJECT)?.clone(),
-                    service: m.labels.get(SERVICE)?.clone(),
+                    id: field("ID"),
+                    name: field("Names"),
+                    project,
+                    service,
+                    image: field("Image"),
                     published,
-                    exposed,
-                    host_network: label("nerdctl/networks").contains("\"host\""),
-                    healthcheck: m.labels.contains_key("nerdctl/healthcheck"),
-                    stop_timeout: label("nerdctl/stop-timeout").parse().unwrap_or(10),
-                    image: m.image,
-                    id: m.id,
+                    stop_timeout: 10,
+                    ..Default::default()
                 })
             })
             .collect::<Vec<_>>();
@@ -259,26 +190,18 @@ impl Native {
         Ok(list)
     }
     pub async fn tasks(&self) -> Result<HashMap<String, Task>> {
-        let list = match self.connection().await?.list("hatch").await {
-            Ok(v) => v,
-            Err(_) => {
-                *self.grpc.lock().await = None;
-                self.connection().await?.list("hatch").await?
-            }
-        };
-        Ok(list
-            .tasks
+        core::tasks()?
             .into_iter()
             .map(|t| {
-                (
-                    t.id,
+                Ok((
+                    t["id"].as_str().context("Missing task ID")?.to_owned(),
                     Task {
-                        pid: t.pid,
-                        state: t.state,
+                        pid: t["pid"].as_u64().context("Missing task PID")?.try_into()?,
+                        state: t["status"].as_i64().context("Missing state")?.try_into()?,
                     },
-                )
+                ))
             })
-            .collect())
+            .collect()
     }
     async fn members(
         &self,
@@ -295,7 +218,7 @@ impl Native {
             .collect())
     }
     /// Address of the first running container of a service.
-    pub async fn address(&self, project: &str, service: &str, port: u16) -> Result<SocketAddr> {
+    pub async fn address(&self, project: &str, service: &str, port: u16) -> Result<Endpoint> {
         let key = (project.to_owned(), service.to_owned(), port);
         // Read before the lookup, so that a later event invalidates the result.
         let revision = self.revision.load(Ordering::Acquire);
@@ -304,20 +227,14 @@ impl Native {
             && r.at.elapsed() < Duration::from_secs(5)
             && alive(r.pid) == Some(r.born)
         {
-            return Ok(r.addr);
+            return Ok(r.addr.clone());
         }
         let members = self.members(project, service).await?;
         let (container, task) = members
             .iter()
             .find_map(|(c, t)| t.filter(|t| t.state == 2).map(|t| (c, t)))
             .with_context(|| format!("Service {service} is not running"))?;
-        let ip = if container.host_network {
-            Ipv4Addr::LOCALHOST
-        } else {
-            let table = fs::read_to_string(format!("/proc/{}/net/fib_trie", task.pid))?;
-            local_address(&table).context("The container has no reachable address")?
-        };
-        let addr = (IpAddr::V4(ip), port).into();
+        let addr = Endpoint::open(&container.id, task.pid, port)?;
         let mut routes = self.routes.lock().unwrap();
         routes.retain(|_, r| r.revision == revision);
         if let Some(born) = alive(task.pid) {
@@ -328,37 +245,15 @@ impl Native {
                     revision,
                     pid: task.pid,
                     born,
-                    addr,
+                    addr: addr.clone(),
                 },
             );
         }
         Ok(addr)
     }
-    async fn healthy(&self, id: &str) -> Result<bool> {
-        // A stored state can predate the start, so run the check itself first.
-        let run = tokio::process::Command::from(legacy_command())
-            .args(["container", "healthcheck", id])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .status()
-            .await?;
-        if !run.success() {
-            return Ok(false);
-        }
-        let key = Key { id: id.into() };
-        let data = self.read("containers.v1.Containers/Get", &key).await?;
-        let meta = Got::decode(data)?.container.context("Missing container")?;
-        let state = meta
-            .labels
-            .get("nerdctl/healthstate")
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-            .context("Missing health state")?;
-        Ok(state["Status"] == "healthy" && state["FailingStreak"].as_u64().unwrap_or(0) == 0)
-    }
     async fn command(&self, args: &[&str], limit: Duration) -> Result<()> {
-        let run = tokio::process::Command::from(legacy_command())
+        let run = tokio::process::Command::new("/proc/self/exe")
+            .arg("core")
             .args(args)
             .stdin(Stdio::null())
             .kill_on_drop(true)
@@ -382,22 +277,33 @@ impl Native {
         Ok(())
     }
     /// Follow runtime events until the process ends.
-    pub async fn follow(self: Arc<Self>, seen: impl Fn(Event)) {
+    pub async fn follow(self: Arc<Self>, seen: impl Fn(Event, bool)) {
+        let mut previous: Option<HashMap<String, (u32, u64)>> = None;
         loop {
-            if let Ok(socket) = UnixStream::connect(CTR).await
-                && let Ok(mut grpc) = Grpc::connect(socket).await
-            {
-                let _ = grpc
-                    .envelopes("hatch", |raw| {
-                        self.revision.fetch_add(1, Ordering::Release);
-                        if let Some(e) = event(raw) {
-                            seen(e);
+            if let Ok(tasks) = self.tasks().await {
+                let mut now = HashMap::new();
+                for (id, t) in tasks {
+                    let oom = cgroup(t.pid)
+                        .ok()
+                        .and_then(|p| fs::read_to_string(p.join("memory.events")).ok())
+                        .and_then(|v| field(&v, "oom_kill"))
+                        .unwrap_or_default();
+                    if let Some(old) = &previous {
+                        if old.get(&id).is_none_or(|v| v.0 != t.pid) {
+                            seen(Event::Started(id.clone()), core::policy_start(&id, t.pid));
                         }
-                    })
-                    .await;
+                        if old.get(&id).is_some_and(|v| v.0 == t.pid && oom > v.1) {
+                            seen(Event::Oom(id.clone()), false);
+                        }
+                    }
+                    now.insert(id, (t.pid, oom));
+                }
+                if previous.as_ref() != Some(&now) {
+                    self.revision.fetch_add(1, Ordering::Release);
+                }
+                previous = Some(now);
             }
-            self.revision.fetch_add(1, Ordering::Release);
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::time::sleep(Duration::from_millis(750)).await;
         }
     }
 }
@@ -426,15 +332,12 @@ impl Runtime for Native {
         })
     }
     fn pause<'a>(&'a self, id: &'a str) -> Fut<'a, ()> {
-        Box::pin(async move {
-            let _guard = crate::exited::lock(id)?;
-            self.connection().await?.pause_dev(id, true).await
-        })
+        Box::pin(async move { self.command(&["pause", id], Duration::from_secs(10)).await })
     }
     fn resume<'a>(&'a self, id: &'a str) -> Fut<'a, ()> {
         Box::pin(async move {
-            let _guard = crate::exited::lock(id)?;
-            self.connection().await?.pause_dev(id, false).await
+            self.command(&["unpause", id], Duration::from_secs(10))
+                .await
         })
     }
     fn stop<'a>(&'a self, id: &'a str) -> Fut<'a, ()> {
@@ -452,14 +355,10 @@ impl Runtime for Native {
     }
     fn start<'a>(&'a self, id: &'a str) -> Fut<'a, ()> {
         Box::pin(async move {
-            self.starting.lock().unwrap().insert(id.to_owned());
-            let direct = crate::fast::start(self.connection().await?, id, None).await?;
+            let id = id.to_owned();
+            let result = tokio::task::spawn_blocking(move || core::mutate("wake", &id)).await?;
             self.revision.fetch_add(1, Ordering::Release);
-            if direct {
-                return Ok(());
-            }
-            let _guard = crate::exited::lock(id)?;
-            self.command(&["start", id], Duration::from_secs(120)).await
+            result
         })
     }
     fn ready<'a>(
@@ -467,7 +366,7 @@ impl Runtime for Native {
         project: &'a str,
         service: &'a str,
         health: Option<&'a Health>,
-        started: bool,
+        _started: bool,
     ) -> Fut<'a, bool> {
         Box::pin(async move {
             let members = self.members(project, service).await?;
@@ -483,18 +382,11 @@ impl Runtime for Native {
             if let Some(port) = health.and_then(|h| h.port).or(known) {
                 let addr = self.address(project, service, port).await?;
                 let limit = Duration::from_secs(2);
-                let stream = tokio::time::timeout(limit, TcpStream::connect(addr)).await??;
+                let stream = tokio::time::timeout(limit, addr.connect()).await??;
                 if let Some(path) = health.and_then(|h| h.path.as_deref()) {
                     let status =
                         tokio::time::timeout(limit, super::proxy::probe(stream, path)).await??;
                     if !(200..400).contains(&status) {
-                        return Ok(false);
-                    }
-                }
-            }
-            if started {
-                for (c, _) in members.iter().filter(|(c, _)| c.healthcheck) {
-                    if !self.healthy(&c.id).await? {
                         return Ok(false);
                     }
                 }
@@ -594,19 +486,6 @@ pub fn field(text: &str, name: &str) -> Option<u64> {
         (key == name).then(|| value.trim().parse().ok())?
     })
 }
-fn local_address(table: &str) -> Option<Ipv4Addr> {
-    let mut last = None;
-    for line in table.lines().map(str::trim) {
-        if let Some(ip) = line.strip_prefix("|-- ") {
-            last = ip.parse::<Ipv4Addr>().ok();
-        } else if line == "/32 host LOCAL"
-            && let Some(ip) = last.filter(|ip| !ip.is_loopback())
-        {
-            return Some(ip);
-        }
-    }
-    None
-}
 /// Established connections from other hosts to a listening port.
 fn clients(tables: &str) -> bool {
     let rows = tables
@@ -634,10 +513,9 @@ fn clients(tables: &str) -> bool {
 mod tests {
     use super::*;
     #[test]
-    fn addresses() {
-        let table = "Main:\n  +-- 0.0.0.0/0 3 0 5\n     |-- 0.0.0.0\n        /0 universe UNICAST\n     |-- 10.4.6.2\n        /32 host LOCAL\n     |-- 127.0.0.1\n        /32 host LOCAL\n";
-        assert_eq!(local_address(table), Some([10, 4, 6, 2].into()));
-        assert_eq!(local_address("|-- 127.0.0.1\n/32 host LOCAL"), None);
+    fn invalid_endpoint() {
+        assert!(Endpoint::open("../bad", 2, 80).is_err());
+        assert!(Endpoint::open(&"a".repeat(64), 1, 80).is_err());
     }
     #[test]
     fn process_identity() {
@@ -665,15 +543,6 @@ mod tests {
         ] {
             assert!(!clients(&table(idle)));
         }
-    }
-    #[test]
-    fn decode_events() {
-        // topic "/tasks/start", Any { value: container_id "ab" }
-        let mut raw = vec![26, 12];
-        raw.extend_from_slice(b"/tasks/start");
-        raw.extend_from_slice(&[34, 6, 18, 4, 10, 2, b'a', b'b']);
-        assert_eq!(event(&raw), Some(Event::Started("ab".into())));
-        assert_eq!(event(&[1, 2, 3]), None);
     }
     #[test]
     fn counters() {

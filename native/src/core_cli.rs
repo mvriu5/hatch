@@ -96,40 +96,12 @@ fn inspect(id: &str) -> Result<Value> {
     let mut st = state(&dir)?;
     st.as_object_mut().unwrap().remove("Token");
     Ok(
-        json!({"Id":id,"Name":m["name"],"Created":m["created"],"State":st,
-        "Config":{"Image":m["image"],"Env":spec["process"]["env"],"Cmd":spec["process"]["args"]},
-        "NetworkSettings":{"IPAddress":m["IPAddress"],"Ports":bindings(&m)},"HostConfig":{"PortBindings":bindings(&m),"NetworkMode":m["NetworkMode"].as_str().unwrap_or("none"),"ReadonlyRootfs":true,"CapDrop":["ALL"]},"Mounts":resources::mounts(&m),"Runtime":"core"}),
+        json!({"Id":id,"Name":m["name"],"RestartCount":read(&dir.join("restarts")).unwrap_or(json!(0)),"Created":m["created"],"State":st,
+        "Config":{"Image":m["image"],"Env":spec["process"]["env"],"Cmd":spec["process"]["args"],"Healthcheck":m["Healthcheck"],"Labels":m["Labels"]},
+        "NetworkSettings":{"IPAddress":m["IPAddress"],"Ports":bindings(&m)},"HostConfig":{"PortBindings":bindings(&m),"NetworkMode":m["NetworkMode"].as_str().unwrap_or("none"),"ReadonlyRootfs":spec["root"]["readonly"].as_bool().unwrap_or(false),"RestartPolicy":{"Name":m["RestartPolicy"].as_str().unwrap_or("no")},"CapDrop":if m["Imported"]==true{json!(null)}else{json!(["ALL"])}},"Mounts":resources::mounts(&m),"Runtime":"core"}),
     )
 }
-// Mount inventory is a snapshot. A container may disappear after ps.
-// Retry only the affected batch and never suppress other inspection errors.
-fn mounts(keys: &[&str], format: &str) -> Result<()> {
-    if keys.is_empty() {
-        return Ok(());
-    }
-    let out = legacy_command()
-        .args(["container", "inspect", "--format", format])
-        .args(keys)
-        .output()?;
-    if out.status.success() {
-        print!("{}", String::from_utf8(out.stdout)?);
-        return Ok(());
-    }
-    let err = String::from_utf8_lossy(&out.stderr);
-    ensure!(
-        keys.iter()
-            .any(|id| err.contains(&format!("no such container: {id}"))),
-        "{err}"
-    );
-    if keys.len() > 1 {
-        let (a, b) = keys.split_at(keys.len() / 2);
-        mounts(a, format)?;
-        mounts(b, format)?;
-    }
-    Ok(())
-}
-
-fn action(args: &[String], mixed: bool) -> Result<bool> {
+fn action(args: &[String]) -> Result<bool> {
     let Some((op, rest)) = args.split_first() else {
         return Ok(false);
     };
@@ -141,90 +113,60 @@ fn action(args: &[String], mixed: bool) -> Result<bool> {
                 .iter()
                 .map(|k| resolve(k))
                 .collect::<Result<Vec<_>>>()?;
-            if mixed && ids.iter().all(Option::is_none) {
-                return Ok(false);
-            }
             ensure!(
                 !keys.is_empty() && keys.iter().all(|s| !s.starts_with('-')),
                 "Unsupported options for Core"
             );
-            if !mixed {
-                ensure!(ids.iter().all(Option::is_some), "Unknown Core container")
-            }
+            ensure!(ids.iter().all(Option::is_some), "Unknown Core container");
             for (k, id) in keys.iter().zip(ids) {
                 if let Some(id) = id {
                     mutate(if force { "force-rm" } else { op }, &id)?;
                     println!("{k}");
-                } else {
-                    let mut cmd = legacy_command();
-                    cmd.arg(op);
-                    if force {
-                        cmd.arg("-f");
-                    }
-                    check(cmd.arg(k))?;
                 }
             }
         }
         "inspect" => {
-            let (fmt, keys) = if rest.len() > 2 && rest[0] == "--format" {
-                (Some(rest[1].as_str()), &rest[2..])
-            } else {
-                (None, rest)
-            };
+            let (fmt, keys) =
+                if let Some(fmt) = rest.first().and_then(|a| a.strip_prefix("--format=")) {
+                    (Some(fmt), &rest[1..])
+                } else if rest.len() > 2 && rest[0] == "--format" {
+                    (Some(rest[1].as_str()), &rest[2..])
+                } else {
+                    (None, rest)
+                };
             let ids = keys
                 .iter()
                 .map(|k| resolve(k))
                 .collect::<Result<Vec<_>>>()?;
-            if mixed
-                && let Some(format @ "{{json .Name}}\t{{json .Mounts}}") = fmt
-                && !keys.is_empty()
+            let mut output = vec![];
+            if fmt == Some("{{json .Name}}\t{{json .Mounts}}")
                 && keys.iter().all(|k| identity::full_id(k))
             {
-                let mut native = Vec::new();
-                for (key, id) in keys.iter().zip(ids) {
-                    if let Some(id) = id {
-                        let dir = Path::new(BASE).join(id);
-                        match read(&dir.join("meta")) {
-                            Ok(m) => println!("{}\t{}", m["name"], json!(resources::mounts(&m))),
-                            Err(_) if !dir.try_exists()? => continue,
-                            Err(e) => return Err(e),
-                        }
-                    } else {
-                        native.push(key.as_str());
+                // Diffy may have listed a container which has since disappeared.
+                for id in ids.into_iter().flatten() {
+                    let dir = Path::new(BASE).join(id);
+                    match read(&dir.join("meta")) {
+                        Ok(m) => println!("{}\t{}", m["name"], json!(resources::mounts(&m))),
+                        Err(_) if !dir.try_exists()? => continue,
+                        Err(e) => return Err(e),
                     }
                 }
-                mounts(&native, format)?;
                 return Ok(true);
             }
-            if mixed && ids.iter().all(Option::is_none) {
-                return Ok(false);
-            }
-            let mut output = vec![];
-            for (k, id) in keys.iter().zip(ids) {
-                if let Some(id) = id {
-                    let row = inspect(&id)?;
-                    match fmt {
-                        None => output.push(row),
-                        Some("{{.Id}}") => println!("{id}"),
-                        Some("{{.State.Status}}") => {
-                            println!("{}", row["State"]["Status"].as_str().unwrap())
-                        }
-                        Some("{{json .Name}}\t{{json .Mounts}}") => {
-                            println!("{}\t{}", row["Name"], row["Mounts"])
-                        }
-                        _ => anyhow::bail!("Unsupported Core inspect format"),
+            for id in ids {
+                let id = id.context("Unknown Core container")?;
+                let row = inspect(&id)?;
+                match fmt {
+                    None => output.push(row),
+                    Some("{{json .}}") => println!("{row}"),
+                    Some("{{.Id}}" | "{{.ID}}") => println!("{id}"),
+                    Some("{{.State.Status}}") => {
+                        println!("{}", row["State"]["Status"].as_str().unwrap())
                     }
-                } else {
-                    ensure!(mixed && !k.starts_with('-'), "Unknown Core container");
-                    let mut cmd = legacy_command();
-                    cmd.args(["container", "inspect"]);
-                    if let Some(format) = fmt {
-                        check(cmd.args(["--format", format, k]))?;
-                    } else {
-                        let out = cmd.arg(k).output()?;
-                        ensure!(out.status.success(), "Inspect failed");
-                        output.extend(serde_json::from_slice::<Vec<Value>>(&out.stdout)?);
+                    Some("{{json .Name}}\t{{json .Mounts}}") => {
+                        println!("{}\t{}", row["Name"], row["Mounts"])
                     }
+                    _ => anyhow::bail!("Unsupported Core inspect format"),
                 }
             }
             if fmt.is_none() {
@@ -249,9 +191,19 @@ fn action(args: &[String], mixed: bool) -> Result<bool> {
                 cmd.arg("-n").arg(n.map_or("+1".into(), |n| n.to_string()));
                 check(cmd.arg(dir.join("output")))?;
             } else {
+                let mut grace = None;
                 loop {
                     let st = state(&dir)?;
                     if st["Running"] != true {
+                        // crun can remove the cgroup just before the monitor publishes its exit code.
+                        if st["ExitCode"].is_null()
+                            && !st["Token"].is_null()
+                            && grace.get_or_insert_with(Instant::now).elapsed()
+                                < Duration::from_secs(2)
+                        {
+                            std::thread::sleep(Duration::from_millis(10));
+                            continue;
+                        }
                         println!("{}", st["ExitCode"]);
                         break;
                     }
@@ -284,68 +236,56 @@ pub fn dispatch(args: &[String], sub: &[String]) -> Result<bool> {
     }
     // The desktop client uses the native CLI for these details even when
     // it receives the main inventory from the named pipe.
-    if !compat_available() {
-        if args
-            == [
-                "image",
-                "ls",
-                "-a",
-                "--no-trunc",
-                "--digests",
-                "--format",
-                "{{json .}}",
-            ]
-        {
-            for dir in dirs(IMAGES)? {
-                let image = read(&dir.join("image"))?;
-                let name = image["ref"].as_str().context("Missing image reference")?;
-                let info = &image["info"][0];
-                let (repo, tag) = name
-                    .rsplit_once(':')
-                    .filter(|(_, t)| !t.contains('/') && !name.contains('@'))
-                    .unwrap_or((name, "<none>"));
-                let digest = info["RepoDigests"][0]
-                    .as_str()
-                    .and_then(|d| d.rsplit_once('@'))
-                    .map(|(_, d)| d)
-                    .unwrap_or("");
-                println!(
-                    "{}",
-                    json!({"Repository":repo,"Tag":tag,"ID":info["Id"],"Digest":digest,"Runtime":"core"})
-                );
-            }
-            return Ok(true);
+    if args
+        == [
+            "image",
+            "ls",
+            "-a",
+            "--no-trunc",
+            "--digests",
+            "--format",
+            "{{json .}}",
+        ]
+    {
+        for dir in dirs(IMAGES)? {
+            let image = read(&dir.join("image"))?;
+            let name = image["ref"].as_str().context("Missing image reference")?;
+            let info = &image["info"][0];
+            let (repo, tag) = name
+                .rsplit_once(':')
+                .filter(|(_, t)| !t.contains('/') && !name.contains('@'))
+                .unwrap_or((name, "<none>"));
+            let digest = info["RepoDigests"][0]
+                .as_str()
+                .and_then(|d| d.rsplit_once('@'))
+                .map(|(_, d)| d)
+                .unwrap_or("");
+            println!(
+                "{}",
+                json!({"Repository":repo,"Tag":tag,"ID":info["Id"],"Digest":digest,"Runtime":"core"})
+            );
         }
-        if args == ["info", "--format", "{{.NCPU}} {{.MemTotal}}"] {
-            let mem = fs::read_to_string("/proc/meminfo")?;
-            let kib = mem
-                .lines()
-                .find_map(|l| l.strip_prefix("MemTotal:"))
-                .and_then(|v| v.split_whitespace().next())
-                .context("No memory total")?
-                .parse::<u64>()?;
-            println!("{} {}", std::thread::available_parallelism()?, kib * 1024);
-            return Ok(true);
-        }
-    } else if !Path::new(BASE).exists() || dirs(BASE)?.is_empty() {
-        return Ok(false);
+        return Ok(true);
+    }
+    if args == ["info", "--format", "{{.NCPU}} {{.MemTotal}}"] {
+        let mem = fs::read_to_string("/proc/meminfo")?;
+        let kib = mem
+            .lines()
+            .find_map(|l| l.strip_prefix("MemTotal:"))
+            .and_then(|v| v.split_whitespace().next())
+            .context("No memory total")?
+            .parse::<u64>()?;
+        println!("{} {}", std::thread::available_parallelism()?, kib * 1024);
+        return Ok(true);
     }
     match sub.first().map(String::as_str) {
         Some("ps" | "list" | "ls") => {
-            supported(args)?;
-            if compat_available() {
-                check(legacy_command().args(args))?;
-            }
             listing(sub, false)?;
             Ok(true)
         }
         Some("stats")
             if sub.iter().any(|a| a == "{{json .}}") && sub.iter().any(|a| a == "--no-stream") =>
         {
-            supported(args)?;
-            if compat_available() {
-                check(legacy_command().args(args))?;
-            }
             for r in rows()? {
                 if r["State"] != "running" {
                     continue;
@@ -365,15 +305,13 @@ pub fn dispatch(args: &[String], sub: &[String]) -> Result<bool> {
         Some(
             "start" | "stop" | "kill" | "restart" | "pause" | "unpause" | "rm" | "inspect" | "exec"
             | "logs" | "wait",
-        ) => {
-            supported(args)?;
-            action(sub, !standalone())
-        }
+        ) => action(sub),
         _ => Ok(false),
     }
 }
 pub fn run(args: &[String]) -> Result<()> {
     match args {
+        [op, rest @ ..] if op == "migrate" => migrate::run(rest)?,
         [op, flag] if op == "system" && flag == "df" => {
             resources::inventory(&[
                 "system".into(),
@@ -424,7 +362,10 @@ pub fn run(args: &[String]) -> Result<()> {
             resources::run(kind, rest)?
         }
         [op, img] if op == "pull" => image::pull(img)?,
-        [op, img] if op == "import" => image::import(img, None)?,
+        [op, img, path, tag] if op == "import" => image::import(img, Some((path, tag)))?,
+        [op, _] if op == "import" => anyhow::bail!(
+            "Use import IMAGE OCI_DIRECTORY TAG for an offline image or pull IMAGE for a registry"
+        ),
         [op, img, path, tag] if op == "load" => image::import(img, Some((path, tag)))?,
         [op, verb, rest @ ..] if op == "image" && verb == "inspect" => {
             let (key, format) = match rest {
@@ -488,7 +429,7 @@ pub fn run(args: &[String]) -> Result<()> {
             }
         }
         _ => ensure!(
-            action(args, false)?,
+            action(args)?,
             "Expected core pull IMAGE | import IMAGE | images | create [--name core-NAME] IMAGE [COMMAND...] | start | stop | kill | restart | exec | inspect | logs | ps | rm"
         ),
     }

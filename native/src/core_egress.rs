@@ -9,6 +9,7 @@ pub fn setup(ns: &str) -> Result<()> {
     ip(&["-n", ns, "route", "add", "default", "dev", "lo"])?;
     for tail in [
         &["-d", "127.0.0.0/8", "-j", "RETURN"][..],
+        &["-d", "10.90.0.0/24", "-j", "RETURN"],
         &["-d", "10.89.0.0/24", "-j", "RETURN"],
         &["-p", "tcp", "-j", "REDIRECT", "--to-ports", "15001"],
     ] {

@@ -12,7 +12,7 @@ fn string(y: &Yaml) -> Result<String> {
     };
     ensure!(
         !s.contains('\0') && !s.contains('$'),
-        "Interpolation and dollar expansion require the compatibility backend"
+        "Interpolation and dollar expansion require Docker Compose"
     );
     Ok(s)
 }
@@ -47,6 +47,7 @@ fn list(y: &Yaml) -> Result<Vec<String>> {
 struct Service {
     args: Vec<String>,
     deps: Vec<String>,
+    conditions: Value,
     image: String,
     build: Option<PathBuf>,
 }
@@ -119,6 +120,8 @@ fn plan(raw: &str, project: Option<&str>, fallback: &str) -> Result<Plan> {
                 "ports",
                 "volumes",
                 "read_only",
+                "restart",
+                "healthcheck",
                 "mem_limit",
                 "network_mode",
                 "cap_drop",
@@ -161,10 +164,55 @@ fn plan(raw: &str, project: Option<&str>, fallback: &str) -> Result<Plan> {
         } else {
             args.extend(["--network".into(), format!("core-{name}-default")])
         }
-        ensure!(
-            v["read_only"].is_badvalue() || v["read_only"].as_bool() == Some(true),
-            "Core uses read-only roots"
-        );
+        if !v["read_only"].is_badvalue()
+            && !v["read_only"]
+                .as_bool()
+                .context("read_only must be boolean")?
+        {
+            args.push("--writable".into())
+        }
+        if !v["restart"].is_badvalue() {
+            let restart = string(&v["restart"])?;
+            policy::validate(&restart, &Value::Null)?;
+            args.extend(["--restart".into(), restart]);
+        }
+        let h = &v["healthcheck"];
+        if !h.is_badvalue() {
+            only(
+                h,
+                &[
+                    "test",
+                    "interval",
+                    "timeout",
+                    "start_period",
+                    "start_interval",
+                    "retries",
+                    "disable",
+                ],
+            )?;
+            if h["disable"].as_bool() == Some(true) {
+                args.push("--no-healthcheck".into())
+            } else {
+                let test = if h["test"].as_str().is_some() {
+                    vec!["CMD-SHELL".into(), string(&h["test"])?]
+                } else {
+                    list(&h["test"])?
+                };
+                policy::validate("no", &json!({"Test":test}))?;
+                args.extend(["--health-test".into(), serde_json::to_string(&test)?]);
+                for k in [
+                    "interval",
+                    "timeout",
+                    "start_period",
+                    "start_interval",
+                    "retries",
+                ] {
+                    if !h[k].is_badvalue() {
+                        args.extend([format!("--health-{}", k.replace('_', "-")), string(&h[k])?]);
+                    }
+                }
+            }
+        }
         if !v["mem_limit"].is_badvalue() {
             args.extend(["--memory".into(), string(&v["mem_limit"])?])
         }
@@ -209,14 +257,20 @@ fn plan(raw: &str, project: Option<&str>, fallback: &str) -> Result<Plan> {
         }
         args.push(image.clone());
         args.extend(list(&v["command"]).context("Use command in list form")?);
+        let mut conditions = json!({});
         let deps = if let Some(map) = v["depends_on"].as_hash() {
             let mut deps = vec![];
             for (dep, cfg) in map {
                 only(cfg, &["condition"])?;
+                let c = string(&cfg["condition"])?;
                 ensure!(
-                    cfg["condition"].as_str() == Some("service_started"),
-                    "Only service_started is supported"
+                    matches!(
+                        c.as_str(),
+                        "service_started" | "service_healthy" | "service_completed_successfully"
+                    ),
+                    "Unsupported condition"
                 );
+                conditions[string(dep)?] = json!(c);
                 deps.push(string(dep)?);
             }
             deps
@@ -228,6 +282,7 @@ fn plan(raw: &str, project: Option<&str>, fallback: &str) -> Result<Plan> {
             Service {
                 args,
                 deps,
+                conditions,
                 image,
                 build,
             },
@@ -291,6 +346,24 @@ pub(crate) fn source(args: &[String]) -> Result<(PathBuf, Option<&str>, usize)> 
             _ => break,
         }
         i += 2;
+    }
+    if let Some(name) = project
+        && file.is_none()
+        && directory.is_none()
+    {
+        key(name)?;
+        let manifest = Path::new(ROOT)
+            .join("projects")
+            .join(name)
+            .join("project.json");
+        if manifest.try_exists()? {
+            let record = read(&manifest)?;
+            if record["imported"] == true {
+                file = Some(PathBuf::from(
+                    record["file"].as_str().context("Missing imported file")?,
+                ));
+            }
+        }
     }
     let file = file
         .or_else(|| {
@@ -385,6 +458,42 @@ fn apply(project: &Plan, folder: &Path, manifest: &Path, record: &mut Value) -> 
     }
     Ok(())
 }
+fn wait_for_dependencies(record: &Value, name: &str) -> Result<()> {
+    if let Some(deps) = record["dependencies"][name].as_object() {
+        for (dep, condition) in deps {
+            if condition == "service_started" {
+                continue;
+            }
+            let id = record["ids"][dep].as_str().context("Missing dependency")?;
+            ensure!(identity::full_id(id), "Invalid dependency");
+            let dir = Path::new(BASE).join(id);
+            let begin = Instant::now();
+            loop {
+                let st = state(&dir)?;
+                if condition == "service_healthy" && st["Health"]["Status"] == "healthy" {
+                    break;
+                }
+                if condition == "service_completed_successfully"
+                    && st["Status"] == "exited"
+                    && st["ExitCode"] == 0
+                {
+                    break;
+                }
+                ensure!(
+                    begin.elapsed() < Duration::from_secs(180)
+                        && (st["Running"] == true
+                            || st["Restarting"] == true
+                            || st["Status"] == "starting"
+                            || st["ExitCode"].is_null()
+                                && begin.elapsed() < Duration::from_secs(1)),
+                    "Dependency {dep} failed {condition}"
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+    Ok(())
+}
 fn lifecycle(record: &Value, verb: &str) -> Result<()> {
     let names = record["order"]
         .as_array()
@@ -402,8 +511,11 @@ fn lifecycle(record: &Value, verb: &str) -> Result<()> {
         for id in ids.iter().rev() {
             if verb == "down" {
                 mutate("force-rm", id)?
-            } else if state(&Path::new(BASE).join(id))?["Running"] == true {
-                mutate("stop", id)?
+            } else {
+                let st = state(&Path::new(BASE).join(id))?;
+                if st["Running"] == true || st["Restarting"] == true {
+                    mutate("stop", id)?
+                }
             }
         }
     }
@@ -423,6 +535,7 @@ fn lifecycle(record: &Value, verb: &str) -> Result<()> {
                             if state(&Path::new(BASE).join(id))?["Running"] == true {
                                 return Ok(None);
                             }
+                            wait_for_dependencies(record, name)?;
                             mutate("start", id)?;
                             Ok(Some(id))
                         }));
@@ -483,6 +596,46 @@ pub fn run(args: &[String]) -> Result<()> {
         "Unsupported Compose command or options. Use up -d for detached projects"
     );
     let folder = file.parent().context("Invalid project directory")?;
+    let candidate = project
+        .or_else(|| folder.file_name()?.to_str())
+        .context("Missing project name")?;
+    if key(candidate).is_ok() {
+        let dir = Path::new(ROOT).join("projects").join(candidate);
+        let manifest = dir.join("project.json");
+        if manifest.try_exists()? {
+            let _guard = lock(&dir)?;
+            let record = read(&manifest)?;
+            if record["imported"] == true {
+                ensure!(
+                    record["file"] == json!(file),
+                    "Imported project belongs to a different Compose file"
+                );
+                ensure!(
+                    !rebuild,
+                    "Rebuilding a captured writable root requires an explicit recreation"
+                );
+                match cmd {
+                    "ps" | "logs" => {
+                        for row in rows()? {
+                            if row["Project"] == candidate {
+                                if cmd == "ps" {
+                                    println!("{row}")
+                                } else {
+                                    cli::run(&["logs".into(), row["ID"].as_str().unwrap().into()])?;
+                                }
+                            }
+                        }
+                    }
+                    "config" => println!(
+                        "{}",
+                        json!({"name":candidate,"services":record["order"],"imported":true})
+                    ),
+                    _ => lifecycle(&record, if cmd == "down" { "stop" } else { cmd })?,
+                }
+                return Ok(());
+            }
+        }
+    }
     let raw = fs::read_to_string(&file)?;
     let sum = Command::new("/usr/bin/sha256sum").arg(&file).output()?;
     ensure!(sum.status.success(), "Could not fingerprint project");
@@ -523,7 +676,7 @@ pub fn run(args: &[String]) -> Result<()> {
             return Ok(());
         }
         ensure!(cmd == "up", "Project not created");
-        json!({"file":file,"source":digest,"order":plan.order,"layers":plan.layers,"ids":{}})
+        json!({"file":file,"source":digest,"dependencies":plan.services.iter().map(|(k,v)|(k.clone(),v.conditions.clone())).collect::<BTreeMap<_,_>>(),"order":plan.order,"layers":plan.layers,"ids":{}})
     };
     if rebuild {
         let mut built = vec![];

@@ -1,95 +1,36 @@
 #!/bin/bash
-# Uses a preloaded local image. Never stops Docker or touches existing projects.
+# Ubuntu root. Hide competing runtimes only inside this private mount namespace.
 set -euo pipefail
-h=/opt/hatch/hatch-linux
-img=nginx:1.31.10-alpine-otel
-key=hatch-test-$(cat /proc/sys/kernel/random/uuid)
-work=$(mktemp -d)
-cd "$work"
-cleanup(){
- "$h" compose -p "$key" down >/dev/null 2>&1 || true
- "$h" rm -f "$key" >/dev/null 2>&1 || true
- "$h" volume rm "$key" "$key-copy" >/dev/null 2>&1 || true
- rm -f -- "$work/compose.yaml"
- rmdir -- "$work" || true
-}
-trap cleanup EXIT
-cat > compose.yaml <<EOF
-services:
-  test:
-    image: $img
-    command: ["sleep", "120"]
-    network_mode: none
-    read_only: true
-EOF
-"$h" compose -p "$key" config >/dev/null
-"$h" compose -p "$key" up -d
-"$h" compose -p "$key" ps
-"$h" compose -p "$key" exec -T test echo compose-ok
-"$h" compose -p "$key" down
-"$h" volume create "$key"
-"$h" run --rm --pull=never --net=none -v "$key:/data" "$img" sh -c 'echo hatch-volume > /data/check'
-"$h" clone "$key" "$key-copy"
-"$h" run --rm --pull=never --net=none -v "$key-copy:/data:ro" "$img" grep -qx hatch-volume /data/check
-id=$("$h" run --pull=never --name "$key" -d --network none --read-only --cpus 0.5 --memory 64m "$img" sleep 60)
-"$h" exec "$key" echo native-exec-ok
-"$h" inspect "$key" >/dev/null
-"$h" stats --no-stream --format '{{json .}}' "$key"
-if [ -S /run/hatch/api.sock ]; then
- "$h" query tasks | grep -F "$id"
- "$h" query native | grep -Fq "$id"
+if [[ ${1:-} != inside ]];then
+    exec unshare --mount --propagation private bash "$0" inside "$(readlink /proc/self/ns/mnt)"
 fi
-"$h" kill "$key"
-"$h" start "$key"
-"$h" exec "$key" echo restarted
-"$h" rm -f "$key"
-# Exercise the same direct start RPC used by the Windows daemon.
-id=$("$h" create --pull=never --name "$key" --network none --read-only "$img" sh -c 'echo ready; printf last >&2')
-for round in 1 2; do
- result=$(printf 'native-start %s\n' "$id" | "$h" session | tail -c +5)
- [[ "$result" == *'"direct":true'* && "$result" == *"$id"* ]]
- for _ in {1..40}; do
-   logs=$("$h" logs "$id" 2>&1)
-   if [[ "$logs" == *ready* && "$logs" == *last* ]] && [[ $(grep -o last <<<"$logs" | wc -l) -eq $round ]]; then break; fi
-   sleep .1
- done
- [[ $(grep -o last <<<"$logs" | wc -l) -eq $round ]]
- [[ $(grep -o ready <<<"$logs" | wc -l) -eq $round ]]
+test "$(readlink /proc/self/ns/mnt)" != "$2"
+for path in /run/containerd /var/lib/containerd /etc/cni /opt/cni /usr/lib/cni /var/lib/cni /var/lib/hatch/cni /var/lib/hatch/nerdctl /opt/hatch/tools-2.4.4/libexec/cni;do
+    if [[ -d $path ]];then mount -t tmpfs -o size=1m tmpfs "$path";fi
 done
-"$h" rm -f "$id"
-# An explicit stop frees the isolated task without losing status or logs.
-id=$("$h" create --name "$key" --network none --pull=never --read-only --cap-drop ALL --security-opt no-new-privileges=true --memory 64m "$img" sh -c 'echo alive; exec sleep 60')
-for action in kill stop; do
- if [ "$action" = stop ]; then
-   result=$(printf 'native-start-name %s\n' "$key" | "$h" session | tail -c +5)
-   [[ "$result" == *"$id"* ]]
- else
-   result=$(printf 'native-start %s\n' "$id" | "$h" session | tail -c +5)
- fi
- [[ "$result" == *'"started"'* ]]
- "$h" exec "$id" grep -q '^NoNewPrivs:.*1' /proc/self/status
- "$h" exec "$id" grep -q '^Seccomp:.*2' /proc/self/status
- "$h" exec "$id" grep -q '^CapEff:.*0000000000000000' /proc/self/status
- "$h" exec "$id" grep -qx '67108864' /sys/fs/cgroup/memory.max
- if [ "$action" = kill ] && [ -f "/var/lib/hatch/nerdctl/1935db59/containers/hatch/$id/hatch-isolated" ]; then
-   result=$(printf 'native-kill %s\n' "$id" | "$h" session | tail -c +5)
-   [[ "$result" == *'"killed"'* ]]
-   [[ ! -d "/run/containerd/io.containerd.runtime.v2.task/hatch/$id" ]]
- else
-   "$h" "$action" "$id"
- fi
- "$h" logs "$id" | grep -q alive
- [[ $("$h" inspect --format '{{.State.Status}}' "$key") == exited ]]
- "$h" ps -a --no-trunc --format '{{json .}}' | grep -F "$id" | grep -q 'Exited'
- [[ $("$h" inspect --format='{{.State.Status}}' "$id") == exited ]]
- "$h" ps -a | grep -F "$key" | grep -q Exited
- "$h" ps --filter=status=exited --no-trunc -q | grep -Fxq "$id"
- if "$h" ps --filter status=created -q --no-trunc | grep -Fxq "$id"; then exit 1; fi
- "$h" ps -a --format '{{.Names}} {{.Status}}' | grep -Fq "$key Exited"
- if [ "$action" = kill ]; then
-   [[ $("$h" wait "$id") == 137 ]]
-   [[ $("$h" inspect --format '{{.State.ExitCode}}' "$id") == 137 ]]
- fi
+for tool in /usr/bin/ctr /usr/bin/containerd /usr/bin/nerdctl /opt/hatch/tools-2.4.4/bin/nerdctl /run/docker.sock; do
+    if [[ -e $tool ]];then mount --bind /dev/null "$tool";fi
 done
-"$h" rm "$id"
-echo 'Native runtime checks passed.'
+test ! -S /run/docker.sock
+test ! -S /run/containerd/containerd.sock
+test ! -x /usr/bin/ctr
+test ! -x /opt/hatch/tools-2.4.4/libexec/cni/bridge
+h=${HATCH_BIN:-/opt/hatch/hatch-core-linux}
+key=hatch-test-$(cat /proc/sys/kernel/random/uuid)
+id=$("$h" create --name "$key" --network none --memory 64m --cpus 0.5 --label test=core busybox:1.37 sh -c 'echo ready; exec sleep 120')
+trap '"$h" rm -f "$id"' EXIT
+for action in native-start native-start-name;do
+    ref=$id
+    if [[ $action == native-start-name ]]; then ref=$key;fi
+    printf '%s %s\n' "$action" "$ref" | "$h" session | tail -c +5 | grep -F '"direct":true'
+    "$h" exec "${id:0:12}" grep -qx '50000 100000' /sys/fs/cgroup/cpu.max
+    "$h" exec "$id" grep -qx 67108864 /sys/fs/cgroup/memory.max
+    "$h" inspect "$key" | python3 -c 'import json,sys;assert json.load(sys.stdin)[0]["Config"]["Labels"]["test"]=="core"'
+    "$h" logs "$key" | grep ready
+    "$h" kill "$id"
+    test "$("$h" wait "$id")" = 137
+done
+bash scripts/core-compose.sh
+bash scripts/core-bridge.sh
+bash scripts/core-resources.sh
+echo 'Native API, CPU and memory limits, Compose, DNS, networks and volumes OK'

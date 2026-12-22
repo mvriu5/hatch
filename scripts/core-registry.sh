@@ -1,11 +1,11 @@
 #!/bin/bash
 set -euo pipefail
-h=${HATCH_BIN:-/opt/hatch/hatch-linux}
+h=${HATCH_BIN:-/opt/hatch/hatch-core-linux}
 if [[ ${1:-} != inside ]]; then
     exec unshare --mount --propagation private bash "$0" inside "$(readlink /proc/self/ns/mnt)"
 fi
 test "$(readlink /proc/self/ns/mnt)" != "$2"
-mount -t tmpfs -o size=1m tmpfs /run/containerd
+if [[ -d /run/containerd ]];then mount -t tmpfs -o size=1m tmpfs /run/containerd;fi
 if [[ -d /opt/hatch/tools-2.4.4 ]]; then
     mount -t tmpfs -o size=1m tmpfs /opt/hatch/tools-2.4.4
 fi

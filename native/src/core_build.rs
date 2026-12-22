@@ -20,7 +20,7 @@ impl Drop for Worker {
         let _ = self.0.wait();
     }
 }
-fn tool(name: &str) -> Result<Command> {
+pub(crate) fn tool(name: &str) -> Result<Command> {
     for path in [
         "/usr/bin",
         "/usr/local/bin",
