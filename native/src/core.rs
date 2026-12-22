@@ -174,12 +174,18 @@ pub fn monitor(id: &str, token: &str) -> Result<()> {
         "Invalid start generation"
     );
     let pidfile = Path::new(LIVE).join(format!("{id}.pid"));
-    let result = crun()
-        .current_dir(&dir)
-        .args(["run", "--pid-file"])
-        .arg(&pidfile)
-        .arg(id)
-        .status();
+    let result = resources::bridge::publish(&dir, id).and_then(|proxy| {
+        let outcome = crun()
+            .current_dir(&dir)
+            .args(["run", "--pid-file"])
+            .arg(&pidfile)
+            .arg(id)
+            .status();
+        if let Some(proxy) = proxy {
+            proxy.stop()
+        }
+        outcome.map_err(anyhow::Error::from)
+    });
     let code = result.as_ref().ok().and_then(|v| v.code()).unwrap_or(125);
     if !pidfile.exists() {
         fs::write(dir.join("failed"), token)?;
@@ -253,13 +259,21 @@ fn start(id: &str, dir: &Path) -> Result<()> {
         {
             break Some(n);
         }
-        if begin.elapsed() >= Duration::from_secs(5)
-            || failed.exists()
-            || child.try_wait()?.is_some()
+        let elapsed = begin.elapsed();
+        if elapsed >= Duration::from_secs(5)
+            || (elapsed >= Duration::from_millis(10)
+                && (failed.exists() || child.try_wait()?.is_some()))
         {
             break None;
         }
-        std::thread::sleep(Duration::from_micros(250));
+        // Back off during namespace and mount setup. Keep polling tight only
+        // near the expected handoff and avoid a busy loop under contention.
+        let micros = match elapsed.as_millis() {
+            0..=12 => 1500,
+            13..=50 => 150,
+            _ => 1000,
+        };
+        std::thread::sleep(Duration::from_micros(micros));
     };
     std::thread::spawn(move || {
         let _ = child.wait();
@@ -328,6 +342,7 @@ pub fn mutate(op: &str, id: &str) -> Result<()> {
             if pidfile.exists() {
                 fs::remove_file(pidfile)?;
             }
+            resources::bridge::detach(&dir, id)?;
             let trash = Path::new(BASE).join(format!(".removed-{id}"));
             fs::rename(&dir, &trash)?;
             fs::remove_dir_all(trash)?;
@@ -347,7 +362,7 @@ pub fn rows() -> Result<Vec<Value>> {
             Some("exited") => format!("Exited ({})", st["ExitCode"]),
             _ => "Created".into(),
         };
-        out.push(json!({"ID":meta["id"],"Names":meta["name"],"Image":meta["image"],"State":st["Status"],"Status":status,"Ports":"","Project":"","Folder":"","Service":"","Pid":st["Pid"],"Runtime":"core"}));
+        out.push(json!({"ID":meta["id"],"Names":meta["name"],"Image":meta["image"],"State":st["Status"],"Status":status,"Ports":resources::bridge::display(&meta),"IPAddress":meta["IPAddress"],"Project":"","Folder":"","Service":"","Pid":st["Pid"],"Runtime":"core"}));
     }
     Ok(out)
 }

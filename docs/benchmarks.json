@@ -1,455 +1,455 @@
 {
-  "image": "nginx:1.31.10-alpine-otel",
   "digest": "sha256:3698aa4676418f0f576371ede2c2b04b18290db1c1d2e80c1af0173bfd129805",
-  "cpuPercent": {
-    "preflight": 18.96,
-    "background": [
-      18.75,
-      19.33,
-      18.65,
-      18.08,
-      12.3,
-      16.5,
-      17.68,
-      16.8,
-      18.27,
-      16.02,
-      18.37,
-      19.34,
-      18.65,
-      17.87,
-      16.92,
-      11.13,
-      16.6,
-      15.58,
-      12.21,
-      12.98,
-      11.43,
-      16.92,
-      9.38,
-      12.3,
-      15.87,
-      19.71,
-      18.95,
-      4.42,
-      12.12,
-      19.53,
-      10.87,
-      4.39,
-      3.27,
-      3.03,
-      17.37,
-      4.3,
-      5.46,
-      7.12,
-      12.89,
-      10.19,
-      19.9,
-      14.65,
-      19.13,
-      12.88,
-      15.82
+  "launcherMs": {
+    "id": [
+      65.161,
+      74.337,
+      195.118,
+      78.902,
+      86.028,
+      113.232,
+      136.72,
+      72.884,
+      146.503
     ],
-    "rounds": [
-      30.9,
-      30.07,
-      33.5,
-      32.05,
-      29.36,
-      38.94,
-      29.95,
-      29.69,
-      22.87
-    ],
-    "average": 34.46
+    "name": [
+      61.482,
+      98.632,
+      86.414,
+      74.226,
+      74.275,
+      145.223,
+      78.24,
+      138.628,
+      106.334
+    ]
   },
   "samples": [
     {
       "Backend": "Ubuntu",
       "Round": 1,
-      "Start_ms": 260.69,
-      "RunningIDs_ms": 152.22,
-      "Kill_ms": 238.31
+      "Start_ms": 284.62,
+      "RunningIDs_ms": 197.35,
+      "Kill_ms": 279.09
     },
     {
       "Backend": "Native",
       "Round": 1,
-      "Start_ms": 63.33,
-      "RunningIDs_ms": 29.66,
-      "Kill_ms": 66.57
+      "Start_ms": 80.14,
+      "RunningIDs_ms": 40,
+      "Kill_ms": 59.59
     },
     {
       "Backend": "Core",
       "Round": 1,
-      "Start_ms": 50.28,
-      "RunningIDs_ms": 18.32,
-      "Kill_ms": 37.63
-    },
-    {
-      "Backend": "Daemon",
-      "Round": 1,
-      "Start_ms": 141.53,
-      "RunningIDs_ms": 18.35,
-      "Kill_ms": 205.35
-    },
-    {
-      "Backend": "Desktop",
-      "Round": 1,
-      "Start_ms": 181.86,
-      "RunningIDs_ms": 96.01,
-      "Kill_ms": 141.33
-    },
-    {
-      "Backend": "Native",
-      "Round": 2,
-      "Start_ms": 64.64,
-      "RunningIDs_ms": 28.83,
-      "Kill_ms": 46.45
-    },
-    {
-      "Backend": "Core",
-      "Round": 2,
-      "Start_ms": 50.04,
-      "RunningIDs_ms": 17.45,
+      "Start_ms": 54.39,
+      "RunningIDs_ms": 21.06,
       "Kill_ms": 41.29
     },
     {
       "Backend": "Daemon",
+      "Round": 1,
+      "Start_ms": 151.54,
+      "RunningIDs_ms": 26.64,
+      "Kill_ms": 222.67
+    },
+    {
+      "Backend": "Desktop",
+      "Round": 1,
+      "Start_ms": 224.79,
+      "RunningIDs_ms": 137.09,
+      "Kill_ms": 206.79
+    },
+    {
+      "Backend": "Native",
       "Round": 2,
-      "Start_ms": 151.5,
-      "RunningIDs_ms": 18.92,
-      "Kill_ms": 190.91
+      "Start_ms": 69.6,
+      "RunningIDs_ms": 35.46,
+      "Kill_ms": 58.96
+    },
+    {
+      "Backend": "Core",
+      "Round": 2,
+      "Start_ms": 53.63,
+      "RunningIDs_ms": 18.24,
+      "Kill_ms": 38.39
+    },
+    {
+      "Backend": "Daemon",
+      "Round": 2,
+      "Start_ms": 152.57,
+      "RunningIDs_ms": 22.69,
+      "Kill_ms": 227.3
     },
     {
       "Backend": "Desktop",
       "Round": 2,
-      "Start_ms": 205.88,
-      "RunningIDs_ms": 89.94,
-      "Kill_ms": 148
+      "Start_ms": 207.8,
+      "RunningIDs_ms": 134.36,
+      "Kill_ms": 274.93
     },
     {
       "Backend": "Ubuntu",
       "Round": 2,
-      "Start_ms": 224.29,
-      "RunningIDs_ms": 156.25,
-      "Kill_ms": 237.93
+      "Start_ms": 281.19,
+      "RunningIDs_ms": 167.56,
+      "Kill_ms": 187.26
     },
     {
       "Backend": "Core",
       "Round": 3,
-      "Start_ms": 49.29,
-      "RunningIDs_ms": 16.95,
-      "Kill_ms": 19.47
+      "Start_ms": 51.35,
+      "RunningIDs_ms": 24.72,
+      "Kill_ms": 43.86
     },
     {
       "Backend": "Daemon",
       "Round": 3,
-      "Start_ms": 159.56,
-      "RunningIDs_ms": 79.27,
-      "Kill_ms": 216.01
+      "Start_ms": 241.76,
+      "RunningIDs_ms": 19.07,
+      "Kill_ms": 239.53
     },
     {
       "Backend": "Desktop",
       "Round": 3,
-      "Start_ms": 201.46,
-      "RunningIDs_ms": 91.03,
-      "Kill_ms": 130.46
+      "Start_ms": 261.05,
+      "RunningIDs_ms": 106.42,
+      "Kill_ms": 132.09
     },
     {
       "Backend": "Ubuntu",
       "Round": 3,
-      "Start_ms": 275.77,
-      "RunningIDs_ms": 172.88,
-      "Kill_ms": 222.79
+      "Start_ms": 266.47,
+      "RunningIDs_ms": 153.7,
+      "Kill_ms": 205.85
     },
     {
       "Backend": "Native",
       "Round": 3,
-      "Start_ms": 64.68,
-      "RunningIDs_ms": 28.46,
-      "Kill_ms": 59.02
+      "Start_ms": 80.65,
+      "RunningIDs_ms": 44.08,
+      "Kill_ms": 85.36
     },
     {
       "Backend": "Daemon",
       "Round": 4,
-      "Start_ms": 141.62,
-      "RunningIDs_ms": 21.88,
-      "Kill_ms": 236.2
+      "Start_ms": 152.74,
+      "RunningIDs_ms": 20.79,
+      "Kill_ms": 224.87
     },
     {
       "Backend": "Desktop",
       "Round": 4,
-      "Start_ms": 193.44,
-      "RunningIDs_ms": 101.91,
-      "Kill_ms": 128.5
+      "Start_ms": 195.97,
+      "RunningIDs_ms": 96.41,
+      "Kill_ms": 448.25
     },
     {
       "Backend": "Ubuntu",
       "Round": 4,
-      "Start_ms": 253.91,
-      "RunningIDs_ms": 161.74,
-      "Kill_ms": 192.73
+      "Start_ms": 271.49,
+      "RunningIDs_ms": 153.11,
+      "Kill_ms": 207.81
     },
     {
       "Backend": "Native",
       "Round": 4,
-      "Start_ms": 70.97,
-      "RunningIDs_ms": 27.2,
-      "Kill_ms": 74.23
+      "Start_ms": 65.68,
+      "RunningIDs_ms": 29.33,
+      "Kill_ms": 48.37
     },
     {
       "Backend": "Core",
       "Round": 4,
-      "Start_ms": 47.98,
-      "RunningIDs_ms": 16.57,
-      "Kill_ms": 39.32
+      "Start_ms": 52.4,
+      "RunningIDs_ms": 19.6,
+      "Kill_ms": 35.63
     },
     {
       "Backend": "Desktop",
       "Round": 5,
-      "Start_ms": 205.8,
-      "RunningIDs_ms": 98.67,
-      "Kill_ms": 135.35
+      "Start_ms": 262.38,
+      "RunningIDs_ms": 94.91,
+      "Kill_ms": 193.58
     },
     {
       "Backend": "Ubuntu",
       "Round": 5,
-      "Start_ms": 268.59,
-      "RunningIDs_ms": 146.06,
-      "Kill_ms": 204.65
+      "Start_ms": 266.69,
+      "RunningIDs_ms": 159.82,
+      "Kill_ms": 183.34
     },
     {
       "Backend": "Native",
       "Round": 5,
-      "Start_ms": 63.14,
-      "RunningIDs_ms": 28.08,
-      "Kill_ms": 47.65
+      "Start_ms": 66.28,
+      "RunningIDs_ms": 29.25,
+      "Kill_ms": 50.66
     },
     {
       "Backend": "Core",
       "Round": 5,
-      "Start_ms": 49.99,
-      "RunningIDs_ms": 18.51,
-      "Kill_ms": 43.54
+      "Start_ms": 53.39,
+      "RunningIDs_ms": 19.11,
+      "Kill_ms": 37.23
     },
     {
       "Backend": "Daemon",
       "Round": 5,
-      "Start_ms": 161.28,
-      "RunningIDs_ms": 22.22,
-      "Kill_ms": 218.8
+      "Start_ms": 128.46,
+      "RunningIDs_ms": 25.5,
+      "Kill_ms": 209.04
     },
     {
       "Backend": "Ubuntu",
       "Round": 6,
-      "Start_ms": 13779.2,
-      "RunningIDs_ms": 212.92,
-      "Kill_ms": 326.5
+      "Start_ms": 259.81,
+      "RunningIDs_ms": 161.17,
+      "Kill_ms": 192.75
     },
     {
       "Backend": "Native",
       "Round": 6,
-      "Start_ms": 985.8,
-      "RunningIDs_ms": 32.49,
-      "Kill_ms": 1174.24
+      "Start_ms": 77.51,
+      "RunningIDs_ms": 29.73,
+      "Kill_ms": 46.87
     },
     {
       "Backend": "Core",
       "Round": 6,
-      "Start_ms": 53.56,
-      "RunningIDs_ms": 16.95,
-      "Kill_ms": 33.63
+      "Start_ms": 55.17,
+      "RunningIDs_ms": 19.67,
+      "Kill_ms": 39.97
     },
     {
       "Backend": "Daemon",
       "Round": 6,
-      "Start_ms": 144.2,
-      "RunningIDs_ms": 17.28,
-      "Kill_ms": 201.8
+      "Start_ms": 153.95,
+      "RunningIDs_ms": 19.24,
+      "Kill_ms": 229.83
     },
     {
       "Backend": "Desktop",
       "Round": 6,
-      "Start_ms": 214.9,
-      "RunningIDs_ms": 88.36,
-      "Kill_ms": 126.99
+      "Start_ms": 191.28,
+      "RunningIDs_ms": 90.08,
+      "Kill_ms": 386.45
     },
     {
       "Backend": "Native",
       "Round": 7,
-      "Start_ms": 62.63,
-      "RunningIDs_ms": 28.14,
-      "Kill_ms": 47.74
+      "Start_ms": 73.24,
+      "RunningIDs_ms": 35.3,
+      "Kill_ms": 53.13
     },
     {
       "Backend": "Core",
       "Round": 7,
-      "Start_ms": 48.77,
-      "RunningIDs_ms": 16.08,
-      "Kill_ms": 34.43
+      "Start_ms": 52.47,
+      "RunningIDs_ms": 16.61,
+      "Kill_ms": 39.06
     },
     {
       "Backend": "Daemon",
       "Round": 7,
-      "Start_ms": 143.49,
-      "RunningIDs_ms": 17.27,
-      "Kill_ms": 199.95
+      "Start_ms": 153.25,
+      "RunningIDs_ms": 19.76,
+      "Kill_ms": 218.18
     },
     {
       "Backend": "Desktop",
       "Round": 7,
-      "Start_ms": 193.78,
-      "RunningIDs_ms": 87.05,
-      "Kill_ms": 125.22
+      "Start_ms": 223.83,
+      "RunningIDs_ms": 98.79,
+      "Kill_ms": 151.65
     },
     {
       "Backend": "Ubuntu",
       "Round": 7,
-      "Start_ms": 252.06,
-      "RunningIDs_ms": 155.88,
-      "Kill_ms": 174
+      "Start_ms": 286.85,
+      "RunningIDs_ms": 181.87,
+      "Kill_ms": 200.17
     },
     {
       "Backend": "Core",
       "Round": 8,
-      "Start_ms": 47.69,
-      "RunningIDs_ms": 15.95,
-      "Kill_ms": 26.86
+      "Start_ms": 53.69,
+      "RunningIDs_ms": 21.62,
+      "Kill_ms": 39.47
     },
     {
       "Backend": "Daemon",
       "Round": 8,
-      "Start_ms": 155.7,
-      "RunningIDs_ms": 17.91,
-      "Kill_ms": 217.09
+      "Start_ms": 146.51,
+      "RunningIDs_ms": 18.27,
+      "Kill_ms": 208.34
     },
     {
       "Backend": "Desktop",
       "Round": 8,
-      "Start_ms": 208.64,
-      "RunningIDs_ms": 88.54,
-      "Kill_ms": 163.03
+      "Start_ms": 206.55,
+      "RunningIDs_ms": 93.6,
+      "Kill_ms": 1905.82
     },
     {
       "Backend": "Ubuntu",
       "Round": 8,
-      "Start_ms": 223.48,
-      "RunningIDs_ms": 157.38,
-      "Kill_ms": 174.17
+      "Start_ms": 400.88,
+      "RunningIDs_ms": 141.74,
+      "Kill_ms": 344.72
     },
     {
       "Backend": "Native",
       "Round": 8,
-      "Start_ms": 67.71,
-      "RunningIDs_ms": 27.71,
-      "Kill_ms": 60.26
+      "Start_ms": 119.71,
+      "RunningIDs_ms": 28.47,
+      "Kill_ms": 56.81
     },
     {
       "Backend": "Daemon",
       "Round": 9,
-      "Start_ms": 147,
-      "RunningIDs_ms": 17.93,
-      "Kill_ms": 201.83
+      "Start_ms": 393.59,
+      "RunningIDs_ms": 17.89,
+      "Kill_ms": 240.1
     },
     {
       "Backend": "Desktop",
       "Round": 9,
-      "Start_ms": 1209.03,
-      "RunningIDs_ms": 85.03,
-      "Kill_ms": 482.69
+      "Start_ms": 285.88,
+      "RunningIDs_ms": 89.61,
+      "Kill_ms": 134.72
     },
     {
       "Backend": "Ubuntu",
       "Round": 9,
-      "Start_ms": 263.16,
-      "RunningIDs_ms": 165.3,
-      "Kill_ms": 200.73
+      "Start_ms": 281.69,
+      "RunningIDs_ms": 149.8,
+      "Kill_ms": 249.42
     },
     {
       "Backend": "Native",
       "Round": 9,
-      "Start_ms": 64.11,
-      "RunningIDs_ms": 28.65,
-      "Kill_ms": 49.29
+      "Start_ms": 61.09,
+      "RunningIDs_ms": 27.46,
+      "Kill_ms": 60.97
     },
     {
       "Backend": "Core",
       "Round": 9,
-      "Start_ms": 51.54,
-      "RunningIDs_ms": 17.94,
-      "Kill_ms": 45.16
+      "Start_ms": 49.81,
+      "RunningIDs_ms": 16.55,
+      "Kill_ms": 39.51
     }
   ],
-  "launcherMs": {
-    "id": [
-      48.153,
-      48.003,
-      48.802,
-      47.686,
-      48.21,
-      48.824,
-      48.25,
-      48.305,
-      49.471
-    ],
-    "name": [
-      49.308,
-      45.663,
-      47.855,
-      53.146,
-      48.229,
-      48.05,
-      47.503,
-      48.569,
-      49.201
-    ]
-  },
   "date": "2026-12-22",
+  "image": "nginx:1.31.10-alpine-otel",
   "memoryKiB": [
     {
-      "UbuntuContainerd": 86480,
-      "UbuntuDocker": 101416,
-      "DesktopContainerd": 104332,
-      "DesktopDocker": 184700,
-      "HatchWorker": 2860,
-      "HatchWindows": 7420,
-      "DesktopWindows": 825844
+      "UbuntuContainerd": 85580,
+      "UbuntuDocker": 105940,
+      "DesktopContainerd": 109448,
+      "DesktopDocker": 171108,
+      "HatchWorker": 4776,
+      "HatchWindows": 7620,
+      "DesktopWindows": 831144
     },
     {
-      "UbuntuContainerd": 86480,
-      "UbuntuDocker": 101416,
-      "DesktopContainerd": 104332,
-      "DesktopDocker": 184700,
-      "HatchWorker": 2860,
-      "HatchWindows": 7420,
-      "DesktopWindows": 825844
+      "UbuntuContainerd": 85580,
+      "UbuntuDocker": 105940,
+      "DesktopContainerd": 109448,
+      "DesktopDocker": 171108,
+      "HatchWorker": 4776,
+      "HatchWindows": 7620,
+      "DesktopWindows": 829932
     },
     {
-      "UbuntuContainerd": 86480,
-      "UbuntuDocker": 101416,
-      "DesktopContainerd": 104332,
-      "DesktopDocker": 184700,
-      "HatchWorker": 2860,
-      "HatchWindows": 7420,
-      "DesktopWindows": 826792
+      "UbuntuContainerd": 85580,
+      "UbuntuDocker": 105940,
+      "DesktopContainerd": 109448,
+      "DesktopDocker": 171108,
+      "HatchWorker": 4776,
+      "HatchWindows": 7620,
+      "DesktopWindows": 829848
     },
     {
-      "UbuntuContainerd": 86956,
-      "UbuntuDocker": 101416,
-      "DesktopContainerd": 104332,
-      "DesktopDocker": 184700,
-      "HatchWorker": 2860,
-      "HatchWindows": 7420,
-      "DesktopWindows": 826788
+      "UbuntuContainerd": 85580,
+      "UbuntuDocker": 105940,
+      "DesktopContainerd": 109448,
+      "DesktopDocker": 171108,
+      "HatchWorker": 4776,
+      "HatchWindows": 7620,
+      "DesktopWindows": 829848
     },
     {
-      "UbuntuContainerd": 87224,
-      "UbuntuDocker": 101416,
-      "DesktopContainerd": 104332,
-      "DesktopDocker": 184700,
-      "HatchWorker": 2844,
-      "HatchWindows": 7420,
-      "DesktopWindows": 826788
+      "UbuntuContainerd": 85580,
+      "UbuntuDocker": 105940,
+      "DesktopContainerd": 109448,
+      "DesktopDocker": 171108,
+      "HatchWorker": 4776,
+      "HatchWindows": 7620,
+      "DesktopWindows": 829848
     }
-  ]
+  ],
+  "cpuPercent": {
+    "background": [
+      18.85,
+      14.65,
+      18.07,
+      14.71,
+      17.4,
+      15.29,
+      12.79,
+      16.44,
+      18.75,
+      16.6,
+      15.53,
+      16.99,
+      13.65,
+      11.92,
+      19.23,
+      12.6,
+      12.4,
+      14.75,
+      11.39,
+      19.13,
+      19.71,
+      15.04,
+      19.9,
+      18.29,
+      17.21,
+      18.65,
+      18.85,
+      17.19,
+      19.34,
+      17.02,
+      15.53,
+      16.15,
+      16.44,
+      19.53,
+      19.23,
+      19.9,
+      18.07,
+      16.92,
+      19.62,
+      19.34,
+      16.35,
+      12.21,
+      19.04,
+      10.18,
+      19.04
+    ],
+    "rounds": [
+      49.41,
+      36.8,
+      45.65,
+      28.07,
+      40.38,
+      36.15,
+      37.66,
+      25.9,
+      24.67
+    ],
+    "preflight": 17.27,
+    "average": 34.98
+  }
 }

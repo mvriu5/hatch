@@ -298,6 +298,7 @@ async fn cli(args: Vec<String>) -> Result<()> {
             | "clone" | "restore" | "fork" | "sleep" | "wake" | "rebuild" | "snapshots" | "builder",
             _,
         ) => return native(&args).await,
+        ("daemon", 2) if args[1] == "--core-only" => return daemon::serve().await,
         ("daemon", 1) => return daemon::serve().await,
         ("client", 2..=4) => return daemon::client(&args[1..]).await,
         ("tasks" | "running" | "watch", 1) => {
@@ -310,7 +311,7 @@ async fn cli(args: Vec<String>) -> Result<()> {
                 "Gateway: hatch gateway | domains | sleep | wake | https | insights | doctor. See docs/gateway.md."
             );
             println!(
-                "hatch core load|import|create|start|ps|stop|rm|network|volume | docker COMMAND | native help | dev NAME IMAGE PORT [IDLE_SECONDS] | doctor | compose | build | network | volume | daemon | client inventory|running|native|tasks|metrics|start ID|shutdown | status | tasks | watch | bench | running | ps | serve | run NAME IMAGE [COMMAND ...] | start NAME | stop NAME | rm NAME"
+                "hatch core pull|load|import|create|start|ps|stop|rm|network|volume | docker COMMAND | native help | dev NAME IMAGE PORT [IDLE_SECONDS] | doctor | compose | build | network | volume | daemon [--core-only] | client inventory|running|native|tasks|metrics|start ID|shutdown | status | tasks | watch | bench | running | ps | serve | run NAME IMAGE [COMMAND ...] | start NAME | stop NAME | rm NAME"
             );
             return Ok(());
         }

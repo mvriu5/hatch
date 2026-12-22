@@ -200,7 +200,7 @@ async fn cli() -> Result<()> {
         "dev" => dev::run(&args[1..]).await?,
         "watch" => watch::run(&args[1..]).await?,
         "daemon" => service::daemon().await?,
-        "session" => service::session().await?,
+        "session" | "core-session" => service::session(op == "core-session").await?,
         "query" => service::query(&args[1..]).await?,
         "relay" => {
             let mut socket = UnixStream::connect(CTR).await?;

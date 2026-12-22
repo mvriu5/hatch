@@ -5,6 +5,7 @@ test "$(id -u)" = 0
 test "$(uname -m)" = x86_64
 install -d -m 755 /opt/hatch
 if [ -x /usr/bin/umoci ]; then /usr/bin/umoci --version; exit 0; fi
+if [ -x /opt/hatch/umoci ]; then /opt/hatch/umoci --version; exit 0; fi
 tmp=$(mktemp -d /opt/hatch/.unpack.XXXXXXXX)
 trap 'rm -rf -- "$tmp"' EXIT
 cd "$tmp"

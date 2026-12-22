@@ -2,13 +2,31 @@
 
 Core is an opt-in Rust backend for isolated, read-only workloads. Hatch manages the image catalog, container filesystems, lifecycle, logs and exit state. It calls crun for OCI execution. Loading a local OCI image and running it require neither Docker Desktop nor containerd.
 
-## Setup
+## Standalone installation
+
+On Windows x64 with Ubuntu amd64 in WSL 2, use the Rust MSVC toolchain, Git, PowerShell 7.3+, curl, iproute2 and Ubuntu package indexes. Run these commands in the repository. The installer sets up the Rust worker, crun, umoci and Skopeo without downloading nerdctl, CNI or the containerd shim. It leaves any installed compatibility backend in place.
+
+```powershell
+rustup target add x86_64-unknown-linux-musl
+.\scripts\build.ps1 -InstallUbuntu -CoreOnly
+$h = (Resolve-Path .\target\release\hatch.exe).Path
+& $h core pull docker.io/library/busybox:1.37
+& $h core images
+```
+
+Use a fully qualified public registry reference. The pull uses Skopeo with anonymous access, verified HTTPS and Linux amd64 selection. It stores the converted OCI layout in a private temporary directory and imports the unpacked image under the full reference. The recorded digest describes the OCI copy. Registry manifest conversion can change that digest. Use trusted images. Only the pull step needs registry access.
+
+For a dedicated inventory session run `hatch daemon --core-only` in the foreground with the regular daemon stopped. Check `hatch client metrics` for `coreOnly: true`. This worker skips containerd event subscriptions and lists only Core workloads on the native inventory and task endpoints. Docker requests and the compatibility gateway need the default daemon. Standalone CLI commands outside this pipe can still invoke other installed engines. Use the default daemon for mixed projects and the full desktop integration.
+
+## Adding Core to an existing installation
 
 Use the [development build](performance.md#development) on Ubuntu amd64 in WSL 2 with the Hatch worker, Windows service and pinned crun installed. The image unpacker is only needed when adding an image. Hatch can use an existing `/usr/bin/umoci`. Otherwise run the following from the repository in PowerShell to extract Ubuntu's package into `/opt/hatch`.
 
 ```powershell
 wsl -d Ubuntu -u root --exec sh scripts/install-core.sh
 ```
+
+Use `wsl -d Ubuntu -u root --exec sh scripts/install-registry.sh` to add anonymous registry pulls to an existing installation.
 
 Only use trusted local images and layouts. The worker runs as root. Digest checking does not authenticate the image publisher. The following example assumes an OCI layout with a matching tag in its index. Supply the absolute path inside Ubuntu.
 
@@ -42,6 +60,40 @@ Import-Module ./sdk/Hatch.psm1
 Start-HatchContainer core-demo
 ```
 
+### Private PowerShell session
+
+Use a persistent Linux worker directly from PowerShell 7.3+ to avoid launching another Windows CLI process for each operation. No Windows Hatch service or containerd is needed in this mode. The session keeps `wsl.exe` and one Linux worker running while open. It uses the installed Ubuntu worker as root and the shared Core catalog. Closing it leaves containers running.
+
+```powershell
+Import-Module ./sdk/Hatch.psm1
+Open-HatchCore
+try {
+    Start-HatchContainer core-demo
+    Get-HatchCore
+    Stop-HatchCoreContainer core-demo
+} finally {
+    Close-HatchCore
+}
+```
+
+Create the example container first. Use `-Kill` for immediate termination. Without an open private session, `Start-HatchContainer` continues to use the regular Windows named pipe. A disconnected start request is never automatically repeated.
+
+## Internal bridges and published TCP ports
+
+```powershell
+hatch core network create --driver bridge core-demo-net
+$id = hatch core create --network core-demo-net -p 127.0.0.1:18080:8080 docker.io/library/busybox:1.37 sh -c 'echo hello >/dev/shm/index.html; exec httpd -f -p 8080 -h /dev/shm'
+hatch core start $id
+curl.exe http://127.0.0.1:18080/
+hatch core inspect $id
+hatch core rm -f $id
+hatch core network rm core-demo-net
+```
+
+Each bridge gets its own Linux network namespace with a private switch and a separate 10.89.0.0/24 subnet. Each attached container gets a veth pair and a stable address for its lifetime. Other members connect by IP to applications listening on the bridge interface. No host routes, firewall rules, external routing or DNS are configured. Stopped containers reserve their addresses until removal.
+
+The Rust monitor forwards up to 32 local TCP ports per container. Use `-p HOST:CONTAINER` or `-p 127.0.0.1:HOST:CONTAINER`. Both bind only WSL loopback. Windows access requires WSL localhost forwarding. The proxy connects to loopback inside the endpoint namespace, so the application must accept loopback connections. A busy port fails startup. The monitor releases listeners on exit. Test with `bash scripts/core-bridge.sh` as WSL root after adding `busybox:1.37` under that short local name.
+
 ## Private networks and volumes
 
 Core manages named resources in Rust. The network driver uses Ubuntu's `iproute2` to create a Linux network namespace with loopback enabled. Containers in one network share localhost and the port space. Use separate networks for different trust boundaries. No bridge, host route, DNS service or published port is created. The default remains `--network none`. The next start after a WSL shutdown restores the named namespace.
@@ -72,6 +124,6 @@ Use distinct names across backends. Diffy can list mount associations through th
 - By default each container has a private network namespace with no external networking, a read-only root, dropped capabilities, seccomp and no new privileges. Use `-e KEY=value` to override an environment variable.
 - Core keeps images and container copies in `/var/lib/hatch/core` and runtime state in `/run/hatch-core`. Creating a container copies the root filesystem. When reflinks are unavailable this costs a full copy in disk space and time. Removing an image with `hatch core rmi IMAGE` preserves existing containers. Combined logs have no rotation.
 - Diffy uses the shared Hatch inventory. Core supports basic lifecycle actions and a subset of inspect templates and statistics. Core does not expose a Docker Engine socket.
-- Keep the compatibility backend for Compose, published ports, bridge networks, host mounts, health checks and restart policies. Existing containers stay on their original backend. Installing Core does not migrate data or stop any shared services.
+- Keep the compatibility backend for Compose, outbound networking, UDP, host mounts, health checks and restart policies. Existing containers stay on their original backend. Installing Core does not migrate data or stop any shared services.
 
 Run `wsl -d Ubuntu -u root --exec bash scripts/core-smoke.sh` with the example image loaded to check lifecycle operations with the containerd socket hidden in a private mount namespace.

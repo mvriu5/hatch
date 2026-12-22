@@ -1,5 +1,7 @@
 //! Named resources for trusted Core workloads. Changes are serialized by catalog().
 use super::*;
+#[path = "core_bridge.rs"]
+pub mod bridge;
 
 const VOLUME: &str = "volume";
 const NETWORK: &str = "network";
@@ -42,7 +44,12 @@ pub fn prepare(dir: &Path) -> Result<()> {
     if dir.join("network").try_exists()? {
         let name = fs::read_to_string(dir.join("network"))?;
         let _lock = catalog()?;
-        ensure_network(&resource(NETWORK, &name)?)?;
+        let network = resource(NETWORK, &name)?;
+        if dir.join("bridge").try_exists()? {
+            bridge::prepare(dir, &network)?;
+        } else {
+            ensure_network(&network)?;
+        }
     }
     Ok(())
 }
@@ -83,7 +90,7 @@ fn info(kind: &str, name: &str) -> Result<Value> {
     ensure!(dir.is_dir(), "Unknown Core {kind} {name}");
     let refs = references(kind, name)?;
     Ok(if kind == NETWORK {
-        json!({"Name":name,"Id":net_id(&dir)?,"Driver":"hatch-loopback","Internal":true,"Containers":refs})
+        json!({"Name":name,"Id":net_id(&dir)?,"Driver":if dir.join("bridge").exists(){"bridge"}else{"hatch-loopback"},"Internal":true,"Containers":refs})
     } else {
         let usage = Command::new("/usr/bin/du")
             .args(["--summarize", "--one-file-system", "--block-size=1", "--"])
@@ -106,6 +113,20 @@ pub fn run(kind: &str, args: &[String]) -> Result<()> {
     let _lock = catalog()?;
     mkdir(&base(kind))?;
     match args {
+        [op, flag, driver, name]
+            if kind == NETWORK
+                && op == "create"
+                && matches!(flag.as_str(), "--driver" | "-d")
+                && driver == "bridge" =>
+        {
+            let dest = resource(kind, name)?;
+            ensure!(!dest.try_exists()?, "Resource already exists");
+            let stage = Stage::new(base(kind).to_str().unwrap())?;
+            fs::write(stage.0.join("id"), random_id()?)?;
+            fs::write(stage.0.join("bridge"), "1")?;
+            fs::rename(&stage.0, dest)?;
+            println!("{name}");
+        }
         [op] if op == "ls" => {
             for name in names(kind)? {
                 println!("{name}")
@@ -171,7 +192,13 @@ fn target(root: &Path, dest: &str) -> Result<()> {
     }
     Ok(())
 }
-pub fn attach(stage: &Path, spec: &mut Value, net: &str, vols: &[&str]) -> Result<Vec<Value>> {
+pub fn attach(
+    id: &str,
+    stage: &Path,
+    spec: &mut Value,
+    net: &str,
+    vols: &[&str],
+) -> Result<Vec<Value>> {
     let mut result: Vec<Value> = vec![];
     for v in vols {
         let mut parts = v.split(':');
@@ -196,7 +223,12 @@ pub fn attach(stage: &Path, spec: &mut Value, net: &str, vols: &[&str]) -> Resul
         result.push(json!({"Type":"volume","Name":name,"Source":src,"Destination":dest,"Driver":"hatch-core","Mode":mode,"RW":mode=="rw"}));
     }
     if net != "none" {
-        let path = ensure_network(&resource(NETWORK, net)?)?;
+        let network = resource(NETWORK, net)?;
+        let path = if network.join("bridge").try_exists()? {
+            bridge::allocate(stage, &network, net, id)?
+        } else {
+            ensure_network(&network)?
+        };
         let ns = spec["linux"]["namespaces"]
             .as_array_mut()
             .unwrap()
@@ -209,7 +241,17 @@ pub fn attach(stage: &Path, spec: &mut Value, net: &str, vols: &[&str]) -> Resul
     Ok(result)
 }
 pub fn inventory(args: &[String]) -> Result<bool> {
-    if args == ["system", "df", "-v", "--format", "{{json .}}"] && !names(VOLUME)?.is_empty() {
+    if args == ["network", "ls", "--format", "{{json .}}"] && !Path::new(CTR).exists() {
+        for n in names(NETWORK)? {
+            let mut item = info(NETWORK, &n)?;
+            item["ID"] = item["Id"].clone();
+            println!("{item}");
+        }
+        return Ok(true);
+    }
+    if args == ["system", "df", "-v", "--format", "{{json .}}"]
+        && (!Path::new(CTR).exists() || !names(VOLUME)?.is_empty())
+    {
         let mut df = if Path::new(CTR).exists() {
             let output = nerd().args(args).output()?;
             ensure!(

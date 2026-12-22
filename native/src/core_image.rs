@@ -59,6 +59,57 @@ fn select<'a>(index: &'a Value, tag: Option<&str>) -> Result<&'a Value> {
     ensure!(items.next().is_none(), "Ambiguous OCI selection");
     Ok(d)
 }
+/// Skopeo resolves the registry protocol. Import only the resulting local
+/// layout, without a Docker credential helper or a containerd namespace.
+pub fn pull(image: &str) -> Result<()> {
+    let (host, repo) = image
+        .split_once('/')
+        .context("Use a fully qualified registry/repository:tag")?;
+    ensure!(
+        (host.contains('.') || host.contains(':') || host == "localhost")
+            && !repo.is_empty()
+            && image
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-:/@".contains(&b))
+            && !image.starts_with('-')
+            && !image.contains("://")
+            && !host.contains('@'),
+        "Invalid registry reference"
+    );
+    mkdir(Path::new(ROOT))?;
+    let tmp = Stage::new(ROOT)?;
+    let layout = tmp.0.join("layout");
+    let local = Path::new("/opt/hatch/registry");
+    let mut cmd = if Path::new("/usr/bin/skopeo").is_file() {
+        Command::new("/usr/bin/skopeo")
+    } else {
+        let binary = local.join("usr/bin/skopeo");
+        ensure!(
+            binary.is_file(),
+            "Run scripts/install-registry.sh or install skopeo"
+        );
+        let mut cmd = Command::new(binary);
+        cmd.env("LD_LIBRARY_PATH", local.join("usr/lib/x86_64-linux-gnu"));
+        if !Path::new("/etc/containers/policy.json").exists() {
+            cmd.arg("--policy")
+                .arg(local.join("etc/containers/policy.json"));
+        }
+        cmd
+    };
+    let path = layout.to_str().context("Invalid layout")?;
+    check(cmd.args([
+        "--override-os",
+        "linux",
+        "--override-arch",
+        "amd64",
+        "copy",
+        "--src-no-creds",
+        "--src-tls-verify=true",
+        &format!("docker://{image}"),
+        &format!("oci:{path}:core"),
+    ]))?;
+    import(image, Some((path, "core")))
+}
 pub fn import(image: &str, layout: Option<(&str, &str)>) -> Result<()> {
     ensure!(isolated::crun_available(), "Unsupported host for Core");
     ensure!(
@@ -183,11 +234,20 @@ pub fn create(args: &[String]) -> Result<()> {
     let mut name = None;
     let mut memory = None;
     let mut env = vec![];
+    let mut publish = vec![];
     let mut network = "none";
     let mut volumes = vec![];
     while it.peek().is_some_and(|a| a.starts_with('-')) {
         let flag = it.next().unwrap();
         match flag.as_str() {
+            "-p" | "--publish" => {
+                let p = resources::bridge::port(it.next().context("Expected HOST:CONTAINER")?)?;
+                ensure!(
+                    publish.len() < 32 && !publish.iter().any(|v: &(u16, u16)| v.0 == p.0),
+                    "Duplicate port or too many port mappings"
+                );
+                publish.push(p)
+            }
             "--name" => name = it.next(),
             "--network" | "--net" => network = it.next().context("Expected network")?,
             "-v" | "--volume" => volumes.push(it.next().context("Expected volume")?.as_str()),
@@ -263,11 +323,20 @@ pub fn create(args: &[String]) -> Result<()> {
             .arg(src.join("rootfs"))
             .arg(stage.0.join("rootfs")),
     )?;
-    let mounts = resources::attach(&stage.0, &mut spec, network, &volumes)?;
+    let mounts = resources::attach(&id, &stage.0, &mut spec, network, &volumes)?;
+    let addr = if stage.0.join("bridge").exists() {
+        read(&stage.0.join("bridge"))?["address"].clone()
+    } else {
+        ensure!(
+            publish.is_empty(),
+            "Publishing requires a Core --driver bridge network"
+        );
+        json!("")
+    };
     write(&stage.0.join("config.json"), &spec)?;
     write(
         &stage.0.join("meta"),
-        &json!({"id":id,"name":name,"image":image,"NetworkMode":network,"Mounts":mounts,"created":logger::timestamp()?}),
+        &json!({"id":id,"name":name,"image":image,"NetworkMode":network,"IPAddress":addr,"Publish":publish,"Mounts":mounts,"created":logger::timestamp()?}),
     )?;
     stage.commit(BASE, &id)?;
     println!("{id}");

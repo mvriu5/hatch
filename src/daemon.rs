@@ -46,8 +46,13 @@ struct Session {
 }
 impl Session {
     async fn open() -> Result<Self> {
+        let mode = if std::env::args().nth(2).as_deref() == Some("--core-only") {
+            "core-session"
+        } else {
+            "session"
+        };
         let mut child = linux()
-            .args(["--cd", "/", "--exec", &LINUX, "session"])
+            .args(["--cd", "/", "--exec", &LINUX, mode])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .kill_on_drop(true)

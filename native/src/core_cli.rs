@@ -48,6 +48,20 @@ fn listing(args: &[String], core_only: bool) -> Result<()> {
     }
     Ok(())
 }
+fn bindings(meta: &Value) -> Value {
+    let mut out = json!({});
+    for p in meta["Publish"].as_array().into_iter().flatten() {
+        let key = format!("{}/tcp", p[1]);
+        if out[&key].is_null() {
+            out[&key] = json!([])
+        }
+        out[&key]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"HostIp":"127.0.0.1","HostPort":p[0].to_string()}));
+    }
+    out
+}
 fn inspect(id: &str) -> Result<Value> {
     let dir = Path::new(BASE).join(id);
     let m = read(&dir.join("meta"))?;
@@ -57,7 +71,7 @@ fn inspect(id: &str) -> Result<Value> {
     Ok(
         json!({"Id":id,"Name":m["name"],"Created":m["created"],"State":st,
         "Config":{"Image":m["image"],"Env":spec["process"]["env"],"Cmd":spec["process"]["args"]},
-        "HostConfig":{"NetworkMode":m["NetworkMode"].as_str().unwrap_or("none"),"ReadonlyRootfs":true,"CapDrop":["ALL"]},"Mounts":resources::mounts(&m),"Runtime":"core"}),
+        "NetworkSettings":{"IPAddress":m["IPAddress"],"Ports":bindings(&m)},"HostConfig":{"PortBindings":bindings(&m),"NetworkMode":m["NetworkMode"].as_str().unwrap_or("none"),"ReadonlyRootfs":true,"CapDrop":["ALL"]},"Mounts":resources::mounts(&m),"Runtime":"core"}),
     )
 }
 // Mount inventory is a snapshot. A container may disappear after ps.
@@ -241,7 +255,52 @@ pub fn dispatch(args: &[String], sub: &[String]) -> Result<bool> {
     if resources::inventory(args)? {
         return Ok(true);
     }
-    if !Path::new(BASE).exists() || dirs(BASE)?.is_empty() {
+    // The desktop client uses the native CLI for these details even when
+    // it receives the main inventory from the named pipe.
+    if !Path::new(CTR).exists() {
+        if args
+            == [
+                "image",
+                "ls",
+                "-a",
+                "--no-trunc",
+                "--digests",
+                "--format",
+                "{{json .}}",
+            ]
+        {
+            for dir in dirs(IMAGES)? {
+                let image = read(&dir.join("image"))?;
+                let name = image["ref"].as_str().context("Missing image reference")?;
+                let info = &image["info"][0];
+                let (repo, tag) = name
+                    .rsplit_once(':')
+                    .filter(|(_, t)| !t.contains('/') && !name.contains('@'))
+                    .unwrap_or((name, "<none>"));
+                let digest = info["RepoDigests"][0]
+                    .as_str()
+                    .and_then(|d| d.rsplit_once('@'))
+                    .map(|(_, d)| d)
+                    .unwrap_or("");
+                println!(
+                    "{}",
+                    json!({"Repository":repo,"Tag":tag,"ID":info["Id"],"Digest":digest,"Runtime":"core"})
+                );
+            }
+            return Ok(true);
+        }
+        if args == ["info", "--format", "{{.NCPU}} {{.MemTotal}}"] {
+            let mem = fs::read_to_string("/proc/meminfo")?;
+            let kib = mem
+                .lines()
+                .find_map(|l| l.strip_prefix("MemTotal:"))
+                .and_then(|v| v.split_whitespace().next())
+                .context("No memory total")?
+                .parse::<u64>()?;
+            println!("{} {}", std::thread::available_parallelism()?, kib * 1024);
+            return Ok(true);
+        }
+    } else if !Path::new(BASE).exists() || dirs(BASE)?.is_empty() {
         return Ok(false);
     }
     match sub.first().map(String::as_str) {
@@ -291,6 +350,7 @@ pub fn run(args: &[String]) -> Result<()> {
         [kind, rest @ ..] if matches!(kind.as_str(), "volume" | "network") => {
             resources::run(kind, rest)?
         }
+        [op, img] if op == "pull" => image::pull(img)?,
         [op, img] if op == "import" => image::import(img, None)?,
         [op, img, path, tag] if op == "load" => image::import(img, Some((path, tag)))?,
         [op, verb, img] if op == "image" && verb == "inspect" => {
@@ -319,7 +379,7 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         _ => ensure!(
             action(args, false)?,
-            "Expected core import IMAGE | images | create [--name core-NAME] IMAGE [COMMAND...] | start | stop | kill | restart | exec | inspect | logs | ps | rm"
+            "Expected core pull IMAGE | import IMAGE | images | create [--name core-NAME] IMAGE [COMMAND...] | start | stop | kill | restart | exec | inspect | logs | ps | rm"
         ),
     }
     Ok(())

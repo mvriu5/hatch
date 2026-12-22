@@ -26,6 +26,7 @@ struct Cache {
 }
 #[derive(Default)]
 struct State {
+    core_only: bool,
     docker: Mutex<Option<Tx>>,
     grpc: Mutex<Option<Grpc>>,
     inventory: Mutex<Cache>,
@@ -147,6 +148,10 @@ impl State {
     }
     async fn snapshot(&self, cmd: &str) -> Result<Arc<Vec<u8>>> {
         if cmd != "tasks" {
+            ensure!(
+                !self.core_only || cmd == "native",
+                "Docker inventory disabled in Core-only sessions"
+            );
             return self.inventory(cmd == "native").await;
         }
         let mut cache = self.task_cache.lock().await;
@@ -159,7 +164,7 @@ impl State {
             return Ok(value.clone());
         }
         let mut tasks = core::tasks()?;
-        if Path::new(CTR).exists() {
+        if !self.core_only && Path::new(CTR).exists() {
             tasks.extend(self.tasks("hatch").await?);
         }
         let data = json!({"tasks":tasks});
@@ -185,7 +190,7 @@ impl State {
         }
         let data = if native {
             let mut items = core::rows()?;
-            if Path::new(CTR).exists() {
+            if !self.core_only && Path::new(CTR).exists() {
                 let result = tokio::process::Command::from(nerd())
                 .args(["ps", "-a", "--no-trunc", "--format", r#"{{json .}}	{{json (.Label "com.docker.compose.project")}}	{{json (.Label "com.docker.compose.project.working_dir")}}	{{json (.Label "com.docker.compose.service")}}"#])
                 .kill_on_drop(true)
@@ -258,6 +263,10 @@ impl State {
             }
             ensure!(!verb.starts_with("core-"), "Unknown Core container");
         }
+        ensure!(
+            !self.core_only || matches!(cmd, "ping" | "metrics" | "core-running"),
+            "Unsupported in Core-only session"
+        );
         match cmd {
             "core-running" => Ok(
                 json!({"ids":core::tasks()?.iter().filter(|v|v["status"]==2).map(|v|v["id"].clone()).collect::<Vec<_>>()}),
@@ -269,7 +278,7 @@ impl State {
             ),
 
             "metrics" => Ok(
-                json!({"linuxPid":std::process::id(),"requests":self.requests.load(Ordering::Relaxed),"hits":self.hits.load(Ordering::Relaxed),"revision":self.revision.load(Ordering::Relaxed)}),
+                json!({"coreOnly":self.core_only,"linuxPid":std::process::id(),"requests":self.requests.load(Ordering::Relaxed),"hits":self.hits.load(Ordering::Relaxed),"revision":self.revision.load(Ordering::Relaxed)}),
             ),
             _ if let Some(result) = crate::gateway::protocol(cmd).await => result,
             _ if cmd.starts_with("native-kill ") => {
@@ -410,8 +419,16 @@ async fn stream<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     }
     Ok(())
 }
-pub async fn session() -> Result<()> {
-    stream(tokio::io::stdin(), tokio::io::stdout(), State::new()).await
+pub async fn session(core_only: bool) -> Result<()> {
+    let state = if core_only {
+        Arc::new(State {
+            core_only: true,
+            ..Default::default()
+        })
+    } else {
+        State::new()
+    };
+    stream(tokio::io::stdin(), tokio::io::stdout(), state).await
 }
 pub async fn daemon() -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;

@@ -14,13 +14,13 @@ Build images and run Linux containers from Windows with Docker Desktop closed. H
 
 Existing Docker containers stay in their original engine. Use `hatch serve` and `hatch docker compose up -d` for Docker API clients backed by Ubuntu Docker. Native projects use a separate namespace. See [parallel starts, event streams, Docker clients and migration](docs/compatibility.md).
 
-See the [Core guide](docs/core.md) for standalone image loading, private loopback networks and persistent named volumes.
+See the [Core guide](docs/core.md) for anonymous registry pulls, internal bridges, localhost TCP ports and persistent named volumes.
 
 ## Windows benchmarks
 
 ![Windows container starts, running ID queries, service memory and kill latency for Hatch, Docker Desktop and Docker in WSL 2](docs/images/benchmarks.svg)
 
-Each measured CLI start follows a one-second interval with at most 20% average system CPU use. The chart separates background load from CPU use during the test. The median Core start took 49.99 ms by ID. A separate CLI test by name took 48.91 ms. See [the earlier comparison and test conditions](docs/performance.md#core-measurements) for context.
+Each measured CLI start follows a one-second interval with at most 20% average system CPU use. The chart separates background load from CPU use during the test. See [the earlier comparison and test conditions](docs/performance.md#core-measurements) for context.
 
 Each round starts a stopped container with networking disabled, verifies its ID and kills it. Hatch releases the stopped task during shutdown. The chart includes that cost in the kill measurement. CLI times include Windows process launch and end when each command returns. Engines are warm. The separate Hatch SDK row measures a start from an already running client over the Windows named pipe. Application readiness and WSL boot are outside this test.
 
@@ -31,6 +31,10 @@ The memory chart shows Linux service RSS and Windows working sets separately aft
 [Raw samples](docs/benchmarks.json) · [Method and reproduction](docs/performance.md)
 
 ## Quick start
+
+For Core alone, follow the [standalone setup](docs/core.md#standalone-installation). Run `./scripts/build.ps1 -InstallUbuntu -CoreOnly` to skip the compatibility tooling. A Core-only daemon can manage the Rust catalog without a containerd socket.
+
+### Full installation
 
 This preview targets Windows x64 with PowerShell 7.3+, Rust stable (MSVC), Git, and a WSL 2 distribution named **Ubuntu** with systemd, curl, tar, iptables, containerd, ctr and runc. The current version was tested on Ubuntu 24.04 with containerd 2.4.3. The native runtime does not require Docker Desktop or Python.
 

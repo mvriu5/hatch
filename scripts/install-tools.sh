@@ -14,6 +14,11 @@ if [ ! -x "$base/crun-1.32" ]; then
     mv -T "$tmp_crun" "$base/crun-1.32"
     trap - EXIT
 fi
+if [ "${1:-}" = --core-only ]; then
+    test -x /usr/sbin/ip
+    "$base/crun-1.32" --version
+    exit 0
+fi
 dest=$base/tools-$version
 if [ -e "$dest" ]; then
     test -x "$dest/bin/nerdctl"
