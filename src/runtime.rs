@@ -15,7 +15,7 @@ impl Runtime {
                 "--cd",
                 "/",
                 "--exec",
-                "/opt/hatch/hatch-linux",
+                &crate::LINUX,
                 "relay",
             ])
             .stdin(Stdio::piped())
