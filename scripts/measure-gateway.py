@@ -214,9 +214,9 @@ def overhead(result):
             p = gateway(f"{variant}{count}", *options) if options else None
             time.sleep(2)
             # Threads that exit would lower the sum, so only the difference of long-lived ones counts.
-            begin, base, clock = cpu(p.pid) if p else 0, cpu(daemon), time.time()
+            begin, base, clock = cpu(p.pid) if p else 0, cpu(daemon), time.monotonic()
             time.sleep(SECONDS)
-            span = time.time() - clock
+            span = time.monotonic() - clock
             result["overhead"].append({
                 "containers": count, "insights": variant,
                 "gateway_cpu_ms_per_s": round((cpu(p.pid) - begin) / span, 3) if p else 0,

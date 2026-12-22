@@ -169,7 +169,7 @@ Codes are printed with the prefix `HATCH-`.
 - Insights only cover time with a running gateway. New values appear after up to a minute. A crash of the gateway can lose the current minute.
 - The gateway does not keep WSL running. If WSL shuts down, start the gateway again.
 - HTTPS needs an x86-64 CPU with AES, PCLMULQDQ, BMI2, ADX and AVX2. HTTP works on every CPU.
-- Docker containers outside the `hatch` namespace have no domains, sleep or insights.
+- Docker containers and [Hatch Core](core.md) containers have no domains, sleep or insights. The gateway only sees Compose services in the `hatch` namespace.
 
 ## Remove everything
 

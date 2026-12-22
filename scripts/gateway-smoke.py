@@ -76,11 +76,11 @@ CONFIG = {
 }
 gateway = None
 timings = {}
-started = time.time()
+started = time.monotonic()
 
 
 def step(text):
-    print(f"[{time.time() - started:5.1f}s] {text}", flush=True)
+    print(f"[{time.monotonic() - started:5.1f}s] {text}", flush=True)
 
 
 def hatch(*args, cwd=None, ok=True):
@@ -135,8 +135,8 @@ def service(name):
 
 
 def wait(name, state, limit=25):
-    end = time.time() + limit
-    while time.time() < end:
+    end = time.monotonic() + limit
+    while time.monotonic() < end:
         if service(name)["state"] == state:
             return
         time.sleep(0.2)
@@ -227,10 +227,10 @@ def main():
     expect(http("nothing.localhost")[0], 404, "unknown name")
     step("domains and header checks")
 
-    begin = time.time()
+    begin = time.monotonic()
     code, _, body = http(web, "/slow")
     expect((code, len(body)), (200, 60000), "stream")
-    assert time.time() - begin > 4, "stream was not slow"
+    assert time.monotonic() - begin > 4, "stream was not slow"
     assert service("web")["state"] == "awake", "service slept during a stream"
     step("a slow stream outlives the idle period")
 
@@ -254,11 +254,11 @@ def main():
     def call(i):
         results[i] = http(web, "/post", "POST", [f"User-Agent: probe-{i}-end"], body=b"data")[0]
     wakes = next(p for p in status()["sleep"] if p["project"] == KEY)["wakes"]
-    begin = time.time()
+    begin = time.monotonic()
     threads = [threading.Thread(target=call, args=(i,)) for i in range(50)]
     [t.start() for t in threads]
     [t.join() for t in threads]
-    timings["stop_wake_50_requests_s"] = round(time.time() - begin, 3)
+    timings["stop_wake_50_requests_s"] = round(time.monotonic() - begin, 3)
     row = next(p for p in status()["sleep"] if p["project"] == KEY)
     expect(results, [200] * 50, "results")
     expect(row["wakes"] - wakes, 1, "wakes for 50 requests")
@@ -299,9 +299,9 @@ def main():
     expect(service("db")["state"], "stopped", "state after a crash")
     # The crash dropped the open minute of the history, so record some sleep now.
     time.sleep(2.5)
-    begin = time.time()
+    begin = time.monotonic()
     expect(http(web, "/")[0], 200, "wake after a crash")
-    timings["stop_wake_first_response_s"] = round(time.time() - begin, 3)
+    timings["stop_wake_first_response_s"] = round(time.monotonic() - begin, 3)
     # A manual stop is final until the user starts the service again.
     hatch("stop", KEY + "-web-1")
     wait("web", "off")
@@ -319,9 +319,9 @@ def main():
     hatch("sleep", "enable", KEY)
     http(web, "/")
     wait("db", "paused")
-    begin = time.time()
+    begin = time.monotonic()
     expect(http(web, "/")[0], 200, "resume")
-    timings["pause_wake_first_response_s"] = round(time.time() - begin, 3)
+    timings["pause_wake_first_response_s"] = round(time.monotonic() - begin, 3)
     step("pause and resume")
 
     info = hatch("https", "init").stdout

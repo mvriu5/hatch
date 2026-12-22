@@ -124,7 +124,7 @@ Run [measure-pipe.ps1](../scripts/measure-pipe.ps1) with the Windows daemon acti
 
 ## Gateway
 
-Measured on 2026-12-22 on the development PC with [measure-gateway.py](../scripts/measure-gateway.py). Start, resume, first response and released memory are separate results. Latency rows show the median of 5 rounds from inside Ubuntu.
+Measured on 2026-12-22 on the development PC with [measure-gateway.py](../scripts/measure-gateway.py). Start, resume, first response and released memory are separate results. Latency rows show the median of 5 rounds from inside Ubuntu, taken before the merge with Hatch Core.
 
 | Operation | Median | Range |
 | --- | ---: | ---: |
@@ -135,7 +135,9 @@ Measured on 2026-12-22 on the development PC with [measure-gateway.py](../script
 | First HTTP response from a stopped service | 744 ms | 674 to 1146 ms |
 | HTTP response from a running service, new connection | 0.76 ms | 0.60 to 0.97 ms |
 
-These services have no dependencies. In the integration test, waking a chain of three stopped services for 50 concurrent requests took about 2.1 seconds on a quiet system and 18 seconds under heavy unrelated load.
+These services have no dependencies. A chain of three stopped services usually woke in 2 to 3 seconds, for one request as well as for 50 concurrent ones. While other work kept the disk and CPU busy, single wakes took up to 24 seconds. A trace put nearly all of that time in the container starts of containerd, runc and CNI. After the merge, on a busier system, the medians were 80 ms to resume and 928 ms to start.
+
+The wall clock of the WSL instance used here jumped by about 3.3 seconds every 30 seconds. The scripts therefore use the monotonic clock. Timings taken with the wall clock on such a system are wrong.
 
 | Mode | Container memory before | After | Remaining shim |
 | --- | ---: | ---: | ---: |
@@ -148,15 +150,15 @@ Insights ran with one sample per second, ten times the default rate. The table s
 
 | Containers | Without insights | With insights | Gateway RSS |
 | ---: | ---: | ---: | ---: |
-| 1 | 0.87 | 2.34 | 4.4 MiB |
-| 10 | 1.71 | 1.92 | 4.4 MiB |
-| 25 | 0.08 | 3.81 | 4.3 MiB |
+| 1 | 0.08 | 1.03 | 4.3 MiB |
+| 10 | 0.07 | 3.05 | 4.4 MiB |
+| 25 | 0.07 | 5.10 | 4.4 MiB |
 
-Even the highest value is below 0.4% of one core. The default interval should cost about a tenth of the difference. Each sample also makes containerd query its tasks. That share could not be isolated: containerd used 51 to 226 ms per second without a gateway because of unrelated work on the same PC.
+The highest value is about 0.5% of one core. The default interval should cost about a tenth of that. Each sample also makes containerd query its tasks. That share was too small to separate from unrelated work on the same PC: containerd used 39 to 60 ms per second without a gateway and 40 to 77 with insights.
 
 ### Before and after
 
-[compare-builds.ps1](../scripts/compare-builds.ps1) alternates both builds in one run, so they see the same load. It measured commit `05d05aa` and this change with 25 samples each through the Windows CLI and daemon. The baseline was compiled with a private pipe name and worker path.
+[compare-builds.ps1](../scripts/compare-builds.ps1) alternates both builds in one run, so they see the same load. It measured commit `05d05aa` and commit `4fd3047`, before the merge with Hatch Core, with 25 samples each through the Windows CLI and daemon. The baseline was compiled with a private pipe name and worker path.
 
 | Operation | Before, median (P95) | After, median (P95) |
 | --- | ---: | ---: |
