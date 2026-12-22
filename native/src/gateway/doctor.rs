@@ -5,7 +5,7 @@ use super::{
     runtime::Native,
     tls,
 };
-use crate::{BUILDKIT, CTR, TOOLS, isolated::CRUN, nerd};
+use crate::{BUILDKIT, CTR, TOOLS, isolated::CRUN};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -136,7 +136,7 @@ async fn inspect(paths: &Paths) -> Report {
         "Insights shows the affected counters as unknown. Remove cgroup_no_v1 or v1 overrides from .wslconfig.");
 
     for (code, area, path) in [
-        ("HATCH-T001", "versions", format!("{TOOLS}/bin/nerdctl")),
+        ("HATCH-T001", "versions", "/usr/bin/ctr".into()),
         ("HATCH-T002", "cni", format!("{TOOLS}/libexec/cni/bridge")),
         ("HATCH-T003", "buildkit", format!("{TOOLS}/bin/buildkitd")),
         ("HATCH-T004", "versions", "/usr/bin/runc".into()),
@@ -152,24 +152,9 @@ async fn inspect(paths: &Paths) -> Report {
         format!("crun at {CRUN}"),
         "Isolated containers fall back to runc.",
     );
-    match output(&format!("{TOOLS}/bin/nerdctl"), &["--version"]) {
-        Some(v) => r.test(
-            "HATCH-T006",
-            "versions",
-            v.contains(TOOLS.rsplit('-').next().unwrap()),
-            "warning",
-            v,
-            "This Hatch version expects the pinned nerdctl build.",
-        ),
-        None => r.add(
-            "HATCH-T006",
-            "versions",
-            "warning",
-            "nerdctl does not report a version",
-            "Reinstall the pinned tools.",
-        ),
+    if let Some(version) = output("/usr/bin/ctr", &["--version"]) {
+        r.test("HATCH-T006", "versions", true, "info", version, "");
     }
-
     let native = Native::new();
     let listed = native.containers().await;
     r.test(
@@ -649,7 +634,7 @@ pub async fn run(paths: &Paths, args: &[String]) -> Result<()> {
     ensure!(result["ok"] == true, "{} checks failed", result["errors"]);
     if args.is_empty() {
         // Keep the version overview of earlier releases.
-        crate::check(nerd().arg("version"))?;
+        crate::check(std::process::Command::new("/usr/bin/ctr").arg("version"))?;
     }
     Ok(())
 }

@@ -1,5 +1,8 @@
 use super::*;
 fn listing(args: &[String], core_only: bool) -> Result<()> {
+    print_rows(args, core_only, rows()?)
+}
+pub(crate) fn print_rows(args: &[String], core_only: bool, items: Vec<Value>) -> Result<()> {
     let all = args
         .iter()
         .any(|a| matches!(a.as_str(), "-a" | "-aq" | "-qa" | "--all"));
@@ -7,10 +10,31 @@ fn listing(args: &[String], core_only: bool) -> Result<()> {
         .iter()
         .any(|a| matches!(a.as_str(), "-q" | "-aq" | "-qa" | "--quiet"));
     let fmt = args.windows(2).find(|a| a[0] == "--format").map(|a| &a[1]);
-    if args.iter().any(|a| a.starts_with("--filter") || a == "-f") {
-        return Ok(());
-    }
-    for row in rows()? {
+    let filters = args
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| {
+            if a == "-f" || a == "--filter" {
+                args.get(i + 1).map(String::as_str)
+            } else {
+                a.strip_prefix("--filter=")
+            }
+        })
+        .collect::<Vec<_>>();
+    for row in items {
+        if !filters.is_empty()
+            && !filters.iter().any(|f| {
+                f.split_once('=').is_some_and(|(k, v)| match k {
+                    "status" => row["State"] == v,
+                    "name" => row["Names"].as_str().is_some_and(|n| n.contains(v)),
+                    "id" => row["ID"].as_str().is_some_and(|id| id.starts_with(v)),
+                    _ => false,
+                })
+            })
+        {
+            continue;
+        }
+        let all = all || filters.iter().any(|f| f.starts_with("status="));
         if !all && row["State"] != "running" && row["State"] != "paused" {
             continue;
         }
@@ -83,7 +107,7 @@ fn mounts(keys: &[&str], format: &str) -> Result<()> {
     if keys.is_empty() {
         return Ok(());
     }
-    let out = nerd()
+    let out = legacy_command()
         .args(["container", "inspect", "--format", format])
         .args(keys)
         .output()?;
@@ -132,7 +156,7 @@ fn action(args: &[String], mixed: bool) -> Result<bool> {
                     mutate(if force { "force-rm" } else { op }, &id)?;
                     println!("{k}");
                 } else {
-                    let mut cmd = nerd();
+                    let mut cmd = legacy_command();
                     cmd.arg(op);
                     if force {
                         cmd.arg("-f");
@@ -192,7 +216,7 @@ fn action(args: &[String], mixed: bool) -> Result<bool> {
                     }
                 } else {
                     ensure!(mixed && !k.starts_with('-'), "Unknown Core container");
-                    let mut cmd = nerd();
+                    let mut cmd = legacy_command();
                     cmd.args(["container", "inspect"]);
                     if let Some(format) = fmt {
                         check(cmd.args(["--format", format, k]))?;
@@ -310,7 +334,7 @@ pub fn dispatch(args: &[String], sub: &[String]) -> Result<bool> {
         Some("ps" | "list" | "ls") => {
             supported(args)?;
             if compat_available() {
-                exited::display(args, sub)?;
+                check(legacy_command().args(args))?;
             }
             listing(sub, false)?;
             Ok(true)
@@ -320,7 +344,7 @@ pub fn dispatch(args: &[String], sub: &[String]) -> Result<bool> {
         {
             supported(args)?;
             if compat_available() {
-                check(nerd().args(args))?;
+                check(legacy_command().args(args))?;
             }
             for r in rows()? {
                 if r["State"] != "running" {

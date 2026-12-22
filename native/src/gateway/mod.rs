@@ -11,7 +11,7 @@ mod proxy;
 mod runtime;
 mod tls;
 
-use crate::{BINPATH, check, nerd, wire};
+use crate::{BINPATH, check, wire};
 use anyhow::{Context, Result, bail, ensure};
 use config::{Paths, Project, Stored};
 use names::{Entry, Table, Target};
@@ -23,7 +23,7 @@ use std::{
     fs::{self, File},
     net::{Ipv4Addr, Ipv6Addr},
     path::Path,
-    process::{Command, Stdio},
+    process::Command,
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicU64, Ordering},
@@ -511,15 +511,16 @@ async fn proposed(paths: &Paths, project: &str, file: Option<&str>) -> Result<St
     }
     let mut stored = stored?;
     if compose_file() {
-        let out = nerd()
-            .args(["compose", "-p", project, "config"])
-            .stderr(Stdio::null())
-            .output()?;
-        if out.status.success() {
-            config::import_dependencies(&mut stored.config, &String::from_utf8(out.stdout)?)?;
-        } else {
-            eprintln!("Could not read dependencies from the Compose file.");
-        }
+        let file = [
+            "compose.yaml",
+            "compose.yml",
+            "docker-compose.yaml",
+            "docker-compose.yml",
+        ]
+        .into_iter()
+        .find(|f| Path::new(f).is_file())
+        .context("Compose file disappeared")?;
+        config::import_dependencies(&mut stored.config, &fs::read_to_string(file)?)?;
     }
     Ok(stored)
 }

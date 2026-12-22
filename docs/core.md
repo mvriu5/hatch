@@ -20,7 +20,7 @@ For a dedicated inventory session run `hatch daemon --core-only` in the foregrou
 
 The standalone CLI supports detached `run -d` and synchronous, network-disabled `run --rm` jobs. Diffy can use these for file listings and TAR transfers. Only a single regular Windows archive file under `/mnt` can be staged at `/archive.tar`. Export requires an empty file. Core supports `backup VOLUME SNAPSHOT`, `clone VOLUME NEW_VOLUME` and `restore SNAPSHOT NEW_VOLUME`. Stop writers before copying. Use trusted local snapshots.
 
-Core development services must work with a read-only root and no capabilities. For example, the standard nginx configuration writes to `/var/cache/nginx` and fails in this mode. Existing mixed installations keep the original `dev` implementation. Use `-Legacy` on the installer only when you need the older containerd integration. Its dependencies include nerdctl. See the [migration limits](roadmap.md#legacy-compatibility).
+Core development services must work with a read-only root and no capabilities. For example, the standard nginx configuration writes to `/var/cache/nginx` and fails in this mode. Existing mixed installations keep the original `dev` implementation. Use `-Legacy` on the installer only when you need the older containerd integration. The adapter uses containerd, ctr and CNI directly. See the [migration limits](roadmap.md#legacy-compatibility).
 
 ## Local builds
 

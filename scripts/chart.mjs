@@ -32,9 +32,9 @@ const svg = [`<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="${hei
 <g font-family="Consolas,monospace" fill="#a6b9b6" font-size="19">
 <path d="M60 36h14L60 63H46ZM82 36h14L82 63H68Z" fill="#79ffb4"/>
 <text x="112" y="57" letter-spacing="2" fill="#79ffb4">WINDOWS CLI</text>
-<text x="1150" y="57" text-anchor="end">${date}  /  MEDIAN OF ${n}  /  ${report.cpuPercent ? `CPU ${report.cpuPercent.background ? (report.cpuPercent.background.reduce((a,b)=>a+b,0)/samples.length).toFixed(1)+"% BEFORE / " : ""}${report.cpuPercent.average.toFixed(1)}% ACTIVE` : "LOWER IS BETTER"}</text>
+<text x="1150" y="57" text-anchor="end">${date}  /  MEDIAN OF ${n}  /  ${report.cpuPercent ? `${report.cpuPercent.background ? "GATED" : report.cpuPercent.average >= 90 ? "HIGH LOAD" : "UNGATED"} / CPU ${report.cpuPercent.background ? (report.cpuPercent.background.reduce((a,b)=>a+b,0)/samples.length).toFixed(1)+"% BEFORE / " : ""}${report.cpuPercent.average.toFixed(1)}% ACTIVE` : "LOWER IS BETTER"}</text>
 <path stroke="#34403f" d="M48 88H1152M48 372H1152"/>
-<text x="48" y="132">BACKEND</text><text x="304" y="132">START CONTAINER (ms)</text><text x="748" y="132">LIST RUNNING IDs (ms)</text>`]
+<text x="48" y="132">BACKEND</text><text x="304" y="132">CLI + START (ms)</text><text x="748" y="132">LIST RUNNING IDs (ms)</text>`]
 series.forEach(([name,...values],i)=>{
   const y = 165 + i*43
   const color = ["#79ffb4","#40ca8c","#55b9ae","#aebfce","#8399af"][i]

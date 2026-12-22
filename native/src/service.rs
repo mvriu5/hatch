@@ -38,7 +38,7 @@ struct State {
     requests: AtomicU64,
 }
 #[path = "native_catalog.rs"]
-mod catalog;
+pub(crate) mod catalog;
 impl State {
     fn new() -> Arc<Self> {
         if standalone() {
@@ -291,18 +291,7 @@ impl State {
                     self.revision.fetch_add(1, Ordering::Release);
                     return Ok(json!({"started":key,"direct":true}));
                 }
-                let result = tokio::process::Command::from(nerd())
-                    .args(["start", key])
-                    .kill_on_drop(true)
-                    .output()
-                    .await?;
-                self.revision.fetch_add(1, Ordering::Release);
-                ensure!(
-                    result.status.success(),
-                    "Native start failed: {}",
-                    String::from_utf8_lossy(&result.stderr).trim()
-                );
-                Ok(json!({"started":key}))
+                anyhow::bail!("Unsupported stored runtime configuration")
             }
             _ => {
                 let key = cmd.strip_prefix("start ").context("Unknown command")?;

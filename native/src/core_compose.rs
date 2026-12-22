@@ -149,10 +149,7 @@ fn plan(raw: &str, project: Option<&str>, fallback: &str) -> Result<Plan> {
             format!("core-{name}-{svc}-1")
         } else {
             let n = string(&v["container_name"])?;
-            ensure!(
-                identity::routable_name(&n) && (standalone() || n.starts_with("core-")),
-                "Invalid Core container name"
-            );
+            ensure!(identity::routable_name(&n), "Invalid Core container name");
             n
         };
         let mut args = vec!["--name".into(), container];
@@ -271,7 +268,7 @@ pub(super) fn path_arg(raw: &str) -> Result<PathBuf> {
     }
     Ok(raw.into())
 }
-fn source(args: &[String]) -> Result<(PathBuf, Option<&str>, usize)> {
+pub(crate) fn source(args: &[String]) -> Result<(PathBuf, Option<&str>, usize)> {
     let mut file = None;
     let mut directory = None;
     let mut project = None;
@@ -318,15 +315,6 @@ fn source(args: &[String]) -> Result<(PathBuf, Option<&str>, usize)> {
         "Use the Compose file directory"
     );
     Ok((file, project, i))
-}
-pub fn opted_in(args: &[String]) -> bool {
-    if !compat_available() {
-        return true;
-    }
-    let Ok((file, _, _)) = source(args) else {
-        return false;
-    };
-    fs::read_to_string(file).is_ok_and(|s| s.lines().any(|l| l.trim_end() == "x-hatch: core"))
 }
 fn apply(project: &Plan, folder: &Path, manifest: &Path, record: &mut Value) -> Result<()> {
     let net = format!("core-{}-default", project.name);
@@ -466,13 +454,26 @@ fn lifecycle(record: &Value, verb: &str) -> Result<()> {
     }
     Ok(())
 }
+pub fn rebuild(service: &str) -> Result<()> {
+    key(service)?;
+    run(&["up".into(), "--build".into(), "-d".into(), service.into()])
+}
 pub fn run(args: &[String]) -> Result<()> {
     let (file, project, i) = source(args)?;
     let cmd = args
         .get(i)
         .context("Expected up -d, down, start, stop, restart, config, logs or ps")?
         .as_str();
-    let flags = &args[i + 1..];
+    let mut flags = &args[i + 1..];
+    let rebuild = cmd == "up" && flags.first().is_some_and(|v| v == "--build");
+    let mut target = None;
+    if rebuild {
+        flags = &flags[1..];
+        if flags.len() == 2 {
+            target = Some(flags[1].clone());
+            flags = &flags[..1];
+        }
+    }
     ensure!(
         match cmd {
             "up" => flags == ["-d"] || flags == ["--detach"],
@@ -490,7 +491,7 @@ pub fn run(args: &[String]) -> Result<()> {
         .next()
         .context("Missing file digest")?
         .to_owned();
-    let plan = plan(
+    let mut plan = plan(
         &raw,
         project,
         folder.file_name().and_then(|n| n.to_str()).unwrap_or(""),
@@ -524,7 +525,42 @@ pub fn run(args: &[String]) -> Result<()> {
         ensure!(cmd == "up", "Project not created");
         json!({"file":file,"source":digest,"order":plan.order,"layers":plan.layers,"ids":{}})
     };
+    if rebuild {
+        let mut built = vec![];
+        for (name, service) in &mut plan.services {
+            if target.as_ref().is_some_and(|n| n != name) {
+                continue;
+            }
+            if let Some(path) = &service.build {
+                let tag = format!("{}-{}:{}", plan.name, name, &random_id()?[..12]);
+                builder::build(&tag, &folder.join(path))?;
+                built.push((name.clone(), tag));
+            }
+        }
+        ensure!(!built.is_empty(), "No matching build contexts");
+        for (name, tag) in built {
+            if let Some(id) = record["ids"][&name].as_str()
+                && Path::new(BASE).join(id).exists()
+            {
+                mutate("force-rm", id)?;
+            }
+            record["ids"][&name] = Value::Null;
+            record["built"][&name] = json!(tag);
+            write(&manifest, &record)?;
+        }
+    }
     if cmd == "up" {
+        for (name, service) in &mut plan.services {
+            if let Some(tag) = record["built"][name].as_str() {
+                let index = service
+                    .args
+                    .iter()
+                    .position(|v| v == &service.image)
+                    .context("Image argument missing")?;
+                service.args[index] = tag.to_string();
+                service.image = tag.to_string();
+            }
+        }
         apply(&plan, folder, &manifest, &mut record)?
     }
     if cmd == "ps" || cmd == "logs" {

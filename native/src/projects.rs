@@ -42,21 +42,8 @@ fn restore(snap: &str, new: &str) -> Result<()> {
     let path = format!("{STORE}/{}.tar", valid(snap)?);
     ensure!(Path::new(&path).is_file(), "Snapshot missing");
     let new = valid(new)?;
-    let list = nerd().args(["volume", "ls", "-q"]).output()?;
-    ensure!(
-        list.status.success()
-            && !String::from_utf8_lossy(&list.stdout)
-                .lines()
-                .any(|line| line == new),
-        "Destination already exists or listing failed"
-    );
-    check(nerd().args(["volume", "create", new]))?;
-    let dest = volume(new)?;
-    ensure!(
-        fs::read_dir(&dest)?.next().is_none(),
-        "Destination must be empty"
-    );
-    check(Command::new("/usr/bin/tar").args(["--keep-old-files", "-C", &dest, "-xf", &path]))
+    ensure!(legacy::volume(new).is_none(), "Destination already exists");
+    core::restore_volume(new, Path::new(&path))
 }
 pub fn core_run(a: &[String]) -> Result<()> {
     let args = a.iter().map(String::as_str).collect::<Vec<_>>();
@@ -104,22 +91,25 @@ pub fn core_run(a: &[String]) -> Result<()> {
 }
 pub fn run(a: &[String]) -> Result<()> {
     let args = a.iter().map(String::as_str).collect::<Vec<_>>();
+    if matches!(args[0], "clone" | "backup")
+        && args.get(1).is_some_and(|v| legacy::volume(v).is_none())
+    {
+        return core_run(a);
+    }
     if matches!(args[0], "backup" | "restore" | "snapshots" | "clone") {
         fs::create_dir_all(STORE)?;
         let mut perms = fs::metadata(STORE)?.permissions();
         std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o700);
         fs::set_permissions(STORE, perms)?;
     }
-    if let [verb @ ("fork" | "sleep" | "wake"), project] = args.as_slice()
-        && core::compose::opted_in(&[])
-    {
-        let mut a = vec!["-p".into(), valid(project)?.into()];
+    if let [verb @ ("fork" | "sleep" | "wake"), project] = args.as_slice() {
+        let mut a: Vec<String> = vec!["-p".into(), valid(project)?.into()];
         match *verb {
             "fork" => a.extend(["up".into(), "-d".into()]),
             "sleep" => a.push("stop".into()),
             _ => a.push("start".into()),
         }
-        return core::compose::run(&a);
+        return check(Command::new("/proc/self/exe").arg("compose").args(a));
     }
     match args.as_slice() {
         ["builder", "start"] => check(
@@ -166,12 +156,7 @@ pub fn run(a: &[String]) -> Result<()> {
             fs::remove_file(format!("{STORE}/{snap}.tar"))?;
             result
         }
-        ["fork", project] => check(nerd().args(["compose", "-p", valid(project)?, "up", "-d"])),
-        ["sleep", project] => check(nerd().args(["compose", "-p", valid(project)?, "stop"])),
-        ["wake", project] => check(nerd().args(["compose", "-p", valid(project)?, "start"])),
-        ["rebuild", service] => {
-            check(nerd().args(["compose", "up", "-d", "--build", valid(service)?]))
-        }
+        ["rebuild", service] => core::compose::rebuild(valid(service)?),
         ["import-docker", image] => {
             ensure!(
                 !image.starts_with('-') && image.contains('/'),

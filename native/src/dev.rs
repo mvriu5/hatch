@@ -13,7 +13,7 @@ use tokio::{
 struct Legacy(String);
 impl Drop for Legacy {
     fn drop(&mut self) {
-        let _ = nerd()
+        let _ = legacy_command()
             .args(["rm", "-f", &self.0])
             .stdout(std::process::Stdio::null())
             .status();
@@ -92,55 +92,26 @@ pub async fn run(a: &[String]) -> Result<()> {
     let mut term = signal(SignalKind::terminate())?;
     let mut ints = signal(SignalKind::interrupt())?;
     let (instance, target) = if compat_available() {
-        let mut launch = nerd();
-        if isolated::crun_available() {
-            launch.args([
-                "--cgroup-manager=cgroupfs",
-                "run",
-                "--runtime",
-                isolated::CRUN,
-            ]);
-        } else {
-            launch.arg("run");
-        }
-        let out = launch
-            .args([
-                "--pull=never",
-                "--name",
-                &format!("hatch-dev-{n}"),
-                "-d",
-                "-p",
-                &format!("127.0.0.1::{port}"),
-                image,
-            ])
-            .output()?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let id = String::from_utf8(out.stdout)?.trim().to_string();
-        ensure!(
-            id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
-            "Missing container ID"
-        );
-        let c = Legacy(id);
-        let out = nerd().args(["port", &c.0, &port.to_string()]).output()?;
-        let target = String::from_utf8(out.stdout)?
-            .trim()
-            .parse::<SocketAddr>()?;
-        ensure!(
-            out.status.success() && target.ip().is_loopback(),
-            "Expected a loopback port"
-        );
-
-        (
-            Instance::Existing(
-                c,
-                grpc::Grpc::connect(UnixStream::connect(CTR).await?).await?,
-            ),
-            target,
+        let endpoint = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let target = endpoint.local_addr()?;
+        let id = legacy::create(
+            &[
+                "create".into(),
+                "--name".into(),
+                format!("hatch-dev-{n}"),
+                image.clone(),
+            ],
+            Some((target.port(), port)),
         )
+        .await?;
+        let c = Legacy(id);
+        drop(endpoint);
+        let rpc = grpc::Grpc::connect(UnixStream::connect(CTR).await?).await?;
+        ensure!(
+            fast::start(rpc.clone(), &c.0, None).await?,
+            "Unable to start dev container"
+        );
+        (Instance::Existing(c, rpc), target)
     } else {
         let network = format!("core-dev-{}-{n}", std::process::id());
         let endpoint = TcpListener::bind(("127.0.0.1", 0)).await?;

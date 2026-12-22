@@ -11,13 +11,13 @@ use std::{
 #[path = "core_build.rs"]
 mod builder;
 #[path = "core_cli.rs"]
-mod cli;
+pub(crate) mod cli;
 #[path = "core_compose.rs"]
 pub mod compose;
 #[path = "core_device_cache.rs"]
 pub mod device_cache;
 #[path = "core_image.rs"]
-mod image;
+pub(crate) mod image;
 #[path = "core_once.rs"]
 mod once;
 #[path = "core_resources.rs"]
@@ -35,10 +35,7 @@ pub fn dev_create(reference: &str, args: &[String]) -> Result<String> {
     image::create_for(args, None)
 }
 pub fn restore_volume(name: &str, archive: &Path) -> Result<()> {
-    ensure!(
-        (standalone() || name.starts_with("core-")) && identity::routable_name(name),
-        "Use a Core volume name"
-    );
+    ensure!(identity::routable_name(name), "Use a Core volume name");
     let _guard = catalog()?;
     let base = Path::new(ROOT).join("volumes");
     mkdir(&base)?;
@@ -89,7 +86,7 @@ fn dirs(base: &str) -> Result<Vec<PathBuf>> {
     }
     Ok(dirs)
 }
-fn random_id() -> Result<String> {
+pub(crate) fn random_id() -> Result<String> {
     let mut bytes = [0u8; 32];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
@@ -132,7 +129,7 @@ pub fn resolve(key: &str) -> Result<Option<String>> {
     if identity::full_id(key) {
         return Ok(Path::new(BASE).join(key).is_dir().then(|| key.to_owned()));
     }
-    if (!standalone() && !key.starts_with("core-")) || !identity::routable_name(key) {
+    if !identity::routable_name(key) {
         return Ok(None);
     }
     for dir in dirs(BASE)? {

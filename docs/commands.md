@@ -16,23 +16,23 @@ See [Hatch Core](core.md) for independent OCI loading, isolated execution and th
 
 ## Native commands on legacy installations
 
-Run `hatch native help` for the full command list. The daemon handles eligible lifecycle requests through containerd. Existing compatibility projects use nerdctl. Use `hatch core compose up -d` for [Rust Compose](core.md#compose-in-rust) and `hatch core network create --driver outbound core-net` for outbound IPv4 TCP and DNS. This is a preview of Docker-compatible workflows, not a full Docker Engine API implementation.
+The Rust adapter handles stored projects and sends lifecycle requests to containerd. Unsupported flags have no passthrough. Use `hatch core compose up -d` for [Rust Compose](core.md#compose-in-rust) and `hatch core network create --driver outbound core-net` for outbound IPv4 TCP and DNS. This is a preview of Docker-compatible workflows, not a full Docker Engine API implementation.
 
 | Command | What it does |
 | --- | --- |
-| `hatch native run -d --name web IMAGE` | Run an image in Hatch. Standard nerdctl flags include memory and CPU limits, restart policies, health checks and port mappings. |
+| `hatch native run -d --name web IMAGE` | Start a Core workload from the local image catalog. |
 | `hatch native start web` | Resolve a single container name through the worker and check its label against the reservation before starting it. Ambiguous hexadecimal names stay on the CLI path. |
 | `hatch native ps --filter status=exited -q` | Show exited IDs, including containers whose stopped tasks have already been released. |
 | `hatch native inspect --format='{{.State.Status}}' web db` | Print each container's state in argument order. |
 | `hatch native ps -a` | List native containers. Use the same prefix for start, stop, exec, logs, stats, inspect and rm. |
-| `hatch images`, `hatch pull IMAGE` | Manage native OCI images. Use `hatch native login` for a private registry. |
-| `hatch network create NAME` | Create a CNI network for native containers. |
+| `hatch images`, `hatch pull IMAGE` | Manage native OCI images. Core pulls use anonymous registry access. |
+| `hatch network create NAME` | Create a Core network. Stored CNI networks remain available for inspection. |
 | `hatch volume create NAME` | Create local storage. |
 | `hatch backup VOLUME SNAPSHOT` | Archive a local Hatch volume. Stop writers first for a consistent copy. |
 | `hatch snapshots`, `hatch restore SNAPSHOT NEW_VOLUME` | List archives or restore to a new volume. |
 | `hatch clone VOLUME NEW_VOLUME` | Copy data into a separate local volume. |
 | `hatch builder start`, `hatch build -t TAG .` | Start a transient BuildKit service and build a Dockerfile. Use `hatch builder stop` when finished. |
-| `hatch compose up -d` | Start a Compose project in the current directory. |
+| `hatch compose up -d` | Start a Core project or reuse the stored specifications of an existing legacy project. |
 | `hatch fork PROJECT` | Start the current Compose file under another project name. Explicit volume names, bind mounts and fixed ports may still overlap. |
 | `hatch sleep PROJECT`, `hatch wake PROJECT` | Stop or start that Compose project. `sleep plan` and `sleep enable` add an [automatic policy](gateway.md#sleep-and-wake). |
 | `hatch gateway start`, `hatch domains list` | Serve [local domains](gateway.md#domains) such as `web.shop.localhost`. |

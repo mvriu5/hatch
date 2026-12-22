@@ -16,6 +16,8 @@ mod gateway;
 #[path = "../../src/inventory.rs"]
 mod inventory;
 mod isolated;
+mod legacy;
+mod legacy_net;
 mod logger;
 mod projects;
 mod service;
@@ -32,29 +34,18 @@ const BINPATH: &str =
 
 static STANDALONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 fn standalone() -> bool {
-    *STANDALONE.get_or_init(|| !Path::new(TOOLS).join("bin/nerdctl").is_file())
+    *STANDALONE.get_or_init(|| {
+        !Path::new("/var/lib/hatch/nerdctl/1935db59/containers/hatch").is_dir()
+            && !Path::new("/opt/hatch/legacy.enabled").exists()
+    })
 }
 fn compat_available() -> bool {
     !standalone() && Path::new(CTR).exists()
 }
-fn nerd() -> Command {
-    let mut c = Command::new(format!("{TOOLS}/bin/nerdctl"));
-    c.env("PATH", BINPATH)
-        .env("BUILDKIT_HOST", BUILDKIT)
-        .env("CONTAINERD_NAMESPACE", "hatch")
-        .args([
-            "--address",
-            CTR,
-            "--namespace",
-            "hatch",
-            "--data-root",
-            "/var/lib/hatch/nerdctl",
-            "--cni-netconfpath",
-            "/var/lib/hatch/cni",
-            "--cni-path",
-            &format!("{TOOLS}/libexec/cni"),
-        ]);
-    c
+fn legacy_command() -> Command {
+    let mut cmd = Command::new("/proc/self/exe");
+    cmd.arg("legacy-cli");
+    cmd
 }
 fn supported(args: &[String]) -> Result<()> {
     let op = args.first().map(String::as_str).unwrap_or_default();
@@ -168,14 +159,38 @@ async fn cli() -> Result<()> {
     } else {
         &args[..]
     };
+    if op == "legacy-cli" {
+        return legacy::run(&args[1..]).await;
+    }
     if op == "core" {
         return core::run(&args[1..]);
     }
     if op == "compose" && args.get(1).is_some_and(|v| v == "start-parallel") {
         return service::parallel(&args[2..]).await;
     }
-    if op == "compose" && core::compose::opted_in(&args[1..]) {
+    if op == "compose" {
+        if compat_available() && legacy::compose::existing(&args[1..]).await? {
+            return Ok(());
+        }
         return core::compose::run(&args[1..]);
+    }
+    if compat_available()
+        && matches!(
+            op,
+            "image"
+                | "images"
+                | "volume"
+                | "network"
+                | "system"
+                | "info"
+                | "build"
+                | "run"
+                | "pull"
+                | "rmi"
+        )
+        && args != ["network", "endpoints"]
+    {
+        return legacy::run(&args).await;
     }
     if core::dispatch(&args, sub)? {
         return Ok(());
@@ -217,30 +232,6 @@ async fn cli() -> Result<()> {
     {
         return core::run(sub);
     }
-    if let Some(verb) = sub.first().map(String::as_str) {
-        if matches!(verb, "kill" | "stop")
-            && sub.len() == 2
-            && let Some(key) = exited::target(&sub[1])
-        {
-            supported(&args)?;
-            return exited::stop(&args, &key).await;
-        }
-        if matches!(verb, "ps" | "inspect" | "ls" | "list" | "wait")
-            && Path::new(fast::ROOT).is_dir()
-        {
-            supported(&args)?;
-            if verb == "wait"
-                && sub.len() == 2
-                && let Some(code) = exited::code(&sub[1])
-            {
-                println!("{code}");
-                return Ok(());
-            }
-            if verb != "wait" {
-                return exited::display(&args, sub);
-            }
-        }
-    }
     if gateway::dispatch(&args).await? {
         return Ok(());
     }
@@ -250,7 +241,7 @@ async fn cli() -> Result<()> {
         "help" | "--help" => println!(
             "Hatch Linux | follow | network endpoints | compose start-parallel PROJECT SERVICE... | dev NAME IMAGE PORT [IDLE_SECONDS] | watch SERVICE DIRECTORY | doctor | daemon | query inventory|native|running|tasks|metrics | builder start|stop|status | backup VOLUME SNAPSHOT | restore SNAPSHOT NEW_VOLUME | clone VOLUME NEW_VOLUME | fork PROJECT | sleep PROJECT | wake PROJECT | rebuild SERVICE | run | ps | compose | build | network | volume | images | logs | stats | exec"
         ),
-        "create" if isolated::available(&args) => isolated::create(&args).await?,
+
         "dev" => dev::run(&args[1..]).await?,
         "watch" => watch::run(&args[1..]).await?,
         "daemon" => service::daemon().await?,
@@ -267,7 +258,7 @@ async fn cli() -> Result<()> {
         | "snapshots" | "import-docker" => projects::run(&args)?,
         _ => {
             supported(&args)?;
-            return Err(nerd().args(&args).exec().into());
+            return legacy::run(&args).await;
         }
     }
     Ok(())

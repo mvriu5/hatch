@@ -10,7 +10,7 @@ fn base(kind: &str) -> PathBuf {
     Path::new(ROOT).join(format!("{kind}s"))
 }
 fn valid(name: &str) -> bool {
-    (standalone() || name.starts_with("core-")) && identity::routable_name(name)
+    identity::routable_name(name)
 }
 fn resource(kind: &str, name: &str) -> Result<PathBuf> {
     ensure!(valid(name), "Use a resource name starting with core-");
@@ -222,7 +222,13 @@ pub fn attach(
             matches!(mode, "ro" | "rw") && parts.next().is_none(),
             "Expected ro or rw"
         );
-        let src = resource(VOLUME, name)?.join("data");
+        let mut src = resource(VOLUME, name)?.join("data");
+        if !standalone()
+            && !src.exists()
+            && let Some(old) = legacy::volume(name)
+        {
+            src = old;
+        }
         ensure!(src.is_dir(), "Create the named volume first");
         for m in &result {
             let prev = Path::new(m["Destination"].as_str().unwrap());
@@ -268,17 +274,7 @@ pub fn inventory(args: &[String]) -> Result<bool> {
     if args == ["system", "df", "-v", "--format", "{{json .}}"]
         && (!compat_available() || !names(VOLUME)?.is_empty())
     {
-        let mut df = if compat_available() {
-            let output = nerd().args(args).output()?;
-            ensure!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            serde_json::from_slice(&output.stdout)?
-        } else {
-            json!({"Volumes":[]})
-        };
+        let mut df = json!({"Volumes":[]});
         if df["Volumes"].is_null() {
             df["Volumes"] = json!([])
         }

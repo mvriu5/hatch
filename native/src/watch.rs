@@ -58,7 +58,7 @@ pub async fn run(a: &[String]) -> Result<()> {
         }
         if changed {
             changed = false;
-            if let Err(error) = check(nerd().args(["compose", "up", "-d", "--build", &a[0]])) {
+            if let Err(error) = core::compose::rebuild(&a[0]) {
                 eprintln!("Rebuild failed: {error}");
             }
         }

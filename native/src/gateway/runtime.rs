@@ -1,11 +1,11 @@
 //! containerd access for the gateway. Lists use one RPC for all containers and
 //! activity comes from /proc and cgroup v2, so nothing here runs per interval
-//! as a separate process. Only starts and orderly stops use nerdctl.
+//! as a separate process. Lifecycle requests stay in the Hatch namespace.
 use super::{
     config::Health,
     policy::{Fut, Observed, Runtime, Status, Unit},
 };
-use crate::{CTR, grpc::Grpc, nerd};
+use crate::{CTR, grpc::Grpc, legacy_command};
 use anyhow::{Context, Result, ensure};
 use prost::Message;
 use std::{
@@ -336,7 +336,7 @@ impl Native {
     }
     async fn healthy(&self, id: &str) -> Result<bool> {
         // A stored state can predate the start, so run the check itself first.
-        let run = tokio::process::Command::from(nerd())
+        let run = tokio::process::Command::from(legacy_command())
             .args(["container", "healthcheck", id])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -358,18 +358,18 @@ impl Native {
         Ok(state["Status"] == "healthy" && state["FailingStreak"].as_u64().unwrap_or(0) == 0)
     }
     async fn command(&self, args: &[&str], limit: Duration) -> Result<()> {
-        let run = tokio::process::Command::from(nerd())
+        let run = tokio::process::Command::from(legacy_command())
             .args(args)
             .stdin(Stdio::null())
             .kill_on_drop(true)
             .output();
         let out = tokio::time::timeout(limit, run)
             .await
-            .with_context(|| format!("nerdctl {} timed out", args[0]))??;
+            .with_context(|| format!("Hatch {} timed out", args[0]))??;
         self.revision.fetch_add(1, Ordering::Release);
         ensure!(
             out.status.success(),
-            "nerdctl {} failed: {}",
+            "Hatch {} failed: {}",
             args[0],
             String::from_utf8_lossy(&out.stderr)
                 .lines()
@@ -445,8 +445,7 @@ impl Runtime for Native {
                 .iter()
                 .find(|c| c.id == id)
                 .map_or(10, |c| c.stop_timeout);
-            let _guard = crate::exited::lock(id)?;
-            // nerdctl applies the container's stop signal and timeout.
+            // Hatch applies the container's stop signal and timeout.
             self.command(&["stop", id], Duration::from_secs(grace + 30))
                 .await
         })

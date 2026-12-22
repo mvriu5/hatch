@@ -3,7 +3,7 @@
 use crate::{CTR, grpc::Grpc, identity};
 use anyhow::{Context, Result, ensure};
 use prost::Message;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use tokio::net::UnixStream;
 
@@ -34,7 +34,7 @@ struct Container {
     #[prost(string, tag = "11")]
     sandbox: String,
 }
-#[derive(Message)]
+#[derive(Clone, Message)]
 struct Spec {
     #[prost(string, tag = "1")]
     type_url: String,
@@ -145,19 +145,20 @@ pub async fn start(mut rpc: Grpc, id: &str, expected_name: Option<&str>) -> Resu
         rpc.hatch("containers.v1.Containers/Get", &key),
         task(&mut tasks, &key)
     )?;
-    let entry = Record::decode(info)?.container.context("No container")?;
+    let mut entry = Record::decode(info)?.container.context("No container")?;
     if let Some(name) = expected_name {
         ensure!(
             entry.labels.get("nerdctl/name").is_some_and(|v| v == name),
             "Container name changed before start"
         );
     }
-    if entry.id != id || !eligible(&entry) {
+    if entry.id != id || !(eligible(&entry) || compatible(&entry)) {
         return Ok(false);
     }
     if old.as_ref().is_some_and(|t| t.state != 3) {
         return Ok(false);
     }
+    adopt(&mut rpc, &mut entry, false).await?;
     let snapshot = Snapshot {
         driver: entry.snapshotter,
         key: entry.snapshot,
@@ -280,28 +281,187 @@ pub async fn release(id: &str, connection: Option<Grpc>) -> Result<()> {
     }
     Ok(())
 }
+fn compatible(c: &Container) -> bool {
+    let label = |k: &str| c.labels.get(k).map(String::as_str).unwrap_or_default();
+    identity::full_id(&c.id)
+        && c.snapshotter == "overlayfs"
+        && c.snapshot == c.id
+        && c.sandbox.is_empty()
+        && c.runtime
+            .as_ref()
+            .is_some_and(|r| r.id == "io.containerd.runc.v2")
+        && label("nerdctl/namespace") == "hatch"
+        && label("nerdctl/state-dir") == format!("{ROOT}/{}", c.id)
+        && label("nerdctl/auto-remove") == "false"
+        && serde_json::from_str::<Value>(label("nerdctl/log-config"))
+            .is_ok_and(|v| v["driver"] == "json-file")
+        && !c.labels.contains_key("nerdctl/checkpoint")
+}
+#[derive(Message)]
+struct Mask {
+    #[prost(string, repeated, tag = "1")]
+    paths: Vec<String>,
+}
+#[derive(Message)]
+struct Patch {
+    #[prost(message, required, tag = "1")]
+    container: Container,
+    #[prost(message, required, tag = "2")]
+    mask: Mask,
+}
+async fn adopt(rpc: &mut Grpc, c: &mut Container, new: bool) -> Result<()> {
+    let spec = c.spec.as_mut().context("No stored OCI specification")?;
+    let mut doc: Value = serde_json::from_slice(&spec.value)?;
+    ensure!(
+        doc["process"].is_object() && doc["process"]["terminal"] != true,
+        "Interactive tasks require a terminal"
+    );
+    let mut paths = vec![];
+    if new {
+        ensure!(
+            doc["linux"]["seccomp"].is_object()
+                && doc["linux"]["namespaces"].as_array().is_some_and(|a| a
+                    .iter()
+                    .any(|n| n["type"] == "network" && n["path"].is_null())),
+            "Expected private network and seccomp"
+        );
+        doc["process"]["noNewPrivileges"] = json!(true);
+        if c.labels
+            .get("nerdctl/networks")
+            .is_some_and(|s| s == r#"["none"]"#)
+        {
+            doc["process"]["capabilities"] = json!({});
+        }
+        doc["annotations"] = json!(c.labels);
+        crate::isolated::install(&mut doc);
+        paths.push("spec".to_owned());
+    } else if crate::isolated::replace(&mut doc) {
+        paths.push("spec".to_owned());
+    } else {
+        for s in ["createRuntime", "poststop"] {
+            let h = &doc["hooks"][s];
+            ensure!(
+                h.as_array().is_some_and(|a| a.len() == 1)
+                    && h[0]["path"] == "/opt/hatch/hatch-linux"
+                    && h[0]["args"][1] == "isolated-hook",
+                "Refusing unknown hook chain"
+            );
+        }
+    }
+    let mut labels = HashMap::new();
+    for k in ["nerdctl/log-uri", "containerd.io/restart.loguri"] {
+        if c.labels.get(k).is_some_and(|s| s != LOGGER) {
+            labels.insert(k.to_owned(), LOGGER.to_owned());
+            paths.push(format!("labels.{k}"));
+            doc["annotations"][k] = json!(LOGGER);
+        }
+    }
+    if paths.is_empty() {
+        return Ok(());
+    }
+    if !paths.iter().any(|s| s == "spec") {
+        paths.push("spec".into())
+    }
+    spec.value = serde_json::to_vec(&doc)?;
+    let patch = Patch {
+        container: Container {
+            id: c.id.clone(),
+            spec: Some(spec.clone()),
+            labels,
+            ..Default::default()
+        },
+        mask: Mask { paths },
+    };
+    rpc.hatch("containers.v1.Containers/Update", &patch).await?;
+    Ok(())
+}
 pub async fn configure(id: &str) -> Result<()> {
+    let mut rpc = Grpc::connect(UnixStream::connect(CTR).await?).await?;
+    let mut c = Record::decode(
+        rpc.hatch("containers.v1.Containers/Get", &Key { id: id.into() })
+            .await?,
+    )?
+    .container
+    .context("Missing new container")?;
+    ensure!(
+        c.id == id && compatible(&c),
+        "Unexpected containerd metadata"
+    );
+    adopt(&mut rpc, &mut c, true).await
+}
+pub async fn stop(id: &str, force: bool) -> Result<()> {
+    let _guard = crate::exited::lock(id)?;
     let mut rpc = Grpc::connect(UnixStream::connect(CTR).await?).await?;
     let key = Key { id: id.into() };
     let c = Record::decode(rpc.hatch("containers.v1.Containers/Get", &key).await?)?
         .container
-        .context("Missing created container")?;
-    if c.id != id || !eligible(&c) {
-        return Ok(());
+        .context("Missing container")?;
+    ensure!(compatible(&c), "Unsupported task");
+    let timeout = c
+        .labels
+        .get("nerdctl/stop-timeout")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(10);
+    let sig = match c
+        .labels
+        .get("io.containerd.image.config.stop-signal")
+        .map(|s| s.trim_start_matches("SIG"))
+    {
+        None | Some("TERM" | "") => 15,
+        Some("INT") => 2,
+        Some("QUIT") => 3,
+        Some("KILL") => 9,
+        Some(s) => s.parse::<u32>()?,
+    };
+    if c.labels.contains_key("containerd.io/restart.policy") {
+        set_label(&mut rpc, id, STOPPED, "true").await?;
     }
-    let mut spec = c.spec.context("No spec")?;
-    let mut doc: Value = serde_json::from_slice(&spec.value)?;
-    if !crate::isolated::replace(&mut doc) {
-        return Ok(());
+    let mut kill = force;
+    if let Some(t) = task(&mut rpc, &key).await?
+        && t.state != 3
+    {
+        rpc.hatch(
+            "tasks.v1.Tasks/Kill",
+            &Signal {
+                id: id.into(),
+                signal: if force { 9 } else { sig },
+                all: force,
+            },
+        )
+        .await?;
+        let begin = std::time::Instant::now();
+        while task(&mut rpc, &key).await?.is_some_and(|t| t.state != 3) {
+            if !kill && begin.elapsed().as_secs() >= timeout {
+                rpc.hatch(
+                    "tasks.v1.Tasks/Kill",
+                    &Signal {
+                        id: id.into(),
+                        signal: 9,
+                        all: true,
+                    },
+                )
+                .await?;
+                kill = true;
+            }
+            ensure!(
+                begin.elapsed().as_secs() < timeout.saturating_add(5),
+                "Task exit timeout"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
-    spec.value = serde_json::to_vec(&doc)?;
+    crate::exited::reap(id, Some(rpc)).await
+}
+pub async fn set_label(rpc: &mut Grpc, id: &str, k: &str, v: &str) -> Result<()> {
     let patch = Update {
         container: Container {
             id: id.into(),
-            spec: Some(spec),
+            labels: HashMap::from([(k.into(), v.into())]),
             ..Default::default()
         },
-        mask: Key { id: "spec".into() },
+        mask: Key {
+            id: format!("labels.{k}"),
+        },
     };
     rpc.hatch("containers.v1.Containers/Update", &patch).await?;
     Ok(())

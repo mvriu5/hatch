@@ -61,7 +61,7 @@ fn select<'a>(index: &'a Value, tag: Option<&str>) -> Result<&'a Value> {
 }
 /// Skopeo resolves the registry protocol. Import only the resulting local
 /// layout, without a Docker credential helper or a containerd namespace.
-fn qualified(image: &str) -> String {
+pub(crate) fn qualified(image: &str) -> String {
     match image.split_once('/') {
         None => format!("docker.io/library/{image}"),
         Some((host, _)) if host.contains('.') || host.contains(':') || host == "localhost" => {
@@ -312,7 +312,7 @@ pub fn create_for(args: &[String], project: Option<(&str, &str, &Path)>) -> Resu
     let default_name = format!("core-{}", &id[..12]);
     let name = name.unwrap_or(&default_name);
     ensure!(
-        identity::routable_name(name) && (standalone() || name.starts_with("core-")),
+        identity::routable_name(name),
         "Use a name starting with core-"
     );
     ensure!(

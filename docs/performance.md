@@ -7,10 +7,10 @@ Use PowerShell 7.3+ and Node.js 20+ from the repository root. Build and install 
 ~~~powershell
 docker --context desktop-linux pull nginx:1.31.10-alpine-otel
 wsl -d Ubuntu --exec /usr/bin/docker pull nginx:1.31.10-alpine-otel
-.\target\release\hatch.exe pull nginx:1.31.10-alpine-otel
+wsl -d Ubuntu -u root --exec ctr -n hatch images pull docker.io/library/nginx:1.31.10-alpine-otel
 wsl -d Ubuntu -u root --exec sh scripts/install-core.sh
 .\target\release\hatch.exe core import nginx:1.31.10-alpine-otel
-.\scripts\benchmark.ps1 -CompareDesktop -Rounds 9 -MeasureLauncher -PublishResults
+.\scripts\benchmark.ps1 -LowLoad -CompareDesktop -Rounds 9 -MeasureLauncher -PublishResults
 node scripts/chart.mjs --check
 ~~~
 
@@ -20,15 +20,29 @@ Commit [the samples](benchmarks.json) and [the SVG](images/benchmarks.svg) toget
 
 ## Core measurements
 
+For a local check without the Docker or containerd backends, run `./scripts/benchmark.ps1 -CoreOnly -LowLoad -Rounds 9` with the benchmark image already in Core. It reports the median and nearest-rank p95 for a new Windows CLI process starting a stopped container. The target is a median below 35 ms. This mode leaves the comparison chart unchanged.
+
 The chart compares nine measured starts per backend. With `-LowLoad`, the script waits for a five-second CPU average of at most 20% before setup, then a one-second average of at most 20% immediately before **each** timed CLI start. The script checks Windows system times. In gated runs the chart shows both the mean before the starts and utilization during the timed start, query and kill sequences. These active intervals include all system activity. Waits between runs are excluded. The SDK and RAM checks are separate. When recorded, the raw CPU background array follows the same order as the timing samples.
 
-### High-load comparison
+### Windows CLI results on 2026-12-22
 
-The complete run used no CPU precondition. Active system CPU averaged 99.89%. The prior gated attempt stopped after the machine did not provide a quiet interval for 20 minutes. No partial samples entered the chart. The chart includes Windows process creation, scheduling, IPC and container startup. Comparing the current median directly with the previous gated run would conflate machine load with the code change.
+A separate Core-only validation also met the median target at 31.69 ms. The nine starts in order were 31.69, 28.55, 42.25, 35.47, 35.11, 27.95, 31.94, 29.13 and 27.57 ms. Pre-start CPU ranged from 8.69% to 16.83%. The chart below the README heading uses the five-backend comparison exclusively.
 
-Core took 110.85 ms at the CLI median. This misses the 35 ms target. The Linux worker used 5.11 MiB RSS and the Windows service used 7.45 MiB of working set, above the Windows target of 5 MiB. Nine separate starts per mode from an open PowerShell session took 21.40 ms by ID and 26.39 ms by name at the median. This separate check uses a persistent client and is distinct from the SDK row in the chart.
+The median Core start was **27.50 ms**. Seven of nine samples met the 35 ms target. The range was 25.51–46.68 ms. Each command used a fresh Windows process, a warm worker and an existing container ID. The CLI reads short pipe replies into a stack buffer. The service buffers WSL reads so the header and payload can arrive together. A disconnected client does not replay a start.
 
-For a gated comparison, add `-LowLoad` to the benchmark command. All five backends require a mixed installation with the optional legacy tools.
+| Backend | Start | Running IDs | Kill |
+| --- | ---: | ---: | ---: |
+| Hatch Core | 27.50 ms | 17.64 ms | 38.90 ms |
+| Hatch native (containerd) | 65.02 ms | 29.24 ms | 52.69 ms |
+| Hatch + Docker | 152.70 ms | 20.15 ms | 216.51 ms |
+| Docker Desktop | 195.41 ms | 120.54 ms | 149.91 ms |
+| Docker in WSL 2 | 265.68 ms | 169.96 ms | 209.22 ms |
+
+System CPU averaged 19.53% at preflight, 14.66% before the 45 timed starts and 35.35% during the operations. The highest pre-start sample was 19.71%. The idle worker used 5.03 MiB RSS. The Windows service used 7.44 MiB of working set. The latter is above the 5 MiB goal.
+
+A separate persistent PowerShell client measured median Core starts of 11.82 ms by ID and 12.99 ms by name. These nine samples per mode exclude CLI launch and had no per-call CPU gate. The chart's SDK row uses the native containerd backend.
+
+The [preceding high-load comparison](https://github.com/mvriu5/hatch/blob/1392300/docs/benchmarks.json) recorded 110.85 ms for Core at 99.89% active CPU. The different system load prevents attributing the entire difference to code changes.
 
 ### Device filter caching
 
@@ -62,7 +76,7 @@ Run `pwsh -File scripts/measure-core.ps1` separately for the PowerShell command 
 
 The Windows CLI routes a single full container ID through the resident worker for both `hatch native start ID` and `hatch native container start ID`. For a single unambiguous name up to 78 ASCII characters, the worker resolves the Hatch name reservation and verifies the container label before starting the task. Hex-only names, multiple IDs and commands with flags retain the CLI path. The worker can decline an unsupported request before mutation. If the pipe cannot be opened, the CLI can still launch WSL. After sending a request it never retries a start. Check `hatch native ps -a` after an ambiguous failure. Restart the daemon after upgrading both binaries.
 
-On the same Windows machine the median native start dropped from [303.77 ms](https://github.com/mvriu5/hatch/blob/868e900/docs/benchmarks.json) to 211.41 ms in the first nine-round comparison after this change. Both runs include CLI launch. The next revision calls containerd's task service directly for supported detached starts. It reads the stored overlayfs mounts, keeps OCI hooks and updates the explicitly-stopped label. Its Rust logger handles the default JSON file format. TTYs, restart policies, health checks, custom log configurations and shared namespace paths retain the nerdctl implementation. Use the pinned nerdctl build. A different state directory disables the optimization. For very long lines the logger emits bounded chunks around 64 KiB.
+On the same Windows machine the median native start dropped from [303.77 ms](https://github.com/mvriu5/hatch/blob/868e900/docs/benchmarks.json) to 211.41 ms in the first nine-round comparison after this change. Both runs include CLI launch. The next revision calls containerd's task service directly for supported detached starts. It reads the stored overlayfs mounts, keeps OCI hooks and updates the explicitly-stopped label. Its Rust logger handles the default JSON file format. Earlier releases delegated complex starts to nerdctl. The current adapter checks supported OCI configurations before starting. For very long lines the logger emits bounded chunks around 64 KiB.
 
 ### Hatch runtime launcher
 
@@ -76,7 +90,7 @@ The optional `-MeasureLauncher` check requires Node 20+ on Windows and the insta
 
 For new `hatch native create --network none` containers on the tested WSL host, Hatch selects the pinned crun 1.32 binary with cgroupfs. The standard containerd runc-v2 shim launches crun. Hatch keeps the stored OCI security settings. With AppArmor enabled or an explicit runtime override, the original runtime selection remains in effect. The installer leaves the system runtime and Docker configuration untouched.
 
-Hatch replaces the two recognized nerdctl hooks only for eligible isolated containers. The Rust hooks manage name ownership and lifecycle timestamps. A change to network configuration routes hook work back to nerdctl. Existing containers keep their original spec. Compose services, networked containers and automatic restarts are outside this benchmark.
+Hatch upgrades recognized legacy hooks on start. Rust handles name ownership, lifecycle timestamps and CNI execution. The isolated benchmark excludes Compose dependencies, networking and automatic restarts.
 
 Hatch reuses the worker's gRPC connection and skips redundant restart-label writes. For a running isolated task without a restart policy, a full-ID `hatch native kill ID` sends SIGKILL through that same connection. This test measures the return of each CLI command. Other engines may complete their cleanup asynchronously. The compatibility row uses the Ubuntu Docker CLI to terminate the test container.
 
@@ -84,9 +98,9 @@ A single explicit `kill` or `stop` writes exit metadata to the private container
 
 Hatch restores saved exits in the inventory, default `ps` and `inspect`, common JSON output, single-line state fields across multiple inspect targets and single-target wait. The `status=created` and `status=exited` filters account for reaped tasks, including quiet output. Tools reading containerd directly, complex Go template expressions and filters combined with result limits can still reflect the underlying created state. Use `--runtime io.containerd.runc.v2` at creation if you rely on raw task state.
 
-### Latest full-ID comparison
+### Earlier full-ID comparison
 
-The chart uses the completed 21-round run after the task lookup and transport changes. The native median was 81.28 ms, above the 75 ms target. The 95th percentile was 89.16 ms. All four backends were slower than in the prior comparison. The separate name-based optimization below was added afterward. A repeat comparison could not start Docker Desktop, so the chart retains the complete run.
+An earlier 21-round run after the task lookup and transport changes measured 81.28 ms at the native median and 89.16 ms at the 95th percentile. All four backends were slower than in the prior comparison. The separate name-based optimization below was added afterward.
 
 ### Service requests
 
@@ -148,7 +162,7 @@ Local preview results, not performance guarantees. The Linux tests used a runnin
 | Start a stopped native container | 167.46 ms | Median of 9 starts in Ubuntu using nerdctl |
 | Resume a paused local web server | 6.32 ms | Median of 9 loopback HTTP requests measured through the full response |
 
-The Windows service startup target is 50 ms. The current native container start goals are under 50 ms by ID and under 55 ms by name, including Windows CLI launch. The warm resume measurement is a separate operation. The observed Windows process working set was about 7.6 MiB plus about 2.6 MiB resident for the Linux worker. These values exclude WSL, containerd, BuildKit, the applications and their containers.
+The Windows service startup target is 50 ms. The earlier native container start goals were under 50 ms by ID and under 55 ms by name, including Windows CLI launch. The warm resume measurement is a separate operation. The observed Windows process working set was about 7.6 MiB plus about 2.6 MiB resident for the Linux worker. These values exclude WSL, containerd, BuildKit, the applications and their containers.
 
 Run [measure-pipe.ps1](../scripts/measure-pipe.ps1) with the Windows daemon active. Run [measure-native.sh](../scripts/measure-native.sh) with the Linux socket server active and [measure-wake.sh](../scripts/measure-wake.sh) with the test image preloaded. The native smoke test uses a temporary Compose project and local test volumes.
 

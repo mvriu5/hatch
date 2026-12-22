@@ -1,10 +1,16 @@
-param([switch]$LowLoad, [switch]$CompareDesktop, [ValidateRange(3,999)][int]$Rounds=9, [switch]$PublishResults, [switch]$MeasureLauncher)
+param([switch]$LowLoad, [switch]$CompareDesktop, [ValidateRange(3,999)][int]$Rounds=9, [switch]$PublishResults, [switch]$MeasureLauncher, [switch]$CoreOnly)
 $ErrorActionPreference='Stop'
 $exe=Join-Path $PSScriptRoot '..\target\release\hatch.exe'
 $image='nginx:1.31.10-alpine-otel'
 if ($PublishResults -and !$CompareDesktop) { throw 'Include -CompareDesktop to refresh the chart' }
 $targets=@('Ubuntu','Native','Core','Daemon')
 if ($CompareDesktop) { $targets=@('Desktop')+$targets }
+if ($CoreOnly) {
+    if ($CompareDesktop -or $PublishResults -or $MeasureLauncher) {
+        throw 'CoreOnly runs without Docker or containerd and cannot publish the comparison chart.'
+    }
+    $targets=@('Core')
+}
 function Invoke-Backend($target,$params) {
     switch ($target) {
         Desktop {docker.exe --context desktop-linux @params}
@@ -131,6 +137,11 @@ try {
 }
 if ($LowLoad -and $background.Count -ne $rows.Count) { throw 'Missing CPU samples' }
 $rows | Format-Table
+$starts=@($rows | Where-Object Backend -eq Core | Select-Object -ExpandProperty Start_ms | Sort-Object)
+if ($starts.Count -ne $Rounds) { throw 'Incomplete Core measurements' }
+$median=($starts[[int][math]::Floor(($Rounds-1)/2)] + $starts[[int][math]::Floor($Rounds/2)])/2
+$p95=$starts[[int][math]::Ceiling(0.95*$Rounds)-1]
+Write-Host "Hatch Core CLI median $median ms / p95 $p95 ms / under 35 ms at median $($median -lt 35)"
 $rows | Export-Csv -LiteralPath (Join-Path $PSScriptRoot "timings-$([DateTime]::Now.ToString('yyyyMMdd-HHmmss')).csv")
 
 

@@ -388,7 +388,7 @@ pub fn stored_projects(paths: &Paths) -> Result<BTreeSet<String>> {
         .collect())
 }
 
-/// Copy depends_on from `nerdctl compose config`. Explicit settings are kept.
+/// Read depends_on from the local Compose document. Explicit settings are kept.
 pub fn import_dependencies(config: &mut Project, yaml: &str) -> Result<()> {
     let docs = yaml_rust2::YamlLoader::load_from_str(yaml).context("Invalid Compose output")?;
     let Some(services) = docs.first().and_then(|d| d["services"].as_hash()) else {

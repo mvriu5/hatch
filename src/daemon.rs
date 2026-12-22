@@ -42,7 +42,7 @@ struct Session {
     burst: Burst,
     _worker: Child,
     input: tokio::process::ChildStdin,
-    output: tokio::process::ChildStdout,
+    output: tokio::io::BufReader<tokio::process::ChildStdout>,
 }
 impl Session {
     async fn open() -> Result<Self> {
@@ -61,7 +61,9 @@ impl Session {
         let mut instance = Self {
             burst: Burst::default(),
             input: child.stdin.take().unwrap(),
-            output: child.stdout.take().unwrap(),
+            // A small worker reply usually arrives in one read, including the
+            // length prefix. Avoid a second WSL pipe completion per operation.
+            output: tokio::io::BufReader::with_capacity(4096, child.stdout.take().unwrap()),
             _worker: child,
         };
         ensure!(
@@ -232,10 +234,7 @@ pub fn core(args: &[String]) -> Result<bool> {
 }
 
 fn sync_request(cmd: &str) -> Result<Option<Value>> {
-    use std::{
-        io::{Read, Write},
-        os::windows::fs::OpenOptionsExt,
-    };
+    use std::{io::Write, os::windows::fs::OpenOptionsExt};
     // The server enforces a 35s session deadline. No async reactor or WSL
     // process is needed for one bounded request to the local worker.
     let Ok(mut stream) = std::fs::OpenOptions::new()
@@ -248,18 +247,32 @@ fn sync_request(cmd: &str) -> Result<Option<Value>> {
     };
     stream.write_all(format!("{cmd}\n").as_bytes())?;
     // Small replies normally arrive as a single pipe frame.
-    let mut stream = std::io::BufReader::with_capacity(512, stream);
-    let mut header = [0u8; 4];
-    stream.read_exact(&mut header)?;
-    let n = u32::from_le_bytes(header) as usize;
-    ensure!((1..=LIMIT).contains(&n), "Invalid Core response");
-    let mut body = vec![0; n];
-    stream.read_exact(&mut body)?;
-    let reply: Value = serde_json::from_slice(&body)?;
+    let reply = read_reply(stream)?;
     if let Some(message) = reply["error"].as_str() {
         bail!("{message}")
     }
     Ok(Some(reply))
+}
+// Read the header and common short replies into one stack buffer. A stream
+// may split the header at any byte boundary. Never resend an accepted command.
+fn read_reply(mut stream: impl std::io::Read) -> Result<Value> {
+    let mut frame = [0u8; 1024];
+    let count = stream.read(&mut frame)?;
+    if count < 4 {
+        stream.read_exact(&mut frame[count..4])?;
+    }
+    let size = u32::from_le_bytes(frame[..4].try_into()?) as usize;
+    ensure!((1..=LIMIT).contains(&size), "Invalid response length");
+    let buffered = count.saturating_sub(4);
+    ensure!(buffered <= size, "Unexpected trailing response");
+    if size <= frame.len() - 4 {
+        stream.read_exact(&mut frame[4 + buffered..4 + size])?;
+        return Ok(serde_json::from_slice(&frame[4..4 + size])?);
+    }
+    let mut body = vec![0; size];
+    body[..buffered].copy_from_slice(&frame[4..4 + buffered]);
+    stream.read_exact(&mut body[buffered..])?;
+    Ok(serde_json::from_slice(&body)?)
 }
 pub fn try_start(key: &str) -> Result<bool> {
     let by_name = identity::routable_name(key);
@@ -311,6 +324,23 @@ async fn exchange(mut stream: Pipe, cmd: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn split_and_large_replies() {
+        use std::io::Read;
+        for n in [2, 1020, 4096] {
+            let data = json!({"data":"x".repeat(n)});
+            let bytes = serde_json::to_vec(&data).unwrap();
+            let frame = [(bytes.len() as u32).to_le_bytes().as_slice(), &bytes].concat();
+            for k in 0..8 {
+                assert_eq!(
+                    read_reply(Read::chain(&frame[..k], &frame[k..])).unwrap(),
+                    data
+                );
+            }
+            assert!(read_reply(&frame[..frame.len() - 1]).is_err());
+        }
+        assert!(read_reply(&[255u8; 4][..]).is_err());
+    }
     #[test]
     fn bursts_are_bounded() {
         let mut cache = Burst::default();

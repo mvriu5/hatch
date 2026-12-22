@@ -1,6 +1,4 @@
-//! Fast OCI hooks only for isolated, network-less Hatch containers.
-//! Preserve the original nerdctl arguments for hosts that later enable AppArmor
-//! or containers whose network configuration changes.
+//! Upgrade known OCI hooks to the Rust worker, rejecting unknown hook chains.
 use super::*;
 use std::{
     fs::{self, File, OpenOptions},
@@ -10,7 +8,7 @@ use std::{
 
 const BIN: &str = "/opt/hatch/hatch-linux";
 pub const CRUN: &str = "/opt/hatch/crun-1.32";
-const NERD: &str = "/opt/hatch/tools-2.4.4/bin/nerdctl";
+const OLD_HOOK: &str = "/opt/hatch/tools-2.4.4/bin/nerdctl";
 
 fn no_apparmor() -> bool {
     fs::read_to_string("/sys/module/apparmor/parameters/enabled").is_ok_and(|s| s.trim() == "N")
@@ -39,44 +37,18 @@ pub fn candidate(args: &[String]) -> bool {
     false
 }
 
-pub async fn create(args: &[String]) -> Result<()> {
-    supported(args)?;
-    let result = nerd()
-        .args(["--cgroup-manager=cgroupfs", "create", "--runtime", CRUN])
-        .args(&args[1..])
-        .stderr(std::process::Stdio::inherit())
-        .output()?;
-    ensure!(result.status.success(), "Create failed: {}", result.status);
-    let id = std::str::from_utf8(&result.stdout)?.trim();
-    if identity::full_id(id)
-        && let Err(err) = fast::configure(id).await
-    {
-        eprintln!("Hatch could not configure native hooks for {id}: {err:#}");
-    }
-    std::io::stdout().write_all(&result.stdout)?;
-    Ok(())
-}
 pub fn crun_available() -> bool {
     Path::new(CRUN).is_file() && no_apparmor()
 }
-pub fn available(args: &[String]) -> bool {
-    candidate(args) && !args.iter().any(|arg| arg.starts_with("--runtime")) && crun_available()
-}
-
 pub fn replace(spec: &mut Value) -> bool {
-    if spec["annotations"]["nerdctl/networks"] != r#"["none"]"#
-        || !spec["process"]["apparmorProfile"].is_null()
-    {
-        return false;
-    }
     for (stage, event) in [("createRuntime", "createRuntime"), ("poststop", "postStop")] {
         let hooks = &spec["hooks"][stage];
         let hook = &hooks[0];
         if hooks.as_array().is_none_or(|h| h.len() != 1)
-            || hook["path"] != NERD
+            || hook["path"] != OLD_HOOK
             || hook["args"].as_array().is_none_or(|a| {
                 a.len() != 10
-                    || a[0] != NERD
+                    || a[0] != OLD_HOOK
                     || a[7] != "internal"
                     || a[8] != "oci-hook"
                     || a[9] != event
@@ -85,14 +57,13 @@ pub fn replace(spec: &mut Value) -> bool {
             return false;
         }
     }
-    for stage in ["createRuntime", "poststop"] {
-        let hook = &mut spec["hooks"][stage][0];
-        hook["path"] = json!(BIN);
-        let args = hook["args"].as_array_mut().unwrap();
-        args[0] = json!(BIN);
-        args.insert(1, json!("isolated-hook"));
-    }
+    install(spec);
     true
+}
+pub fn install(spec: &mut Value) {
+    for (s, verb) in [("createRuntime", "createRuntime"), ("poststop", "postStop")] {
+        spec["hooks"][s] = json!([{"path":BIN,"args":[BIN,"isolated-hook",verb]}]);
+    }
 }
 
 pub const NAMES: &str = "/var/lib/hatch/nerdctl/1935db59/names/hatch";
@@ -112,25 +83,11 @@ pub fn run(args: &[String]) -> Result<()> {
     let name = state["annotations"]["nerdctl/name"]
         .as_str()
         .unwrap_or_default();
-    if !no_apparmor()
-        || !valid_name(name)
-        || state["annotations"]["nerdctl/networks"] != r#"["none"]"#
-        || fs::read_to_string(dir.join("network-config.json")).is_ok_and(|s| s.trim() != "{}")
-    {
-        let mut child = Command::new(NERD)
-            .args(args)
-            .stdin(std::process::Stdio::piped())
-            .spawn()?;
-        serde_json::to_writer(child.stdin.take().unwrap(), &state)?;
-        ensure!(child.wait()?.success(), "nerdctl hook failed");
-        if args.last().is_some_and(|v| v == "createRuntime") {
-            for name in [exited::FILE, "hatch-isolated"] {
-                if dir.join(name).exists() {
-                    fs::remove_file(dir.join(name))?;
-                }
-            }
-        }
-        return Ok(());
+    ensure!(valid_name(name), "Invalid OCI name");
+    let isolated = state["annotations"]["nerdctl/networks"] == r#"["none"]"#;
+    let release = args.last().is_some_and(|a| a == "postStop");
+    if !isolated {
+        legacy_net::hook(&state, id, release)?;
     }
     let names = Path::new(NAMES);
     let guard = File::open(names)?;
@@ -162,7 +119,9 @@ pub fn run(args: &[String]) -> Result<()> {
             .write_all(id.as_bytes())?;
     }
     drop(guard);
-    fs::write(dir.join("hatch-isolated"), [])?;
+    if isolated {
+        fs::write(dir.join("hatch-isolated"), [])?;
+    }
     let record = dir.join(exited::FILE);
     if record.exists() {
         fs::remove_file(record)?;
