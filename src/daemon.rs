@@ -190,6 +190,21 @@ pub fn core(args: &[String]) -> Result<bool> {
         }
         _ => return Ok(false),
     };
+    let Some(reply) = sync_request(&cmd)? else {
+        return Ok(false);
+    };
+    if cmd == "core-running" {
+        for id in reply["ids"].as_array().context("Expected Core IDs")? {
+            println!("{}", id.as_str().context("Bad Core ID")?)
+        }
+    } else {
+        ensure!(reply["core"] == args[1], "Unexpected Core reply");
+        println!("{}", args[1]);
+    }
+    Ok(true)
+}
+
+fn sync_request(cmd: &str) -> Result<Option<Value>> {
     use std::{
         io::{Read, Write},
         os::windows::fs::OpenOptionsExt,
@@ -202,9 +217,11 @@ pub fn core(args: &[String]) -> Result<bool> {
         .security_qos_flags(0x00100000)
         .open(NAME)
     else {
-        return Ok(false);
+        return Ok(None);
     };
     stream.write_all(format!("{cmd}\n").as_bytes())?;
+    // Small replies normally arrive as a single pipe frame.
+    let mut stream = std::io::BufReader::with_capacity(512, stream);
     let mut header = [0u8; 4];
     stream.read_exact(&mut header)?;
     let n = u32::from_le_bytes(header) as usize;
@@ -215,27 +232,18 @@ pub fn core(args: &[String]) -> Result<bool> {
     if let Some(message) = reply["error"].as_str() {
         bail!("{message}")
     }
-    if cmd == "core-running" {
-        for id in reply["ids"].as_array().context("Expected Core IDs")? {
-            println!("{}", id.as_str().context("Bad Core ID")?)
-        }
-    } else {
-        ensure!(reply["core"] == args[1], "Unexpected Core reply");
-        println!("{}", args[1]);
-    }
-    Ok(true)
+    Ok(Some(reply))
 }
-pub async fn try_start(key: &str) -> Result<bool> {
-    let Ok(stream) = connect() else {
-        return Ok(false);
-    };
+pub fn try_start(key: &str) -> Result<bool> {
     let by_name = identity::routable_name(key);
     let op = if by_name {
         "native-start-name"
     } else {
         "native-start"
     };
-    let reply = exchange(stream, &format!("{op} {key}")).await?;
+    let Some(reply) = sync_request(&format!("{op} {key}"))? else {
+        return Ok(false);
+    };
     if by_name && reply["unsupported"] == true {
         return Ok(false);
     }
@@ -244,11 +252,10 @@ pub async fn try_start(key: &str) -> Result<bool> {
     Ok(true)
 }
 
-pub async fn try_kill(key: &str) -> Result<bool> {
-    let Ok(stream) = connect() else {
+pub fn try_kill(key: &str) -> Result<bool> {
+    let Some(reply) = sync_request(&format!("native-kill {key}"))? else {
         return Ok(false);
     };
-    let reply = exchange(stream, &format!("native-kill {key}")).await?;
     // The worker may explicitly decline before sending a signal.
     if reply["unsupported"] == true {
         return Ok(false);

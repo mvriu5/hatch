@@ -57,7 +57,7 @@ fn inspect(id: &str) -> Result<Value> {
     Ok(
         json!({"Id":id,"Name":m["name"],"Created":m["created"],"State":st,
         "Config":{"Image":m["image"],"Env":spec["process"]["env"],"Cmd":spec["process"]["args"]},
-        "HostConfig":{"NetworkMode":"none","ReadonlyRootfs":true,"CapDrop":["ALL"]},"Mounts":[],"Runtime":"core"}),
+        "HostConfig":{"NetworkMode":m["NetworkMode"].as_str().unwrap_or("none"),"ReadonlyRootfs":true,"CapDrop":["ALL"]},"Mounts":resources::mounts(&m),"Runtime":"core"}),
     )
 }
 // Mount inventory is a snapshot. A container may disappear after ps.
@@ -144,7 +144,7 @@ fn action(args: &[String], mixed: bool) -> Result<bool> {
                     if let Some(id) = id {
                         let dir = Path::new(BASE).join(id);
                         match read(&dir.join("meta")) {
-                            Ok(m) => println!("{}\t[]", m["name"]),
+                            Ok(m) => println!("{}\t{}", m["name"], json!(resources::mounts(&m))),
                             Err(_) if !dir.try_exists()? => continue,
                             Err(e) => return Err(e),
                         }
@@ -168,7 +168,9 @@ fn action(args: &[String], mixed: bool) -> Result<bool> {
                         Some("{{.State.Status}}") => {
                             println!("{}", row["State"]["Status"].as_str().unwrap())
                         }
-                        Some("{{json .Name}}\t{{json .Mounts}}") => println!("{}\t[]", row["Name"]),
+                        Some("{{json .Name}}\t{{json .Mounts}}") => {
+                            println!("{}\t{}", row["Name"], row["Mounts"])
+                        }
                         _ => anyhow::bail!("Unsupported Core inspect format"),
                     }
                 } else {
@@ -236,6 +238,9 @@ fn action(args: &[String], mixed: bool) -> Result<bool> {
     Ok(true)
 }
 pub fn dispatch(args: &[String], sub: &[String]) -> Result<bool> {
+    if resources::inventory(args)? {
+        return Ok(true);
+    }
     if !Path::new(BASE).exists() || dirs(BASE)?.is_empty() {
         return Ok(false);
     }
@@ -283,6 +288,9 @@ pub fn dispatch(args: &[String], sub: &[String]) -> Result<bool> {
 }
 pub fn run(args: &[String]) -> Result<()> {
     match args {
+        [kind, rest @ ..] if matches!(kind.as_str(), "volume" | "network") => {
+            resources::run(kind, rest)?
+        }
         [op, img] if op == "import" => image::import(img, None)?,
         [op, img, path, tag] if op == "load" => image::import(img, Some((path, tag)))?,
         [op, verb, img] if op == "image" && verb == "inspect" => {

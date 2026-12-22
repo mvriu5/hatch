@@ -183,14 +183,15 @@ pub fn create(args: &[String]) -> Result<()> {
     let mut name = None;
     let mut memory = None;
     let mut env = vec![];
+    let mut network = "none";
+    let mut volumes = vec![];
     while it.peek().is_some_and(|a| a.starts_with('-')) {
         let flag = it.next().unwrap();
         match flag.as_str() {
             "--name" => name = it.next(),
-            "--network" | "--net" => ensure!(
-                it.next().is_some_and(|s| s == "none"),
-                "Core requires --network none"
-            ),
+            "--network" | "--net" => network = it.next().context("Expected network")?,
+            "-v" | "--volume" => volumes.push(it.next().context("Expected volume")?.as_str()),
+            option if option.starts_with("--network=") => network = &option[10..],
             "--cap-drop" => ensure!(
                 it.next().is_some_and(|s| s == "ALL"),
                 "Core drops all capabilities"
@@ -199,7 +200,7 @@ pub fn create(args: &[String]) -> Result<()> {
                 it.next().is_some_and(|s| s == "no-new-privileges=true"),
                 "Unsupported security option"
             ),
-            "--read-only" | "--pull=never" | "--network=none" | "--net=none" => {}
+            "--read-only" | "--pull=never" => {}
             "--memory" => {
                 let s = it.next().context("Missing memory limit")?;
                 let n = s.trim_end_matches(['M', 'm']).parse::<u64>()?;
@@ -262,10 +263,11 @@ pub fn create(args: &[String]) -> Result<()> {
             .arg(src.join("rootfs"))
             .arg(stage.0.join("rootfs")),
     )?;
+    let mounts = resources::attach(&stage.0, &mut spec, network, &volumes)?;
     write(&stage.0.join("config.json"), &spec)?;
     write(
         &stage.0.join("meta"),
-        &json!({"id":id,"name":name,"image":image,"created":logger::timestamp()?}),
+        &json!({"id":id,"name":name,"image":image,"NetworkMode":network,"Mounts":mounts,"created":logger::timestamp()?}),
     )?;
     stage.commit(BASE, &id)?;
     println!("{id}");
