@@ -1,16 +1,19 @@
 # Compare two Hatch builds in one interleaved run, so both see the same load.
 # Each build needs its Windows CLI and a Linux worker path inside Ubuntu. Both
 # daemons use private pipes. Installed binaries and a running daemon stay as they are.
+# Builds without HATCH_PIPE and HATCH_LINUX would talk to the installed service.
+# Compile such a build with a private pipe name and worker path, then pass -OldPipe.
 param(
     [Parameter(Mandatory)][string]$OldExe, [Parameter(Mandatory)][string]$OldWorker,
     [Parameter(Mandatory)][string]$NewExe, [Parameter(Mandatory)][string]$NewWorker,
+    [string]$OldPipe='',
     [ValidateRange(3,99)][int]$Rounds=15
 )
 $ErrorActionPreference='Stop'
 $image='nginx:1.31.10-alpine-otel'
 $tag=[guid]::NewGuid().ToString('N').Substring(0,8)
 $builds=[ordered]@{
-    Before=@{exe=$OldExe;worker=$OldWorker;pipe="hatch-compare-old-$tag"}
+    Before=@{exe=$OldExe;worker=$OldWorker;pipe=$(if ($OldPipe) {$OldPipe} else {"hatch-compare-old-$tag"})}
     After=@{exe=$NewExe;worker=$NewWorker;pipe="hatch-compare-new-$tag"}
 }
 function Invoke-Hatch($Build,[string[]]$Params) {
@@ -26,7 +29,13 @@ try {
         $env:HATCH_LINUX=$b.worker
         $env:HATCH_PIPE=$b.pipe
         $b.daemon=Start-Process -FilePath $b.exe -ArgumentList daemon -WindowStyle Hidden -PassThru
-        $b.id=Invoke-Hatch $b @('native','create','--name',"hatch-test-cmp-$tag-$($b.pipe.Split('-')[2])",'--network','none','--pull=never','--read-only','--cap-drop','ALL','--security-opt','no-new-privileges=true',$image,'sleep','180')
+        $limit=(Get-Date).AddSeconds(40)
+        # Never continue on the pipe of another daemon.
+        while ([IO.Directory]::GetFiles('\\.\pipe\') -notcontains "\\.\pipe\$($b.pipe)") {
+            if ($b.daemon.HasExited -or (Get-Date) -gt $limit) { throw "$($b.exe) did not open the private pipe $($b.pipe)" }
+            Start-Sleep -Milliseconds 100
+        }
+        $b.id=Invoke-Hatch $b @('native','create','--name',"hatch-test-cmp-$tag-$([array]::IndexOf(@($builds.Values),$b))",'--network','none','--pull=never','--read-only','--cap-drop','ALL','--security-opt','no-new-privileges=true',$image,'sleep','180')
         if ($b.id -notmatch '^[0-9a-f]{64}$') { throw 'Invalid ID' }
     }
     Start-Sleep -Seconds 2
@@ -48,7 +57,8 @@ try {
 } finally {
     foreach ($b in $builds.Values) {
         if ($b.id) { $null=Invoke-Hatch $b @('native','rm','-f',$b.id) }
-        if ($b.daemon) { $null=Invoke-Hatch $b @('client','shutdown') }
+        # Only the process started above. A shutdown request could reach another daemon.
+        if ($b.daemon -and !$b.daemon.HasExited) { Stop-Process -Id $b.daemon.Id }
     }
     Remove-Item Env:HATCH_LINUX,Env:HATCH_PIPE -ErrorAction SilentlyContinue
 }

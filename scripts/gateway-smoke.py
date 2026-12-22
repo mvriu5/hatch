@@ -278,6 +278,10 @@ def main():
     expect([json.loads(c[2])["error"] for c in codes], ["wake_failed", "wake_failed", "wake_backoff"], "failure codes")
     assert "retry-after" in codes[2][1]
     expect(http(web, "/")[0], 200, "other services keep working")
+    # The short limit is only for the failing service.
+    stored["sleep"]["wake_timeout_seconds"] = 20
+    json.dump(stored, open(work + "/hatch.json", "w"))
+    hatch("sleep", "enable", KEY)
     step("a failing service returns 503 and backs off")
 
     # Leave without waiting for the answer, then crash the gateway.

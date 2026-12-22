@@ -20,7 +20,7 @@ def option(name, default):
 
 
 ROUNDS = option("--rounds", 7)
-SECONDS = option("--seconds", 15)
+SECONDS = option("--seconds", 6)
 BIN = os.path.abspath(args[0]) if args else "/opt/hatch/hatch-linux"
 KEY = "hatch-test-" + uuid.uuid4().hex[:8]
 work = tempfile.mkdtemp(prefix=KEY)
@@ -94,8 +94,14 @@ def rss(pid):
 
 
 def cpu(pid):
-    f = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
-    return (int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK")
+    """CPU milliseconds of all threads, with nanosecond resolution."""
+    total = 0
+    for thread in os.listdir(f"/proc/{pid}/task"):
+        try:
+            total += int(open(f"/proc/{pid}/task/{thread}/schedstat").read().split()[0])
+        except OSError:
+            pass
+    return total / 1e6
 
 
 def shim(cid):
@@ -202,19 +208,22 @@ def overhead(result):
     result["overhead"] = []
     for count in (1, 10, 25):
         hatch("compose", "-p", KEY, "up", "-d", "--pull", "never", *[f"s{i}" for i in range(count)])
-        # Both variants run at the same time and see the same host load.
-        pair = {"off": gateway(f"off{count}", "--no-insights"), "on": gateway(f"on{count}")}
         time.sleep(3)
-        begin = {k: cpu(p.pid) for k, p in pair.items()}
-        base, clock = cpu(daemon), time.time()
-        time.sleep(SECONDS)
-        span = time.time() - clock
-        for k, p in pair.items():
-            result["overhead"].append({"containers": count, "insights": k, "rss_mib": round(rss(p.pid) / 1024, 1),
-                                       "cpu_percent_of_one_core": round((cpu(p.pid) - begin[k]) / span * 100, 3)})
-        result["overhead"].append({"containers": count, "containerd_cpu_percent_shared": round((cpu(daemon) - base) / span * 100, 3)})
-        for p in list(pair.values()):
-            stop(p)
+        # One sample per second instead of one in ten makes the cost measurable.
+        for variant, options in (("no gateway", None), ("off", ["--no-insights"]), ("on", ["--insights-interval", "1"])):
+            p = gateway(f"{variant}{count}", *options) if options else None
+            time.sleep(2)
+            # Threads that exit would lower the sum, so only the difference of long-lived ones counts.
+            begin, base, clock = cpu(p.pid) if p else 0, cpu(daemon), time.time()
+            time.sleep(SECONDS)
+            span = time.time() - clock
+            result["overhead"].append({
+                "containers": count, "insights": variant,
+                "gateway_cpu_ms_per_s": round((cpu(p.pid) - begin) / span, 3) if p else 0,
+                "containerd_cpu_ms_per_s": round((cpu(daemon) - base) / span, 3),
+                "gateway_rss_mib": round(rss(p.pid) / 1024, 1) if p else 0, "load": os.getloadavg()[0]})
+            if p:
+                stop(p)
 
 
 def main():
