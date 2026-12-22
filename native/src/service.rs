@@ -31,6 +31,7 @@ struct State {
     inventory: Mutex<Cache>,
     native: Mutex<Cache>,
     task_cache: Mutex<Cache>,
+    core_stamp: Mutex<Option<std::time::SystemTime>>,
     revision: Arc<AtomicU64>,
     hits: AtomicU64,
     requests: AtomicU64,
@@ -135,12 +136,21 @@ impl State {
             }
         }
     }
+    async fn generation(&self) -> u64 {
+        let stamp = core::stamp();
+        let mut last = self.core_stamp.lock().await;
+        if *last != stamp {
+            *last = stamp;
+            self.revision.fetch_add(1, Ordering::Release);
+        }
+        self.revision.load(Ordering::Acquire)
+    }
     async fn snapshot(&self, cmd: &str) -> Result<Arc<Vec<u8>>> {
         if cmd != "tasks" {
             return self.inventory(cmd == "native").await;
         }
         let mut cache = self.task_cache.lock().await;
-        let generation = self.revision.load(Ordering::Acquire);
+        let generation = self.generation().await;
         if let Some((time, g, value)) = &cache.entry
             && *g == generation
             && time.elapsed() < Duration::from_millis(100)
@@ -148,7 +158,11 @@ impl State {
             self.hits.fetch_add(1, Ordering::Relaxed);
             return Ok(value.clone());
         }
-        let data = json!({"tasks":self.tasks("hatch").await?});
+        let mut tasks = core::tasks()?;
+        if Path::new(CTR).exists() {
+            tasks.extend(self.tasks("hatch").await?);
+        }
+        let data = json!({"tasks":tasks});
         let mut bytes = Vec::new();
         wire::reply(&mut bytes, &data, LIMIT).await?;
         let frame = Arc::new(bytes);
@@ -161,7 +175,7 @@ impl State {
         } else {
             self.inventory.lock().await
         };
-        let generation = self.revision.load(Ordering::Acquire);
+        let generation = self.generation().await;
         if let Some((time, g, value)) = &cache.entry
             && *g == generation
             && time.elapsed() < Duration::from_secs(2)
@@ -170,16 +184,21 @@ impl State {
             return Ok(value.clone());
         }
         let data = if native {
-            let result = tokio::process::Command::from(nerd())
+            let mut items = core::rows()?;
+            if Path::new(CTR).exists() {
+                let result = tokio::process::Command::from(nerd())
                 .args(["ps", "-a", "--no-trunc", "--format", r#"{{json .}}	{{json (.Label "com.docker.compose.project")}}	{{json (.Label "com.docker.compose.project.working_dir")}}	{{json (.Label "com.docker.compose.service")}}"#])
                 .kill_on_drop(true)
                 .output()
                 .await?;
-            ensure!(result.status.success(), "nerdctl ps failed");
-            let items = String::from_utf8(result.stdout)?
-                .lines()
-                .map(native_row)
-                .collect::<Result<Vec<_>>>()?;
+                ensure!(result.status.success(), "nerdctl ps failed");
+                items.extend(
+                    String::from_utf8(result.stdout)?
+                        .lines()
+                        .map(native_row)
+                        .collect::<Result<Vec<_>>>()?,
+                );
+            }
             json!({"version":1,"source":"Hatch","items":items})
         } else {
             let rows = self.docker("GET", "/containers/json?all=1").await?;
@@ -208,7 +227,41 @@ impl State {
     }
     async fn once(&self, cmd: &str) -> Result<Value> {
         self.requests.fetch_add(1, Ordering::Relaxed);
+        if let Some((verb, key)) = cmd.split_once(' ')
+            && matches!(
+                verb,
+                "core-start"
+                    | "core-stop"
+                    | "core-kill"
+                    | "native-start"
+                    | "native-start-name"
+                    | "native-kill"
+            )
+        {
+            if let Some(id) = core::resolve(key)? {
+                let op = match verb {
+                    "core-kill" | "native-kill" => "kill",
+                    "core-stop" => "stop",
+                    _ => "start",
+                };
+                let target = id.clone();
+                let revision = self.revision.clone();
+                tokio::task::spawn_blocking(move || {
+                    let outcome = core::mutate(op, &target);
+                    revision.fetch_add(1, Ordering::Release);
+                    outcome
+                })
+                .await??;
+                return Ok(
+                    json!({"core":key,"id":id,"direct":true, (if op=="kill"{"killed"}else if op=="stop"{"stopped"}else{"started"}):key}),
+                );
+            }
+            ensure!(!verb.starts_with("core-"), "Unknown Core container");
+        }
         match cmd {
+            "core-running" => Ok(
+                json!({"ids":core::tasks()?.iter().filter(|v|v["status"]==2).map(|v|v["id"].clone()).collect::<Vec<_>>()}),
+            ),
             "ping" => Ok(json!({"version":1,"ready":true})),
 
             "running" => Ok(
@@ -216,7 +269,7 @@ impl State {
             ),
 
             "metrics" => Ok(
-                json!({"requests":self.requests.load(Ordering::Relaxed),"hits":self.hits.load(Ordering::Relaxed),"revision":self.revision.load(Ordering::Relaxed)}),
+                json!({"linuxPid":std::process::id(),"requests":self.requests.load(Ordering::Relaxed),"hits":self.hits.load(Ordering::Relaxed),"revision":self.revision.load(Ordering::Relaxed)}),
             ),
             _ if cmd.starts_with("native-kill ") => {
                 let key = &cmd["native-kill ".len()..];

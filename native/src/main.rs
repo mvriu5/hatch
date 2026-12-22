@@ -7,6 +7,7 @@ mod grpc;
 #[path = "../../src/identity.rs"]
 mod identity;
 use identity::id;
+mod core;
 mod dev;
 mod endpoints;
 mod exited;
@@ -159,6 +160,11 @@ fn doctor() -> Result<()> {
     check(nerd().arg("version"))
 }
 fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("core-monitor") {
+        let a = std::env::args().collect::<Vec<_>>();
+        ensure!(a.len() == 4, "Invalid monitor request");
+        return core::monitor(&a[2], &a[3]);
+    }
     if std::env::args_os().next().as_deref() == Some(std::ffi::OsStr::new(shim::PATH)) {
         return shim::run(&std::env::args().skip(1).collect::<Vec<_>>());
     }
@@ -179,6 +185,12 @@ async fn cli() -> Result<()> {
     } else {
         &args[..]
     };
+    if op == "core" {
+        return core::run(&args[1..]);
+    }
+    if core::dispatch(&args, sub)? {
+        return Ok(());
+    }
     if let Some(verb) = sub.first().map(String::as_str) {
         if matches!(verb, "kill" | "stop")
             && sub.len() == 2

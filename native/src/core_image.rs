@@ -1,0 +1,286 @@
+//! One-time conversion of a trusted local image. The runtime never opens
+//! containerd storage and only reads Hatch-owned copies.
+use super::*;
+use std::process::Stdio;
+
+fn output(cmd: &mut Command) -> Result<String> {
+    let out = cmd.output()?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(String::from_utf8(out.stdout)?)
+}
+pub fn find(image: &str) -> Result<PathBuf> {
+    for dir in dirs(IMAGES)? {
+        if read(&dir.join("image"))?["ref"] == image {
+            return Ok(dir);
+        }
+    }
+    anyhow::bail!("Image not imported. Run hatch core import IMAGE")
+}
+fn digest(d: &Value) -> Result<&str> {
+    d["digest"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("sha256:"))
+        .filter(|s| identity::full_id(s))
+        .context("Expected SHA-256 descriptor")
+}
+fn blob(dir: &Path, d: &Value) -> Result<Value> {
+    let hash = digest(d)?;
+    let file = dir.join("blobs/sha256").join(hash);
+    ensure!(
+        fs::metadata(&file)?.len() <= 16 * 1024 * 1024,
+        "Oversized metadata"
+    );
+    let sum = output(Command::new("/usr/bin/sha256sum").arg(&file))?;
+    ensure!(
+        sum.split_whitespace().next() == Some(hash),
+        "Blob digest mismatch"
+    );
+    read(&file)
+}
+fn select<'a>(index: &'a Value, tag: Option<&str>) -> Result<&'a Value> {
+    let mut items = index["manifests"]
+        .as_array()
+        .context("Missing OCI manifests")?
+        .iter()
+        .filter(|v| {
+            if let Some(t) = tag {
+                v["annotations"]["org.opencontainers.image.ref.name"] == t
+            } else {
+                v["platform"]["os"] == "linux" && v["platform"]["architecture"] == "amd64"
+            }
+        });
+    let d = items
+        .next()
+        .context("Missing OCI tag or Linux amd64 manifest")?;
+    ensure!(items.next().is_none(), "Ambiguous OCI selection");
+    Ok(d)
+}
+pub fn import(image: &str, layout: Option<(&str, &str)>) -> Result<()> {
+    ensure!(isolated::crun_available(), "Unsupported host for Core");
+    ensure!(
+        !image.is_empty() && !image.starts_with('-') && !image.contains(char::is_whitespace),
+        "Invalid local image name"
+    );
+    let tool = if Path::new("/usr/bin/umoci").is_file() {
+        "/usr/bin/umoci"
+    } else {
+        "/opt/hatch/umoci"
+    };
+    ensure!(
+        Path::new(tool).is_file(),
+        "Install umoci or run scripts/install-core.sh"
+    );
+    let _lock = catalog()?;
+    for dir in dirs(IMAGES)? {
+        ensure!(
+            read(&dir.join("image"))?["ref"] != image,
+            "Already imported. Use a fresh tag"
+        );
+    }
+    let temp = Stage::new(ROOT)?;
+    let (source, tag) = if let Some((path, tag)) = layout {
+        (fs::canonicalize(path)?, tag)
+    } else {
+        let dest = temp.0.join("archive");
+        fs::create_dir(&dest)?;
+        let mut save = nerd()
+            .args(["save", "--platform", "linux/amd64", "-q", image])
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let unpack = Command::new("/usr/bin/tar")
+            .args(["-xf", "-", "--no-same-owner", "--no-same-permissions"])
+            .current_dir(&dest)
+            .stdin(save.stdout.take().unwrap())
+            .status();
+        ensure!(
+            save.wait()?.success() && unpack?.success(),
+            "Local image export failed"
+        );
+        (dest, image.rsplit(':').next().context("Specify a tag")?)
+    };
+    let index = read(&source.join("index.json"))?;
+    let root = select(&index, Some(tag))?;
+    let mut desc = root.clone();
+    let mut manifest = blob(&source, &desc)?;
+    if manifest.get("manifests").is_some() {
+        desc = select(&manifest, None)?.clone();
+        manifest = blob(&source, &desc)?;
+    }
+    let conf = blob(&source, &manifest["config"])?;
+    ensure!(
+        conf["architecture"] == "amd64" && conf["os"] == "linux",
+        "Linux amd64 required"
+    );
+    let cfg = &conf["config"];
+    ensure!(
+        cfg["Volumes"].is_null() && cfg["Healthcheck"].is_null(),
+        "Volumes and health checks require the compatibility runtime"
+    );
+    let selected = temp.0.join("selected");
+    fs::create_dir(&selected)?;
+    std::os::unix::fs::symlink(source.join("blobs"), selected.join("blobs"))?;
+    desc["annotations"] = json!({"org.opencontainers.image.ref.name":"core"});
+    write(
+        &selected.join("oci-layout"),
+        &json!({"imageLayoutVersion":"1.0.0"}),
+    )?;
+    write(
+        &selected.join("index.json"),
+        &json!({"schemaVersion":2,"manifests":[desc]}),
+    )?;
+    check(Command::new(tool).current_dir(&temp.0).args([
+        "unpack",
+        "--image",
+        "selected:core",
+        "bundle",
+    ]))?;
+    let p = &read(&temp.0.join("bundle/config.json"))?["process"];
+    let mut spec: Value = serde_json::from_str(include_str!("core_spec.json"))?;
+    spec["process"] = json!({"args":p["args"],"env":p["env"],"user":p["user"],"cwd":p["cwd"],"capabilities":{},"noNewPrivileges":true});
+    validate(&spec)?;
+    let info = json!([{"Id":manifest["config"]["digest"],"RepoDigests":[format!("{image}@sha256:{}",digest(root)?)],"Os":"linux","Architecture":"amd64","Config":cfg}]);
+    let stage = Stage::new(IMAGES)?;
+    fs::rename(temp.0.join("bundle/rootfs"), stage.0.join("rootfs"))?;
+    write(&stage.0.join("spec"), &spec)?;
+    write(&stage.0.join("image"), &json!({"ref":image,"info":info}))?;
+    stage.commit(IMAGES, &random_id()?)?;
+    println!("{image}");
+    Ok(())
+}
+pub fn validate(spec: &Value) -> Result<()> {
+    let ns = spec["linux"]["namespaces"]
+        .as_array()
+        .context("Missing namespaces")?;
+    ensure!(
+        ns.iter().all(|n| n["path"].is_null())
+            && ["pid", "ipc", "uts", "mount", "network", "cgroup"]
+                .iter()
+                .all(|kind| ns.iter().any(|n| n["type"] == *kind)),
+        "Private namespaces required"
+    );
+    ensure!(
+        spec["root"]["path"] == "rootfs"
+            && spec["root"]["readonly"] == true
+            && spec["linux"]["seccomp"]["defaultAction"] == "SCMP_ACT_ERRNO"
+            && spec["process"]["noNewPrivileges"] == true
+            && spec["process"]["capabilities"]
+                .as_object()
+                .is_some_and(|caps| caps
+                    .values()
+                    .all(|set| set.as_array().is_some_and(Vec::is_empty)))
+            && spec["hooks"].is_null(),
+        "Expected a restricted, read-only OCI configuration"
+    );
+    Ok(())
+}
+pub fn create(args: &[String]) -> Result<()> {
+    let _lock = catalog()?;
+    let mut it = args.iter().peekable();
+    let mut name = None;
+    let mut memory = None;
+    let mut env = vec![];
+    while it.peek().is_some_and(|a| a.starts_with('-')) {
+        let flag = it.next().unwrap();
+        match flag.as_str() {
+            "--name" => name = it.next(),
+            "--network" | "--net" => ensure!(
+                it.next().is_some_and(|s| s == "none"),
+                "Core requires --network none"
+            ),
+            "--cap-drop" => ensure!(
+                it.next().is_some_and(|s| s == "ALL"),
+                "Core drops all capabilities"
+            ),
+            "--security-opt" => ensure!(
+                it.next().is_some_and(|s| s == "no-new-privileges=true"),
+                "Unsupported security option"
+            ),
+            "--read-only" | "--pull=never" | "--network=none" | "--net=none" => {}
+            "--memory" => {
+                let s = it.next().context("Missing memory limit")?;
+                let n = s.trim_end_matches(['M', 'm']).parse::<u64>()?;
+                ensure!(
+                    s.len() == n.to_string().len() + 1 && (4..=1048576).contains(&n),
+                    "Use a MiB limit such as 64m"
+                );
+                memory = Some(n * 1048576);
+            }
+            "-e" | "--env" => {
+                let pair = it.next().context("Expected KEY=value")?;
+                ensure!(
+                    pair.split_once('=').is_some_and(|(k, _)| !k.is_empty()),
+                    "Expected KEY=value"
+                );
+                env.push(pair);
+            }
+            _ => anyhow::bail!("Option {flag} requires the compatibility runtime"),
+        }
+    }
+    let image = it.next().context("Expected imported image")?;
+    let src = find(image)?;
+    let id = random_id()?;
+    let default_name = format!("core-{}", &id[..12]);
+    let name = name.unwrap_or(&default_name);
+    ensure!(
+        identity::routable_name(name) && name.starts_with("core-"),
+        "Use a name starting with core-"
+    );
+    ensure!(
+        resolve(name)?.is_none() && !Path::new(isolated::NAMES).join(name).exists(),
+        "Name in use"
+    );
+    let mut spec = read(&src.join("spec"))?;
+    validate(&spec)?;
+    let metadata = read(&src.join("image"))?;
+    let config = &metadata["info"][0]["Config"];
+    if it.peek().is_some() {
+        let mut args = config["Entrypoint"].as_array().cloned().unwrap_or_default();
+        args.extend(it.map(|a| json!(a)));
+        spec["process"]["args"] = json!(args);
+    }
+    for pair in env {
+        let prefix = pair.split_once('=').unwrap().0.to_owned() + "=";
+        let vars = spec["process"]["env"]
+            .as_array_mut()
+            .context("Missing environment")?;
+        vars.retain(|v| !v.as_str().is_some_and(|v| v.starts_with(&prefix)));
+        vars.push(json!(pair));
+    }
+    if let Some(limit) = memory {
+        spec["linux"]["resources"]["memory"]["limit"] = json!(limit);
+    }
+    spec["hostname"] = json!(&id[..12]);
+    spec["linux"]["cgroupsPath"] = json!(format!("/hatch-core/{id}"));
+    let stage = Stage::new(BASE)?;
+    check(
+        Command::new("/usr/bin/cp")
+            .args(["-a", "--reflink=auto"])
+            .arg(src.join("rootfs"))
+            .arg(stage.0.join("rootfs")),
+    )?;
+    write(&stage.0.join("config.json"), &spec)?;
+    write(
+        &stage.0.join("meta"),
+        &json!({"id":id,"name":name,"image":image,"created":logger::timestamp()?}),
+    )?;
+    stage.commit(BASE, &id)?;
+    println!("{id}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn choose_platform() {
+        let mut index = json!({"manifests":[{"platform":{"os":"linux","architecture":"arm64"}},{"platform":{"os":"linux","architecture":"amd64"}}]});
+        assert_eq!(select(&index, None).unwrap(), &index["manifests"][1]);
+        index["manifests"][0]["platform"]["architecture"] = json!("amd64");
+        assert!(select(&index, None).is_err());
+        assert!(digest(&json!({"digest":"sha256:../bad"})).is_err());
+    }
+}

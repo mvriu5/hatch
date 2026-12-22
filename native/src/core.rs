@@ -1,0 +1,377 @@
+//! Rust-owned lifecycle for isolated, read-only OCI workloads.
+use super::*;
+use std::{
+    fs::{self, File, OpenOptions},
+    io::Read,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::PathBuf,
+    process::Stdio,
+    time::{Duration, Instant},
+};
+#[path = "core_cli.rs"]
+mod cli;
+#[path = "core_image.rs"]
+mod image;
+pub use cli::{dispatch, run};
+const ROOT: &str = "/var/lib/hatch/core";
+const BASE: &str = "/var/lib/hatch/core/containers";
+const IMAGES: &str = "/var/lib/hatch/core/images";
+const LIVE: &str = "/run/hatch-core";
+pub fn stamp() -> Option<std::time::SystemTime> {
+    fs::metadata(BASE).ok()?.modified().ok()
+}
+fn mkdir(path: &Path) -> Result<()> {
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(path)?;
+    Ok(())
+}
+fn catalog() -> Result<File> {
+    for path in [ROOT, BASE, IMAGES] {
+        mkdir(Path::new(path))?;
+    }
+    let f = File::open(ROOT)?;
+    f.lock()?;
+    Ok(f)
+}
+fn dirs(base: &str) -> Result<Vec<PathBuf>> {
+    if !Path::new(base).try_exists()? {
+        return Ok(vec![]);
+    }
+    let mut dirs = vec![];
+    for item in fs::read_dir(base)? {
+        let item = item?;
+        if item.file_type()?.is_dir() && item.file_name().to_str().is_some_and(identity::full_id) {
+            dirs.push(item.path());
+        }
+    }
+    Ok(dirs)
+}
+fn random_id() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+struct Stage(PathBuf);
+impl Stage {
+    fn new(base: &str) -> Result<Self> {
+        let path = Path::new(base).join(format!(".tmp-{}", random_id()?));
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(Self(path))
+    }
+    fn commit(&self, base: &str, id: &str) -> Result<()> {
+        fs::rename(&self.0, Path::new(base).join(id))?;
+        Ok(())
+    }
+}
+impl Drop for Stage {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+fn read(file: &Path) -> Result<Value> {
+    Ok(serde_json::from_slice(&fs::read(file)?)?)
+}
+fn write(file: &Path, data: &Value) -> Result<()> {
+    let tmp = file.with_extension(format!("{}.tmp", std::process::id()));
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    serde_json::to_writer(&mut f, data)?;
+    fs::rename(tmp, file)?;
+    if file.file_name().is_some_and(|n| n == "state") {
+        File::open(BASE)?.set_modified(std::time::SystemTime::now())?;
+    }
+    Ok(())
+}
+pub fn resolve(key: &str) -> Result<Option<String>> {
+    if identity::full_id(key) {
+        return Ok(Path::new(BASE).join(key).is_dir().then(|| key.to_owned()));
+    }
+    if !key.starts_with("core-") || !identity::routable_name(key) {
+        return Ok(None);
+    }
+    for dir in dirs(BASE)? {
+        let meta = read(&dir.join("meta"))?;
+        if meta["name"] == key {
+            return Ok(Some(
+                dir.file_name().unwrap().to_string_lossy().into_owned(),
+            ));
+        }
+    }
+    Ok(None)
+}
+fn crun() -> Command {
+    let mut cmd = Command::new(isolated::CRUN);
+    cmd.args(["--root", LIVE, "--cgroup-manager=cgroupfs"]);
+    cmd
+}
+fn runstate(id: &str) -> Result<Value> {
+    if !Path::new(LIVE).join(id).is_dir() {
+        return Ok(Value::Null);
+    }
+    let out = crun().args(["state", id]).output()?;
+    if !out.status.success() && !Path::new(LIVE).join(id).exists() {
+        return Ok(Value::Null);
+    }
+    ensure!(
+        out.status.success(),
+        "crun state: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(serde_json::from_slice(&out.stdout)?)
+}
+fn state(dir: &Path) -> Result<Value> {
+    let path = dir.join("state");
+    if !path.try_exists()? {
+        return Ok(json!({"Status":"created","Running":false,"Pid":0,"ExitCode":0}));
+    }
+    let mut st = read(&path)?;
+    if st["Running"] == true {
+        let pid = st["Pid"].as_u64().context("Missing PID")?;
+        let id = dir.file_name().unwrap().to_string_lossy();
+        if !fs::read_to_string(format!("/proc/{pid}/cgroup"))
+            .is_ok_and(|s| s.lines().any(|l| l.ends_with(&format!("/hatch-core/{id}"))))
+        {
+            let runtime = runstate(&id)?;
+            if !matches!(runtime["status"].as_str(), Some("running" | "paused")) {
+                st = read(&path)?;
+                if st["Running"] == true {
+                    st["Running"] = json!(false);
+                    st["Status"] = json!("exited");
+                    st["Pid"] = json!(0);
+                    st["ExitCode"] = Value::Null;
+                }
+            }
+        }
+    }
+    Ok(st)
+}
+fn lock(dir: &Path) -> Result<File> {
+    let f = File::open(dir)?;
+    f.try_lock()
+        .context("Another Core operation is in progress")?;
+    Ok(f)
+}
+fn sleep() {
+    std::thread::sleep(Duration::from_millis(1));
+}
+
+pub fn monitor(id: &str, token: &str) -> Result<()> {
+    ensure!(
+        identity::full_id(id) && identity::full_id(token),
+        "Invalid Core identity"
+    );
+    let dir = Path::new(BASE).join(id);
+    let start = read(&dir.join("state"))?;
+    ensure!(
+        start["Token"] == token && start["Status"] == "starting",
+        "Invalid start generation"
+    );
+    let pidfile = Path::new(LIVE).join(format!("{id}.pid"));
+    let result = crun()
+        .current_dir(&dir)
+        .args(["run", "--pid-file"])
+        .arg(&pidfile)
+        .arg(id)
+        .status();
+    let code = result.as_ref().ok().and_then(|v| v.code()).unwrap_or(125);
+    if !pidfile.exists() {
+        fs::write(dir.join("failed"), token)?;
+    }
+    let _guard = File::open(dir.join("monitor.lock"))?;
+    _guard.lock()?;
+    if read(&dir.join("state"))?["Token"] == token {
+        write(
+            &dir.join("state"),
+            &json!({"Status":"exited","Running":false,"Pid":0,"ExitCode":code,"StartedAt":start["StartedAt"],"FinishedAt":logger::timestamp()?,"Token":token}),
+        )?;
+    }
+    result?;
+    Ok(())
+}
+fn start(id: &str, dir: &Path) -> Result<()> {
+    ensure!(
+        isolated::crun_available(),
+        "Core requires the pinned crun runtime on a supported host"
+    );
+    mkdir(Path::new(LIVE))?;
+    let prev = state(dir)?;
+    ensure!(prev["Running"] != true, "Already running");
+    let old = runstate(id)?;
+    if !old.is_null() {
+        ensure!(old["status"] == "stopped", "Task still active");
+        check(crun().args(["delete", id]))?;
+    }
+    let token = random_id()?;
+    let time = logger::timestamp()?;
+    let log = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(dir.join("output"))?;
+    let pidfile = Path::new(LIVE).join(format!("{id}.pid"));
+    let failed = dir.join("failed");
+    if failed.exists() {
+        fs::remove_file(&failed)?;
+    }
+    if pidfile.exists() {
+        fs::remove_file(&pidfile)?;
+    }
+    let guard = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(dir.join("monitor.lock"))?;
+    guard.lock()?;
+    write(
+        &dir.join("state"),
+        &json!({"Status":"starting","Running":false,"Pid":0,"StartedAt":time,"Token":token}),
+    )?;
+    // Keep the worker's exact binary even after an atomic upgrade replaces its path.
+    let mut child = Command::new("/proc/self/exe")
+        .args(["core-monitor", id, &token])
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        .process_group(0)
+        .spawn()?;
+    let begin = Instant::now();
+    while !pidfile.exists() && begin.elapsed() < Duration::from_secs(5) {
+        if failed.exists() || child.try_wait()?.is_some() {
+            break;
+        }
+        sleep()
+    }
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    ensure!(
+        pidfile.exists(),
+        "Core launch failed. See hatch core logs {id}"
+    );
+    let pid = fs::read_to_string(&pidfile)?.trim().parse::<u32>()?;
+    ensure!(pid > 1, "Missing init process");
+    write(
+        &dir.join("state"),
+        &json!({"Status":"running","Running":true,"Pid":pid,"StartedAt":time,"Token":token,"ExitCode":0}),
+    )?;
+    Ok(())
+}
+fn stop(id: &str, dir: &Path, kill: bool) -> Result<()> {
+    let st = state(dir)?;
+    ensure!(st["Running"] == true, "Not running");
+    check(crun().args(["kill", id, if kill { "KILL" } else { "TERM" }]))?;
+    let begin = Instant::now();
+    let mut forced = kill;
+    while read(&dir.join("state"))?["Running"] == true {
+        if !forced && begin.elapsed() > Duration::from_secs(10) {
+            check(crun().args(["kill", id, "KILL"]))?;
+            forced = true;
+        }
+        ensure!(
+            begin.elapsed() < Duration::from_secs(14),
+            "Exit not confirmed"
+        );
+        sleep();
+    }
+    Ok(())
+}
+pub fn mutate(op: &str, id: &str) -> Result<()> {
+    ensure!(identity::full_id(id), "Invalid Core id");
+    let dir = Path::new(BASE).join(id);
+    let _lock = lock(&dir)?;
+    match op {
+        "start" => start(id, &dir)?,
+        "stop" | "kill" => stop(id, &dir, op == "kill")?,
+        "restart" => {
+            if state(&dir)?["Running"] == true {
+                stop(id, &dir, false)?;
+            }
+            start(id, &dir)?;
+        }
+        "pause" | "unpause" => {
+            let mut st = state(&dir)?;
+            ensure!(st["Running"] == true, "Not running");
+            let pause = op == "pause";
+            let guard = File::open(dir.join("monitor.lock"))?;
+            guard.lock()?;
+            check(crun().args([if pause { "pause" } else { "resume" }, id]))?;
+            st["Status"] = json!(if pause { "paused" } else { "running" });
+            st["Paused"] = json!(pause);
+            write(&dir.join("state"), &st)?;
+        }
+        "rm" | "force-rm" => {
+            if op == "force-rm" && state(&dir)?["Running"] == true {
+                stop(id, &dir, true)?;
+            }
+            ensure!(state(&dir)?["Running"] != true, "Stop the container first");
+            let live = runstate(id)?;
+            if !live.is_null() {
+                ensure!(live["status"] == "stopped", "Task still active");
+                check(crun().args(["delete", id]))?;
+            }
+            let pidfile = Path::new(LIVE).join(format!("{id}.pid"));
+            if pidfile.exists() {
+                fs::remove_file(pidfile)?;
+            }
+            let trash = Path::new(BASE).join(format!(".removed-{id}"));
+            fs::rename(&dir, &trash)?;
+            fs::remove_dir_all(trash)?;
+        }
+        _ => anyhow::bail!("Unsupported Core operation"),
+    }
+    Ok(())
+}
+pub fn rows() -> Result<Vec<Value>> {
+    let mut out = vec![];
+    for dir in dirs(BASE)? {
+        let meta = read(&dir.join("meta"))?;
+        let st = state(&dir)?;
+        let status = match st["Status"].as_str() {
+            Some("running") => "Up".to_owned(),
+            Some("paused") => "Up (Paused)".to_owned(),
+            Some("exited") => format!("Exited ({})", st["ExitCode"]),
+            _ => "Created".into(),
+        };
+        out.push(json!({"ID":meta["id"],"Names":meta["name"],"Image":meta["image"],"State":st["Status"],"Status":status,"Ports":"","Project":"","Folder":"","Service":"","Pid":st["Pid"],"Runtime":"core"}));
+    }
+    Ok(out)
+}
+pub fn tasks() -> Result<Vec<Value>> {
+    Ok(rows()?.into_iter().filter(|row|matches!(row["State"].as_str(),Some("running"|"paused"))).map(|row|json!({"id":row["ID"],"pid":row["Pid"],"status":if row["State"]=="paused"{4}else{2}})).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn paths_are_never_container_keys() {
+        for key in [
+            "../",
+            "core-/etc/passwd",
+            "/root",
+            "core-..\\bad",
+            "--name",
+            "core-\nstart",
+        ] {
+            assert!(resolve(key).unwrap().is_none())
+        }
+    }
+    #[test]
+    fn reject_unsafe_spec() {
+        let ns = ["pid", "ipc", "uts", "mount", "network", "cgroup"].map(|s| json!({"type":s}));
+        let mut v = json!({"root":{"path":"rootfs","readonly":true},"process":{"noNewPrivileges":true,"capabilities":{}},"linux":{"namespaces":ns,"seccomp":{"defaultAction":"SCMP_ACT_ERRNO"}}});
+        assert!(image::validate(&v).is_ok());
+        v["linux"]["namespaces"][0]["path"] = json!("/proc/1/ns/pid");
+        assert!(image::validate(&v).is_err());
+        v["linux"]["namespaces"][0]["path"] = Value::Null;
+        v["process"]["capabilities"]["effective"] = json!(["CAP_SYS_ADMIN"]);
+        assert!(image::validate(&v).is_err());
+        assert!(image::validate(&Value::Null).is_err());
+    }
+}

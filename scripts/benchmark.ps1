@@ -3,12 +3,13 @@ $ErrorActionPreference='Stop'
 $exe=Join-Path $PSScriptRoot '..\target\release\hatch.exe'
 $image='nginx:1.31.10-alpine-otel'
 if ($PublishResults -and !$CompareDesktop) { throw 'Include -CompareDesktop to refresh the chart' }
-$targets=@('Ubuntu','Native','Daemon')
+$targets=@('Ubuntu','Native','Core','Daemon')
 if ($CompareDesktop) { $targets=@('Desktop')+$targets }
 function Invoke-Backend($target,$params) {
     switch ($target) {
         Desktop {docker.exe --context desktop-linux @params}
         Ubuntu {wsl.exe -d Ubuntu --exec /usr/bin/docker -H unix:///var/run/docker.sock @params}
+        Core {& $exe core @params}
         Native {
             if (@($params)[0] -eq 'running') {
                 $reply = & $exe client tasks | ConvertFrom-Json
@@ -36,7 +37,11 @@ try {
         if($hash -and $hash -ne $digest){throw 'Image mismatch'}
         $hash=$digest
         $name='hatch-bench-'+[guid]::NewGuid().ToString('N')
+        if ($target -eq 'Core') {
+            $id=Invoke-Backend Core @('create','--name',"core-$name",'--network','none','--read-only','--cap-drop','ALL','--security-opt','no-new-privileges=true',$image,'sleep','180')
+        } else {
         $id=Invoke-Backend $worker @('create','--name',$name,'--network','none','--read-only','--cap-drop','ALL','--security-opt','no-new-privileges=true','--label','io.mvriu5.hatch.managed=1',$image,'sleep','180')
+        }
         if ($id -notmatch '^[0-9a-f]{64}$'){throw 'Invalid id'}
         $allocated[$target]=@{id=$id;worker=$worker}
     }
@@ -45,7 +50,7 @@ try {
             $target=$targets[($r+$i)%$targets.Count]
             $entry=$allocated[$target]
             $id=$entry.id
-            $list=if ($target -in 'Native','Daemon'){'running'}else{@('ps','-q','--no-trunc')}
+            $list=if ($target -in 'Native','Daemon','Core'){'running'}else{@('ps','-q','--no-trunc')}
             $watch=[Diagnostics.Stopwatch]::StartNew()
             $null=Invoke-Backend $target @('start',$id)
             $start=$watch.Elapsed.TotalMilliseconds

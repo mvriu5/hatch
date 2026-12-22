@@ -2,12 +2,14 @@
 
 ## Reproduce the chart
 
-Use PowerShell 7.3+ and Node.js 20+ from the repository root. Build and install both binaries from this checkout. Start Docker Desktop, Ubuntu Docker and the Hatch daemon. Make the same amd64 image available in all three stores.
+Use PowerShell 7.3+ and Node.js 20+ from the repository root. Build and install both binaries from this checkout. Start Docker Desktop, Ubuntu Docker and the Hatch daemon. Make the same amd64 image available in all four stores.
 
 ~~~powershell
 docker --context desktop-linux pull nginx:1.31.10-alpine-otel
 wsl -d Ubuntu --exec /usr/bin/docker pull nginx:1.31.10-alpine-otel
 .\target\release\hatch.exe pull nginx:1.31.10-alpine-otel
+wsl -d Ubuntu -u root --exec sh scripts/install-core.sh
+.\target\release\hatch.exe core import nginx:1.31.10-alpine-otel
 .\scripts\benchmark.ps1 -CompareDesktop -Rounds 21 -MeasureLauncher -PublishResults
 node scripts/chart.mjs --check
 ~~~
@@ -15,6 +17,16 @@ node scripts/chart.mjs --check
 The script checks the repository digest and architecture, rotates the order every round and discards one warm-up per backend. It uses a read-only root, no network and a sleep command. Hatch queries running IDs through the daemon. Docker clients use `ps -q --no-trunc`. Existing background workloads and inventory sizes can differ.
 
 Commit [the samples](benchmarks.json) and [the SVG](images/benchmarks.svg) together. CI checks that the image matches the samples. Measurements run on the Windows test machine, never on a shared CI runner.
+
+## Core measurements
+
+The December 22 chart uses the final 21-round run with concurrent background activity. A CPU utilization spot check reached 97%. Core took 148.96 ms by ID. A separate nine-start CLI check by name took 233.87 ms (median). Both exceed the CLI targets. A previous attempt that failed during an Ubuntu Docker kill was discarded.
+
+In an [earlier complete 21-round run](core-first-run.csv) before the mixed inventory and monitor upgrade fixes, the Core median was 60.14 ms, native was 77.69 ms and Docker Desktop was 240.50 ms. System load varied substantially. The difference between runs cannot be attributed to the code changes alone. During separate checks the cached task median was 0.16 ms across 101 requests and the HTTP resume median was 4.037 ms across nine requests.
+
+Core uses the same executable, image digest, isolation settings, process command and rotating test order. It reads running IDs from its own catalog. The native inventory can include both backends. The SDK series uses the containerd-backed native path. CLI measurements exclude image import and container creation. Core copies the filesystem at creation, which increases setup time and disk space on filesystems without reflinks.
+
+Run `pwsh -File scripts/measure-core.ps1` separately for the PowerShell command in an existing shell. It measures through the validated pipe response and verifies the running ID after each sample. Use `bash scripts/core-smoke.sh` as Ubuntu root to verify execution with the containerd socket hidden inside a private mount namespace.
 
 ## Native start path
 
@@ -79,12 +91,13 @@ After all benchmark containers are removed, [measure-memory.ps1](../scripts/meas
 
 | Path | Linux RSS | Windows working set |
 | --- | --- | --- |
+| Hatch Core | Active hatch-linux worker | hatch.exe daemon |
 | Hatch native | Ubuntu containerd and hatch-linux workers | hatch.exe |
 | Hatch + Docker | Ubuntu containerd, dockerd and hatch-linux workers | hatch.exe |
 | Docker Desktop | Desktop containerd and dockerd | Docker Desktop UI, com.docker.backend and com.docker.build |
 | Docker in WSL 2 | Ubuntu containerd and dockerd | No persistent Windows CLI |
 
-Each Ubuntu row includes the full shared containerd RSS. The rows overlap and cannot be added together. Shared pages can appear in several processes. Windows and Linux use different memory accounting. The chart excludes WSL infrastructure, VM memory, unrelated services, the Linux page cache outside these processes, and application containers. Desktop's Windows figure includes its UI. These are process footprints after a test, not system-wide savings or peak RAM. Inventory sizes and daemon history differ across engines.
+The Linux and Windows worker PIDs come from the same daemon session to avoid counting other previews. Core needs neither containerd nor dockerd to run an imported image. Its idle cost is the shared Hatch worker, with no Core workload or supervisor running. The comparison leaves containerd and Docker running for the other backends. Their memory remains allocated on the test machine. The native and Ubuntu Docker rows include the full shared containerd RSS. The rows overlap and cannot be added together. Shared pages can appear in several processes. Windows and Linux use different memory accounting. The chart excludes WSL infrastructure, VM memory, unrelated services, the Linux page cache outside these processes, and application containers. Desktop's Windows figure includes its UI. These are process footprints after a test, not system-wide savings or peak RAM. Inventory sizes and daemon history differ across engines.
 
 ## Burst reads and idle resume
 

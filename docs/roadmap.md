@@ -1,10 +1,10 @@
 # Hatch development roadmap
 
-The preview is split into a native containerd namespace and a compatibility path for Docker. Diffy uses only the native namespace.
+[Hatch Core](core.md) manages isolated OCI workloads directly. Diffy reads the combined Hatch inventory. The containerd namespace and Docker bridge remain available for compatibility.
 
 | Area | Available in this preview | Remaining work |
 | --- | --- | --- |
-| Runtime | Rust worker, gRPC task queries, event invalidation, streamed snapshots, direct pause and resume, crun and Rust hooks for isolated starts, task release on stop, nerdctl lifecycle and limits | Extend startup improvements to networked services, extend exit-state support to complex templates, rootless deployment, fault and load testing |
+| Runtime | Rust worker, gRPC task queries, event invalidation, streamed snapshots, direct pause and resume, crun and Rust hooks for isolated starts, task release on stop, nerdctl lifecycle and limits | Add efficient Core snapshots and log rotation, extend startup improvements to networked services, extend exit-state support to complex templates, rootless deployment, fault and load testing |
 | Storage | OCI images, named volumes, tar snapshots and offline clones | Consistent live database snapshots, incremental backup, disk usage and retention controls |
 | Networking | TCP listener discovery in Rust, CNI networks, loopback proxy, automatic port selection, idle pause and wake | Managed DNS, local HTTPS, authenticated sharing, multi-service routing |
 | Builds | BuildKit, Compose, explicit parallel service starts, per-service rebuild and file watcher | Full compatibility matrix, Windows bind mount optimization, dependency-aware scheduling |

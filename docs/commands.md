@@ -1,5 +1,9 @@
 # Command reference
 
+## Core commands
+
+See [Hatch Core](core.md) for independent OCI loading, isolated execution and the PowerShell module.
+
 ## Native commands
 
 Run `hatch native help` for the full command list. The daemon handles eligible lifecycle requests through containerd. Other commands, including Compose, use nerdctl. This is a preview of Docker-compatible workflows, not a full Docker Engine API implementation.

@@ -1,0 +1,318 @@
+use super::*;
+fn listing(args: &[String], core_only: bool) -> Result<()> {
+    let all = args
+        .iter()
+        .any(|a| matches!(a.as_str(), "-a" | "-aq" | "-qa" | "--all"));
+    let quiet = args
+        .iter()
+        .any(|a| matches!(a.as_str(), "-q" | "-aq" | "-qa" | "--quiet"));
+    let fmt = args.windows(2).find(|a| a[0] == "--format").map(|a| &a[1]);
+    if args.iter().any(|a| a.starts_with("--filter") || a == "-f") {
+        return Ok(());
+    }
+    for row in rows()? {
+        if !all && row["State"] != "running" && row["State"] != "paused" {
+            continue;
+        }
+        let id = row["ID"].as_str().unwrap();
+        if quiet {
+            println!("{id}");
+        } else if let Some(t) = fmt {
+            if t.starts_with("{{json .}}") {
+                println!(
+                    "{row}{}",
+                    if t.contains('\t') {
+                        "\t\"\"\t\"\"\t\"\""
+                    } else {
+                        ""
+                    }
+                )
+            } else {
+                let mut line = t.clone();
+                for (k, v) in row.as_object().unwrap() {
+                    line = line.replace(&format!("{{{{.{k}}}}}"), v.as_str().unwrap_or(""));
+                }
+                println!("{line}");
+            }
+        } else if core_only {
+            println!("{row}")
+        } else {
+            println!(
+                "{}\t{}\t{}\t{}",
+                &id[..12],
+                row["Image"],
+                row["Status"],
+                row["Names"]
+            );
+        }
+    }
+    Ok(())
+}
+fn inspect(id: &str) -> Result<Value> {
+    let dir = Path::new(BASE).join(id);
+    let m = read(&dir.join("meta"))?;
+    let spec = read(&dir.join("config.json"))?;
+    let mut st = state(&dir)?;
+    st.as_object_mut().unwrap().remove("Token");
+    Ok(
+        json!({"Id":id,"Name":m["name"],"Created":m["created"],"State":st,
+        "Config":{"Image":m["image"],"Env":spec["process"]["env"],"Cmd":spec["process"]["args"]},
+        "HostConfig":{"NetworkMode":"none","ReadonlyRootfs":true,"CapDrop":["ALL"]},"Mounts":[],"Runtime":"core"}),
+    )
+}
+// Mount inventory is a snapshot. A container may disappear after ps.
+// Retry only the affected batch and never suppress other inspection errors.
+fn mounts(keys: &[&str], format: &str) -> Result<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let out = nerd()
+        .args(["container", "inspect", "--format", format])
+        .args(keys)
+        .output()?;
+    if out.status.success() {
+        print!("{}", String::from_utf8(out.stdout)?);
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    ensure!(
+        keys.iter()
+            .any(|id| err.contains(&format!("no such container: {id}"))),
+        "{err}"
+    );
+    if keys.len() > 1 {
+        let (a, b) = keys.split_at(keys.len() / 2);
+        mounts(a, format)?;
+        mounts(b, format)?;
+    }
+    Ok(())
+}
+
+fn action(args: &[String], mixed: bool) -> Result<bool> {
+    let Some((op, rest)) = args.split_first() else {
+        return Ok(false);
+    };
+    match op.as_str() {
+        "start" | "stop" | "restart" | "kill" | "pause" | "unpause" | "rm" => {
+            let force = op == "rm" && rest.first().is_some_and(|s| s == "-f");
+            let keys = &rest[usize::from(force)..];
+            let ids = keys
+                .iter()
+                .map(|k| resolve(k))
+                .collect::<Result<Vec<_>>>()?;
+            if mixed && ids.iter().all(Option::is_none) {
+                return Ok(false);
+            }
+            ensure!(
+                !keys.is_empty() && keys.iter().all(|s| !s.starts_with('-')),
+                "Unsupported options for Core"
+            );
+            if !mixed {
+                ensure!(ids.iter().all(Option::is_some), "Unknown Core container")
+            }
+            for (k, id) in keys.iter().zip(ids) {
+                if let Some(id) = id {
+                    mutate(if force { "force-rm" } else { op }, &id)?;
+                    println!("{k}");
+                } else {
+                    let mut cmd = nerd();
+                    cmd.arg(op);
+                    if force {
+                        cmd.arg("-f");
+                    }
+                    check(cmd.arg(k))?;
+                }
+            }
+        }
+        "inspect" => {
+            let (fmt, keys) = if rest.len() > 2 && rest[0] == "--format" {
+                (Some(rest[1].as_str()), &rest[2..])
+            } else {
+                (None, rest)
+            };
+            let ids = keys
+                .iter()
+                .map(|k| resolve(k))
+                .collect::<Result<Vec<_>>>()?;
+            if mixed
+                && let Some(format @ "{{json .Name}}\t{{json .Mounts}}") = fmt
+                && !keys.is_empty()
+                && keys.iter().all(|k| identity::full_id(k))
+            {
+                let mut native = Vec::new();
+                for (key, id) in keys.iter().zip(ids) {
+                    if let Some(id) = id {
+                        let dir = Path::new(BASE).join(id);
+                        match read(&dir.join("meta")) {
+                            Ok(m) => println!("{}\t[]", m["name"]),
+                            Err(_) if !dir.try_exists()? => continue,
+                            Err(e) => return Err(e),
+                        }
+                    } else {
+                        native.push(key.as_str());
+                    }
+                }
+                mounts(&native, format)?;
+                return Ok(true);
+            }
+            if mixed && ids.iter().all(Option::is_none) {
+                return Ok(false);
+            }
+            let mut output = vec![];
+            for (k, id) in keys.iter().zip(ids) {
+                if let Some(id) = id {
+                    let row = inspect(&id)?;
+                    match fmt {
+                        None => output.push(row),
+                        Some("{{.Id}}") => println!("{id}"),
+                        Some("{{.State.Status}}") => {
+                            println!("{}", row["State"]["Status"].as_str().unwrap())
+                        }
+                        Some("{{json .Name}}\t{{json .Mounts}}") => println!("{}\t[]", row["Name"]),
+                        _ => anyhow::bail!("Unsupported Core inspect format"),
+                    }
+                } else {
+                    ensure!(mixed && !k.starts_with('-'), "Unknown Core container");
+                    let mut cmd = nerd();
+                    cmd.args(["container", "inspect"]);
+                    if let Some(format) = fmt {
+                        check(cmd.args(["--format", format, k]))?;
+                    } else {
+                        let out = cmd.arg(k).output()?;
+                        ensure!(out.status.success(), "Inspect failed");
+                        output.extend(serde_json::from_slice::<Vec<Value>>(&out.stdout)?);
+                    }
+                }
+            }
+            if fmt.is_none() {
+                println!("{}", json!(output))
+            }
+        }
+        "logs" | "wait" => {
+            let Some(id) = rest.last().map(|k| resolve(k)).transpose()?.flatten() else {
+                return Ok(false);
+            };
+            let dir = Path::new(BASE).join(id);
+            if op == "logs" {
+                if !dir.join("output").exists() {
+                    return Ok(true);
+                }
+                let mut cmd = Command::new("/usr/bin/tail");
+                let n = rest
+                    .windows(2)
+                    .find(|p| p[0] == "--tail")
+                    .map(|p| p[1].parse::<usize>())
+                    .transpose()?;
+                cmd.arg("-n").arg(n.map_or("+1".into(), |n| n.to_string()));
+                check(cmd.arg(dir.join("output")))?;
+            } else {
+                loop {
+                    let st = state(&dir)?;
+                    if st["Running"] != true {
+                        println!("{}", st["ExitCode"]);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+        "exec" => {
+            let flags = rest
+                .iter()
+                .take_while(|a| matches!(a.as_str(), "-it" | "-i" | "-t" | "--"))
+                .count();
+            let Some(id) = rest.get(flags).map(|k| resolve(k)).transpose()?.flatten() else {
+                return Ok(false);
+            };
+            let mut cmd = crun();
+            cmd.args(["exec", "--no-new-privs"]);
+            if rest[..flags].iter().any(|f| f.contains('t')) {
+                cmd.arg("-t");
+            }
+            return Err(cmd.arg(id).args(&rest[flags + 1..]).exec().into());
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+pub fn dispatch(args: &[String], sub: &[String]) -> Result<bool> {
+    if !Path::new(BASE).exists() || dirs(BASE)?.is_empty() {
+        return Ok(false);
+    }
+    match sub.first().map(String::as_str) {
+        Some("ps" | "list" | "ls") => {
+            supported(args)?;
+            if Path::new(CTR).exists() {
+                exited::display(args, sub)?;
+            }
+            listing(sub, false)?;
+            Ok(true)
+        }
+        Some("stats")
+            if sub.iter().any(|a| a == "{{json .}}") && sub.iter().any(|a| a == "--no-stream") =>
+        {
+            supported(args)?;
+            if Path::new(CTR).exists() {
+                check(nerd().args(args))?;
+            }
+            for r in rows()? {
+                if r["State"] != "running" {
+                    continue;
+                }
+                let id = r["ID"].as_str().unwrap();
+                if let Ok(mem) =
+                    fs::read_to_string(format!("/sys/fs/cgroup/hatch-core/{id}/memory.current"))
+                {
+                    println!(
+                        "{}",
+                        json!({"ID":id,"Name":r["Names"],"MemUsage":format!("{}B",mem.trim())})
+                    );
+                }
+            }
+            Ok(true)
+        }
+        Some(
+            "start" | "stop" | "kill" | "restart" | "pause" | "unpause" | "rm" | "inspect" | "exec"
+            | "logs" | "wait",
+        ) => {
+            supported(args)?;
+            action(sub, true)
+        }
+        _ => Ok(false),
+    }
+}
+pub fn run(args: &[String]) -> Result<()> {
+    match args {
+        [op, img] if op == "import" => image::import(img, None)?,
+        [op, img, path, tag] if op == "load" => image::import(img, Some((path, tag)))?,
+        [op, verb, img] if op == "image" && verb == "inspect" => {
+            println!("{}", read(&image::find(img)?.join("image"))?["info"])
+        }
+        [op, img] if op == "rmi" => {
+            let _guard = catalog()?;
+            let path = image::find(img)?;
+            let trash = Stage(Path::new(IMAGES).join(format!(".removed-{}", random_id()?)));
+            fs::rename(path, &trash.0)?;
+            println!("{img}");
+        }
+        [op] if op == "images" => {
+            for dir in dirs(IMAGES)? {
+                println!("{}", read(&dir.join("image"))?["ref"].as_str().unwrap())
+            }
+        }
+        [op, rest @ ..] if op == "create" => image::create(rest)?,
+        [op, rest @ ..] if op == "ps" => listing(rest, true)?,
+        [op] if op == "running" => {
+            for t in tasks()? {
+                if t["status"] == 2 {
+                    println!("{}", t["id"].as_str().unwrap())
+                }
+            }
+        }
+        _ => ensure!(
+            action(args, false)?,
+            "Expected core import IMAGE | images | create [--name core-NAME] IMAGE [COMMAND...] | start | stop | kill | restart | exec | inspect | logs | ps | rm"
+        ),
+    }
+    Ok(())
+}

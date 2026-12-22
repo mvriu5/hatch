@@ -78,7 +78,7 @@ impl Session {
 fn read_only(cmd: &str) -> bool {
     matches!(
         cmd,
-        "ping" | "inventory" | "running" | "native" | "metrics" | "tasks"
+        "ping" | "inventory" | "running" | "native" | "metrics" | "tasks" | "core-running"
     )
 }
 async fn request(session: &Mutex<Option<Session>>, cmd: &str) -> Result<Arc<Vec<u8>>> {
@@ -114,6 +114,11 @@ async fn process(
         wire::reply(&mut pipe, &json!({"stopped":true}), LIMIT).await?;
     } else {
         match request(&session, cmd).await {
+            Ok(frame) if cmd == "metrics" => {
+                let mut report: Value = serde_json::from_slice(&frame[4..])?;
+                report["windowsPid"] = json!(std::process::id());
+                wire::reply(&mut pipe, &report, LIMIT).await?;
+            }
             Ok(frame) => pipe.write_all(&frame).await?,
             Err(e) => wire::reply(&mut pipe, &json!({"error":e.to_string()}), LIMIT).await?,
         }
@@ -174,6 +179,52 @@ fn connect() -> std::io::Result<Pipe> {
 
 // Fall back only before sending any bytes. A disconnected reply may mean
 // the operation succeeded, so the caller must never replay it.
+pub fn core(args: &[String]) -> Result<bool> {
+    let cmd = match args {
+        [op] if op == "running" => "core-running".to_string(),
+        [op, key]
+            if matches!(op.as_str(), "start" | "kill" | "stop")
+                && (identity::full_id(key) || identity::routable_name(key)) =>
+        {
+            format!("core-{op} {key}")
+        }
+        _ => return Ok(false),
+    };
+    use std::{
+        io::{Read, Write},
+        os::windows::fs::OpenOptionsExt,
+    };
+    // The server enforces a 35s session deadline. No async reactor or WSL
+    // process is needed for one bounded request to the local worker.
+    let Ok(mut stream) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .security_qos_flags(0x00100000)
+        .open(NAME)
+    else {
+        return Ok(false);
+    };
+    stream.write_all(format!("{cmd}\n").as_bytes())?;
+    let mut header = [0u8; 4];
+    stream.read_exact(&mut header)?;
+    let n = u32::from_le_bytes(header) as usize;
+    ensure!((1..=LIMIT).contains(&n), "Invalid Core response");
+    let mut body = vec![0; n];
+    stream.read_exact(&mut body)?;
+    let reply: Value = serde_json::from_slice(&body)?;
+    if let Some(message) = reply["error"].as_str() {
+        bail!("{message}")
+    }
+    if cmd == "core-running" {
+        for id in reply["ids"].as_array().context("Expected Core IDs")? {
+            println!("{}", id.as_str().context("Bad Core ID")?)
+        }
+    } else {
+        ensure!(reply["core"] == args[1], "Unexpected Core reply");
+        println!("{}", args[1]);
+    }
+    Ok(true)
+}
 pub async fn try_start(key: &str) -> Result<bool> {
     let Ok(stream) = connect() else {
         return Ok(false);
