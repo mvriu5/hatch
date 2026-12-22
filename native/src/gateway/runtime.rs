@@ -115,7 +115,27 @@ struct Probe {
     execs: HashSet<u32>,
     busy: bool,
 }
+/// Address of a running service. Valid while the same process runs and no event arrived.
+struct Route {
+    at: Instant,
+    revision: u64,
+    pid: u32,
+    born: u64,
+    addr: SocketAddr,
+}
+/// Start time of a live process. Together with the PID it survives PID reuse.
+fn born(stat: &str) -> Option<u64> {
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    if matches!(fields.next()?, "Z" | "X") {
+        return None;
+    }
+    fields.nth(18)?.parse().ok()
+}
+fn alive(pid: u32) -> Option<u64> {
+    born(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+}
 pub struct Native {
+    routes: Mutex<HashMap<(String, String, u16), Route>>,
     grpc: tokio::sync::Mutex<Option<Grpc>>,
     cache: tokio::sync::Mutex<Option<Cached>>,
     pub revision: AtomicU64,
@@ -161,6 +181,7 @@ impl Native {
             grpc: Default::default(),
             cache: Default::default(),
             revision: AtomicU64::new(1),
+            routes: Mutex::default(),
             ports: Mutex::default(),
             probes: Mutex::default(),
             starting: Mutex::default(),
@@ -275,17 +296,43 @@ impl Native {
     }
     /// Address of the first running container of a service.
     pub async fn address(&self, project: &str, service: &str, port: u16) -> Result<SocketAddr> {
+        let key = (project.to_owned(), service.to_owned(), port);
+        // Read before the lookup, so that a later event invalidates the result.
+        let revision = self.revision.load(Ordering::Acquire);
+        if let Some(r) = self.routes.lock().unwrap().get(&key)
+            && r.revision == revision
+            && r.at.elapsed() < Duration::from_secs(5)
+            && alive(r.pid) == Some(r.born)
+        {
+            return Ok(r.addr);
+        }
         let members = self.members(project, service).await?;
         let (container, task) = members
             .iter()
             .find_map(|(c, t)| t.filter(|t| t.state == 2).map(|t| (c, t)))
             .with_context(|| format!("Service {service} is not running"))?;
-        if container.host_network {
-            return Ok((Ipv4Addr::LOCALHOST, port).into());
+        let ip = if container.host_network {
+            Ipv4Addr::LOCALHOST
+        } else {
+            let table = fs::read_to_string(format!("/proc/{}/net/fib_trie", task.pid))?;
+            local_address(&table).context("The container has no reachable address")?
+        };
+        let addr = (IpAddr::V4(ip), port).into();
+        let mut routes = self.routes.lock().unwrap();
+        routes.retain(|_, r| r.revision == revision);
+        if let Some(born) = alive(task.pid) {
+            routes.insert(
+                key,
+                Route {
+                    at: Instant::now(),
+                    revision,
+                    pid: task.pid,
+                    born,
+                    addr,
+                },
+            );
         }
-        let table = fs::read_to_string(format!("/proc/{}/net/fib_trie", task.pid))?;
-        let ip = local_address(&table).context("The container has no reachable address")?;
-        Ok((IpAddr::V4(ip), port).into())
+        Ok(addr)
     }
     async fn healthy(&self, id: &str) -> Result<bool> {
         // A stored state can predate the start, so run the check itself first.
@@ -592,6 +639,18 @@ mod tests {
         let table = "Main:\n  +-- 0.0.0.0/0 3 0 5\n     |-- 0.0.0.0\n        /0 universe UNICAST\n     |-- 10.4.6.2\n        /32 host LOCAL\n     |-- 127.0.0.1\n        /32 host LOCAL\n";
         assert_eq!(local_address(table), Some([10, 4, 6, 2].into()));
         assert_eq!(local_address("|-- 127.0.0.1\n/32 host LOCAL"), None);
+    }
+    #[test]
+    fn process_identity() {
+        let stat = |state: &str| {
+            format!("7 (a) b) {state} 1 7 7 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 4242 9 9")
+        };
+        assert_eq!(born(&stat("S")), Some(4242));
+        assert_eq!(born(&stat("Z")), None);
+        assert_eq!(born("7 (a"), None);
+        let own = std::process::id();
+        assert!(alive(own).is_some() && alive(own) == alive(own));
+        assert_eq!(alive(u32::MAX), None);
     }
     #[test]
     fn only_inbound_clients_count() {
