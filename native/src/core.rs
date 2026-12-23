@@ -10,6 +10,8 @@ use std::{
 };
 #[path = "core_build.rs"]
 pub(crate) mod builder;
+#[path = "core_cache.rs"]
+mod cache;
 #[path = "core_cli.rs"]
 pub(crate) mod cli;
 #[path = "core_compose.rs"]
@@ -18,12 +20,18 @@ pub mod compose;
 pub mod device_cache;
 #[path = "core_image.rs"]
 pub(crate) mod image;
+#[path = "core_logs.rs"]
+mod logs;
 #[path = "core_migrate.rs"]
 mod migrate;
 #[path = "core_once.rs"]
 mod once;
+#[path = "core_overlay.rs"]
+mod overlay;
 #[path = "core_policy.rs"]
 mod policy;
+#[path = "core_process.rs"]
+mod process;
 #[path = "core_resources.rs"]
 mod resources;
 pub use cli::{dispatch, run};
@@ -160,6 +168,19 @@ fn crun() -> Command {
     cmd.args(["--root", LIVE, "--cgroup-manager=cgroupfs"]);
     cmd
 }
+/// Identifies one uptime of the distribution. /run is empty after WSL restarts.
+fn boot() -> Result<String> {
+    mkdir(Path::new(LIVE))?;
+    let path = Path::new(LIVE).join("boot");
+    if !path.try_exists()? {
+        let tmp = Path::new(LIVE).join(format!("boot.{}", random_id()?));
+        fs::write(&tmp, random_id()?)?;
+        // The first writer wins.
+        let _ = fs::hard_link(&tmp, &path);
+        fs::remove_file(tmp)?;
+    }
+    Ok(fs::read_to_string(path)?)
+}
 fn runstate(id: &str) -> Result<Value> {
     if !Path::new(LIVE).join(id).is_dir() {
         return Ok(Value::Null);
@@ -234,16 +255,15 @@ pub fn monitor(id: &str, token: &str) -> Result<()> {
     let begin = Instant::now();
     let result = resources::bridge::publish(&dir, id).and_then(|proxy| {
         let outgoing = resources::bridge::egress::launch(&dir, id)?;
-        let outcome = policy::supervise(
-            crun()
-                .current_dir(&dir)
-                .args(["run", "--pid-file"])
-                .arg(&pidfile)
-                .arg(id),
-            &dir,
-            id,
-            token,
-        );
+        let mut run = crun();
+        run.current_dir(&dir)
+            .args(["run", "--pid-file"])
+            .arg(&pidfile)
+            .arg(id);
+        overlay::attach(&mut run, &dir)?;
+        let limit = read(&dir.join("meta"))?["LogMax"].as_u64();
+        logs::watch(&dir, limit.unwrap_or(logs::LIMIT));
+        let outcome = policy::supervise(&mut run, &dir, id, token);
         if let Some(outgoing) = outgoing {
             outgoing.stop()
         }
@@ -266,7 +286,7 @@ pub fn monitor(id: &str, token: &str) -> Result<()> {
     if read(&dir.join("state"))?["Token"] == token {
         write(
             &dir.join("state"),
-            &json!({"Status":"exited","Running":false,"Pid":0,"ExitCode":code,"Restarting":retry.is_some(),"StartedAt":start["StartedAt"],"FinishedAt":logger::timestamp()?,"Token":token}),
+            &json!({"Status":"exited","Running":false,"Pid":0,"ExitCode":code,"Restarting":retry.is_some(),"Boot":start["Boot"],"StartedAt":start["StartedAt"],"FinishedAt":logger::timestamp()?,"Token":token}),
         )?;
     }
     drop(_guard);
@@ -304,6 +324,7 @@ fn start(id: &str, dir: &Path, policy: bool) -> Result<()> {
         check(crun().args(["delete", id]))?;
     }
     let token = random_id()?;
+    let boot = boot()?;
     let time = logger::timestamp()?;
     let log = OpenOptions::new()
         .append(true)
@@ -326,7 +347,7 @@ fn start(id: &str, dir: &Path, policy: bool) -> Result<()> {
     guard.lock()?;
     write(
         &dir.join("state"),
-        &json!({"Status":"starting","Running":false,"Pid":0,"StartedAt":time,"Token":token}),
+        &json!({"Status":"starting","Running":false,"Pid":0,"StartedAt":time,"Token":token,"Boot":boot}),
     )?;
     // Keep the worker's exact binary even after an atomic upgrade replaces its path.
     let mut monitor = Command::new("/proc/self/exe");
@@ -373,7 +394,7 @@ fn start(id: &str, dir: &Path, policy: bool) -> Result<()> {
     let pid = pid.with_context(|| format!("Core launch failed. See hatch core logs {id}"))?;
     write(
         &dir.join("state"),
-        &json!({"Status":"running","Running":true,"Pid":pid,"StartedAt":time,"Token":token,"ExitCode":0,"PolicyStart":policy,"HasHealth":health}),
+        &json!({"Status":"running","Running":true,"Pid":pid,"StartedAt":time,"Token":token,"ExitCode":0,"PolicyStart":policy,"HasHealth":health,"Boot":boot}),
     )?;
     Ok(())
 }
@@ -471,10 +492,61 @@ pub fn mutate(op: &str, id: &str) -> Result<()> {
             }
             resources::bridge::detach(&dir, id)?;
             let trash = Path::new(BASE).join(format!(".removed-{id}"));
+            let image = fs::read_to_string(dir.join("lower")).ok();
             fs::rename(&dir, &trash)?;
             fs::remove_dir_all(trash)?;
+            if let Some(image) = image {
+                overlay::collect(&image)?;
+            }
         }
         _ => anyhow::bail!("Unsupported Core operation"),
+    }
+    Ok(())
+}
+/// Continue services that were running when the distribution stopped.
+/// Containers last started by an older worker have no boot marker and stay off.
+pub fn resume() -> Result<()> {
+    let current = boot()?;
+    let guard = File::create(Path::new(LIVE).join("resume.lock"))?;
+    if guard.try_lock().is_err() {
+        return Ok(());
+    }
+    let mut projects = std::collections::BTreeMap::<String, Vec<String>>::new();
+    let mut single = vec![];
+    for dir in dirs(BASE)? {
+        let Ok(st) = read(&dir.join("state")) else {
+            continue;
+        };
+        let active =
+            st["Running"] == true || st["Restarting"] == true || st["Status"] == "starting";
+        if !active
+            || st["Boot"].as_str().is_none_or(|b| b == current)
+            || dir.join("manual-stop").exists()
+        {
+            continue;
+        }
+        let meta = read(&dir.join("meta"))?;
+        if !matches!(
+            meta["RestartPolicy"].as_str(),
+            Some("always" | "unless-stopped")
+        ) {
+            continue;
+        }
+        let id = meta["id"].as_str().context("Invalid container")?.to_owned();
+        match meta["Project"].as_str().filter(|p| !p.is_empty()) {
+            Some(p) => projects.entry(p.to_owned()).or_default().push(id),
+            None => single.push(id),
+        }
+    }
+    for (name, ids) in projects {
+        if let Err(e) = compose::resume(&name, &ids) {
+            eprintln!("Resume {name}: {e:#}");
+        }
+    }
+    for id in single {
+        if let Err(e) = mutate("start", &id) {
+            eprintln!("Resume {id}: {e:#}");
+        }
     }
     Ok(())
 }

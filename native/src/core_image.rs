@@ -12,12 +12,19 @@ fn output(cmd: &mut Command) -> Result<String> {
     Ok(String::from_utf8(out.stdout)?)
 }
 pub fn find(image: &str) -> Result<PathBuf> {
+    // The short and the qualified Docker Hub name mean the same image.
+    let full = qualified(image);
+    let mut same = None;
     for dir in dirs(IMAGES)? {
-        if read(&dir.join("image"))?["ref"] == image {
+        let name = read(&dir.join("image"))?["ref"].clone();
+        if name == image {
             return Ok(dir);
         }
+        if name.as_str().is_some_and(|n| qualified(n) == full) {
+            same = Some(dir);
+        }
     }
-    anyhow::bail!("Image not imported. Run hatch core import IMAGE")
+    same.with_context(|| format!("Image {image} missing. Run hatch core pull IMAGE"))
 }
 fn digest(d: &Value) -> Result<&str> {
     d["digest"]
@@ -106,6 +113,7 @@ pub fn pull(local_name: &str) -> Result<()> {
         cmd
     };
     let path = layout.to_str().context("Invalid layout")?;
+    let (lock, layers) = cache::layers()?;
     check(cmd.args([
         "--override-os",
         "linux",
@@ -114,10 +122,79 @@ pub fn pull(local_name: &str) -> Result<()> {
         "copy",
         "--src-no-creds",
         "--src-tls-verify=true",
+        "--dest-shared-blob-dir",
+        layers.to_str().context("Invalid cache path")?,
         &format!("docker://{image}"),
         &format!("oci:{path}:core"),
     ]))?;
-    import(local_name, Some((path, "core")))
+    // The layout only holds an index. Its blobs live in the shared cache.
+    let blobs = layout.join("blobs");
+    if blobs.is_dir() {
+        fs::remove_dir_all(&blobs)?;
+    }
+    std::os::unix::fs::symlink(&layers, &blobs)?;
+    import(local_name, Some((path, "core")))?;
+    let index = read(&layout.join("index.json"))?;
+    let mut used = vec![];
+    for desc in index["manifests"].as_array().into_iter().flatten() {
+        let hash = digest(desc)?;
+        used.push(hash.to_owned());
+        let manifest = read(&layers.join("sha256").join(hash))?;
+        let parts = manifest["layers"].as_array().into_iter().flatten();
+        for part in parts.chain([&manifest["config"]]) {
+            used.push(digest(part)?.to_owned());
+        }
+    }
+    cache::used(lock, &used)
+}
+fn unused(image: &str) -> Result<()> {
+    for dir in dirs(IMAGES)? {
+        ensure!(
+            read(&dir.join("image"))?["ref"] != image,
+            "Already imported. Use a fresh tag"
+        );
+    }
+    Ok(())
+}
+/// Remove a tag. Containers keep their layer until the last one is gone.
+pub fn untag(image: &str) -> Result<()> {
+    let _guard = catalog()?;
+    release(&find(image)?)
+}
+/// Move a tag to another image. Existing containers keep the previous one.
+pub fn retag(from: &str, to: &str) -> Result<()> {
+    let _guard = catalog()?;
+    let path = find(from)?;
+    if let Ok(old) = find(to) {
+        if old == path {
+            return Ok(());
+        }
+        release(&old)?;
+    }
+    let mut data = read(&path.join("image"))?;
+    data["ref"] = json!(to);
+    if let Some(digest) = data["info"][0]["RepoDigests"][0]
+        .as_str()
+        .and_then(|d| d.rsplit_once('@'))
+        .map(|(_, d)| format!("{to}@{d}"))
+    {
+        data["info"][0]["RepoDigests"] = json!([digest]);
+    }
+    write(&path.join("image"), &data)
+}
+fn release(path: &Path) -> Result<()> {
+    let id = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("Invalid image")?;
+    if overlay::users(id)? {
+        let mut data = read(&path.join("image"))?;
+        data["ref"] = Value::Null;
+        return write(&path.join("image"), &data);
+    }
+    let trash = Stage(Path::new(IMAGES).join(format!(".removed-{}", random_id()?)));
+    fs::rename(path, &trash.0)?;
+    Ok(())
 }
 pub fn import(image: &str, layout: Option<(&str, &str)>) -> Result<()> {
     ensure!(isolated::crun_available(), "Unsupported host for Core");
@@ -134,13 +211,9 @@ pub fn import(image: &str, layout: Option<(&str, &str)>) -> Result<()> {
         Path::new(tool).is_file(),
         "Install umoci or run scripts/install-core.sh"
     );
-    let _lock = catalog()?;
-    for dir in dirs(IMAGES)? {
-        ensure!(
-            read(&dir.join("image"))?["ref"] != image,
-            "Already imported. Use a fresh tag"
-        );
-    }
+    // Unpack without the catalog lock so other images and containers can proceed.
+    drop(catalog()?);
+    unused(image)?;
     let temp = Stage::new(ROOT)?;
     let (path, tag) = layout.context("Expected OCI layout and tag")?;
     let source = fs::canonicalize(path)?;
@@ -181,6 +254,9 @@ pub fn import(image: &str, layout: Option<(&str, &str)>) -> Result<()> {
     spec["process"] = json!({"args":p["args"],"env":p["env"],"user":p["user"],"cwd":p["cwd"],"capabilities":{},"noNewPrivileges":true});
     validate(&spec)?;
     let info = json!([{"Id":manifest["config"]["digest"],"RepoDigests":[format!("{image}@sha256:{}",digest(root)?)],"Os":"linux","Architecture":"amd64","Config":cfg}]);
+    overlay::fix_root(&temp.0.join("bundle/rootfs"))?;
+    let _lock = catalog()?;
+    unused(image)?;
     let stage = Stage::new(IMAGES)?;
     fs::rename(temp.0.join("bundle/rootfs"), stage.0.join("rootfs"))?;
     write(&stage.0.join("spec"), &spec)?;
@@ -233,6 +309,12 @@ pub fn create_for(args: &[String], project: Option<(&str, &str, &Path)>) -> Resu
     let mut writable = false;
     let mut restart = "no";
     let mut health = Value::Null;
+    let mut caps = process::Caps::default();
+    let mut user = None;
+    let mut entrypoint: Option<Vec<String>> = None;
+    let mut workdir = None;
+    let mut tmpfs = vec![];
+    let mut log_max = None;
     while it.peek().is_some_and(|a| a.starts_with('-')) {
         let flag = it.next().unwrap();
         match flag.as_str() {
@@ -289,10 +371,30 @@ pub fn create_for(args: &[String], project: Option<(&str, &str, &Path)>) -> Resu
             "--network" | "--net" => network = it.next().context("Expected network")?,
             "-v" | "--volume" => volumes.push(it.next().context("Expected volume")?.as_str()),
             option if option.starts_with("--network=") => network = &option[10..],
-            "--cap-drop" => ensure!(
-                it.next().is_some_and(|s| s == "ALL"),
-                "Core drops all capabilities"
-            ),
+            "--cap-drop" => caps.drop(it.next().context("Missing capability")?)?,
+            "--cap-add" => caps.add(it.next().context("Missing capability")?)?,
+            "-u" | "--user" => user = Some(it.next().context("Missing user")?),
+            "-w" | "--workdir" => {
+                let dir = it.next().context("Missing directory")?;
+                ensure!(dir.starts_with('/'), "Use an absolute working directory");
+                workdir = Some(dir);
+            }
+            "--entrypoint" => {
+                let raw = it.next().context("Missing entrypoint")?;
+                entrypoint = Some(if raw.starts_with('[') {
+                    serde_json::from_str(raw)?
+                } else if raw.is_empty() {
+                    vec![]
+                } else {
+                    vec![raw.clone()]
+                });
+            }
+            "--tmpfs" => tmpfs.push(it.next().context("Missing tmpfs directory")?.as_str()),
+            "--log-max-size" => {
+                let n = process::size(it.next().context("Missing log size")?)?;
+                ensure!(n >= 65536, "Use a log size of at least 64k");
+                log_max = Some(n);
+            }
             "--security-opt" => ensure!(
                 it.next().is_some_and(|s| s == "no-new-privileges=true"),
                 "Unsupported security option"
@@ -300,13 +402,12 @@ pub fn create_for(args: &[String], project: Option<(&str, &str, &Path)>) -> Resu
             "--read-only" => writable = false,
             "--pull=never" => {}
             "--memory" => {
-                let s = it.next().context("Missing memory limit")?;
-                let n = s.trim_end_matches(['M', 'm']).parse::<u64>()?;
+                let n = process::size(it.next().context("Missing memory limit")?)?;
                 ensure!(
-                    s.len() == n.to_string().len() + 1 && (4..=1048576).contains(&n),
-                    "Use a MiB limit such as 64m"
+                    (4 << 20..=1 << 40).contains(&n),
+                    "Use a memory limit of at least 4m"
                 );
-                memory = Some(n * 1048576);
+                memory = Some(n);
             }
             "-e" | "--env" => {
                 let pair = it.next().context("Expected KEY=value")?;
@@ -345,12 +446,32 @@ pub fn create_for(args: &[String], project: Option<(&str, &str, &Path)>) -> Resu
             ensure!(
                 volumes
                     .iter()
-                    .any(|v| v.split(':').nth(1) == Some(path.as_str())),
+                    .any(|v| resources::split(v).is_ok_and(|m| m.1 == path))
+                    || tmpfs.iter().any(|t| t.split(':').next() == Some(path)),
                 "Supply a named volume for {path}"
             );
         }
     }
-    if it.peek().is_some() {
+    caps.apply(&mut spec)?;
+    if let Some(dir) = workdir {
+        spec["process"]["cwd"] = json!(dir);
+    }
+    if let Some(raw) = user {
+        let (id, home) = process::user(&src.join("rootfs"), raw)?;
+        spec["process"]["user"] = id;
+        if let Some(home) = home {
+            let vars = spec["process"]["env"]
+                .as_array_mut()
+                .context("Missing environment")?;
+            vars.retain(|v| !v.as_str().is_some_and(|v| v.starts_with("HOME=")));
+            vars.push(json!(format!("HOME={home}")));
+        }
+    }
+    if let Some(mut args) = entrypoint {
+        args.extend(it.cloned());
+        ensure!(!args.is_empty(), "Expected a command");
+        spec["process"]["args"] = json!(args);
+    } else if it.peek().is_some() {
         let mut args = config["Entrypoint"].as_array().cloned().unwrap_or_default();
         args.extend(it.map(|a| json!(a)));
         spec["process"]["args"] = json!(args);
@@ -373,13 +494,8 @@ pub fn create_for(args: &[String], project: Option<(&str, &str, &Path)>) -> Resu
     spec["hostname"] = json!(&id[..12]);
     spec["linux"]["cgroupsPath"] = json!(format!("/hatch-core/{id}"));
     let stage = Stage::new(BASE)?;
-    check(
-        Command::new("/usr/bin/cp")
-            .args(["-a", "--reflink=auto"])
-            .arg(src.join("rootfs"))
-            .arg(stage.0.join("rootfs")),
-    )?;
-    let mounts = resources::attach(&id, &stage.0, &mut spec, network, &volumes)?;
+    overlay::create(&stage.0, &src)?;
+    let mounts = resources::attach(&id, &stage.0, &mut spec, network, &volumes, &tmpfs)?;
     let addr = if stage.0.join("bridge").exists() {
         read(&stage.0.join("bridge"))?["address"].clone()
     } else {
@@ -397,7 +513,7 @@ pub fn create_for(args: &[String], project: Option<(&str, &str, &Path)>) -> Resu
     write(&stage.0.join("config.json"), &spec)?;
     write(
         &stage.0.join("meta"),
-        &json!({"id":id,"name":name,"RestartPolicy":restart,"StopSignal":config["StopSignal"],"Healthcheck":health,"image":image,"Labels":labels,"Project":project,"Service":service,"Folder":folder,"NetworkMode":network,"IPAddress":addr,"Publish":publish,"Mounts":mounts,"created":logger::timestamp()?}),
+        &json!({"id":id,"name":name,"RestartPolicy":restart,"StopSignal":config["StopSignal"],"Healthcheck":health,"LogMax":log_max,"image":image,"Labels":labels,"Project":project,"Service":service,"Folder":folder,"NetworkMode":network,"IPAddress":addr,"Publish":publish,"Mounts":mounts,"created":logger::timestamp()?}),
     )?;
     stage.commit(BASE, &id)?;
     Ok(id)

@@ -271,8 +271,16 @@ async fn stream<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     }
     Ok(())
 }
+fn resume() {
+    std::thread::spawn(|| {
+        if let Err(e) = core::resume() {
+            eprintln!("Resume: {e:#}");
+        }
+    });
+}
 pub async fn session(core_only: bool) -> Result<()> {
     core::device_cache::init();
+    resume();
     let state = if core_only {
         Arc::new(State {
             core_only: true,
@@ -303,6 +311,7 @@ pub async fn daemon() -> Result<()> {
         std::fs::remove_file(SOCKET)?;
     }
     let listener = UnixListener::bind(SOCKET)?;
+    resume();
     let state = State::new();
     let slots = Arc::new(Semaphore::new(32));
     loop {

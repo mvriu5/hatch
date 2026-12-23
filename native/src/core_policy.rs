@@ -1,4 +1,4 @@
-//! Runtime policy is scoped to one start token. No automatic boot of imported services.
+//! Runtime policy is scoped to one start token. See core::resume for WSL restarts.
 use super::*;
 use std::process::ExitStatus;
 
@@ -97,16 +97,24 @@ pub fn supervise(
     let begin = Instant::now();
     let grace = Duration::from_nanos(h["StartPeriod"].as_u64().unwrap_or(0));
     let mut last = begin;
+    // Look for an early success instead of waiting for the first full interval.
+    // Failures only count once the regular schedule begins.
+    let mut quick = Duration::from_millis(100);
     loop {
         if let Some(s) = child.try_wait()? {
             return Ok(s);
         }
+        let regular = delay(h, "Interval", 30);
+        let early = status == "starting" && begin.elapsed() < regular;
         let warming = status == "starting" && begin.elapsed() < grace;
-        let interval = if warming {
+        let mut interval = if warming {
             delay(h, "StartInterval", 5)
         } else {
-            delay(h, "Interval", 30)
+            regular
         };
+        if early {
+            interval = interval.min(quick);
+        }
         if last.elapsed() < interval {
             std::thread::sleep(
                 interval
@@ -118,7 +126,7 @@ pub fn supervise(
         if probe(id, h).unwrap_or(false) {
             failures = 0;
             status = "healthy"
-        } else if !warming {
+        } else if !warming && !early {
             failures += 1;
             if failures >= h["Retries"].as_u64().filter(|n| *n > 0).unwrap_or(3) {
                 status = "unhealthy"
@@ -129,6 +137,7 @@ pub fn supervise(
             &json!({"Token":token,"Status":status,"FailingStreak":failures}),
         );
         last = Instant::now();
+        quick = (quick * 2).min(Duration::from_secs(5));
     }
 }
 fn retry(policy: &str, code: i32, n: u64) -> bool {

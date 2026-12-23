@@ -1,318 +1,14 @@
 //! Conservative Compose subset backed exclusively by Core.
 use super::*;
-use std::collections::{BTreeMap, BTreeSet};
-use yaml_rust2::{Yaml, YamlLoader};
+#[path = "core_project.rs"]
+mod project;
+use project::{Env, Plan, key};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Write,
+    sync::{Condvar, Mutex},
+};
 
-fn string(y: &Yaml) -> Result<String> {
-    let s = match y {
-        Yaml::String(s) | Yaml::Real(s) => s.clone(),
-        Yaml::Integer(n) => n.to_string(),
-        Yaml::Boolean(b) => b.to_string(),
-        _ => anyhow::bail!("Expected a scalar"),
-    };
-    ensure!(
-        !s.contains('\0') && !s.contains('$'),
-        "Interpolation and dollar expansion require Docker Compose"
-    );
-    Ok(s)
-}
-fn key(k: &str) -> Result<()> {
-    ensure!(
-        !k.is_empty()
-            && k.len() <= 30
-            && k.as_bytes()[0].is_ascii_alphanumeric()
-            && k.bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)),
-        "Invalid project, volume or service name {k}"
-    );
-    Ok(())
-}
-fn only(y: &Yaml, keys: &[&str]) -> Result<()> {
-    for k in y.as_hash().context("Expected a mapping")?.keys() {
-        let k = k.as_str().context("Expected a key")?;
-        ensure!(keys.contains(&k), "Unsupported Compose key {k}");
-    }
-    Ok(())
-}
-fn list(y: &Yaml) -> Result<Vec<String>> {
-    if y.is_badvalue() {
-        return Ok(vec![]);
-    }
-    y.as_vec()
-        .context("Expected list form")?
-        .iter()
-        .map(string)
-        .collect()
-}
-struct Service {
-    args: Vec<String>,
-    deps: Vec<String>,
-    conditions: Value,
-    image: String,
-    build: Option<PathBuf>,
-}
-struct Plan {
-    name: String,
-    services: BTreeMap<String, Service>,
-    volumes: BTreeSet<String>,
-    order: Vec<String>,
-    layers: Vec<Vec<String>>,
-    driver: String,
-}
-fn plan(raw: &str, project: Option<&str>, fallback: &str) -> Result<Plan> {
-    let docs = YamlLoader::load_from_str(raw)?;
-    ensure!(docs.len() == 1, "Expected one Compose document");
-    let root = &docs[0];
-    only(
-        root,
-        &[
-            "name", "version", "services", "volumes", "networks", "x-hatch",
-        ],
-    )?;
-    let fallback = fallback.to_ascii_lowercase();
-    let name = project.or(root["name"].as_str()).unwrap_or(&fallback);
-    key(name)?;
-    let mut driver = "bridge";
-    if !root["networks"].is_badvalue() {
-        only(&root["networks"], &["default"])?;
-        let network = &root["networks"]["default"];
-        if !network.is_badvalue() && !network.is_null() {
-            only(network, &["internal", "driver"])?;
-            ensure!(
-                network["driver"].is_badvalue() || network["driver"].as_str() == Some("bridge"),
-                "Only default bridge networking is supported"
-            );
-            if !network["internal"].is_badvalue()
-                && !network["internal"]
-                    .as_bool()
-                    .context("Expected boolean internal")?
-            {
-                driver = "outbound"
-            }
-        }
-    }
-    let mut volumes = BTreeSet::new();
-    if !root["volumes"].is_badvalue() {
-        for (v, config) in root["volumes"].as_hash().context("Expected volumes map")? {
-            let v = string(v)?;
-            key(&v)?;
-            ensure!(
-                config.is_null() || config.as_hash().is_some_and(|h| h.is_empty()),
-                "Only named local volumes are supported"
-            );
-            volumes.insert(v);
-        }
-    }
-    let mut services = BTreeMap::new();
-    let mut ports = BTreeSet::new();
-    for (k, v) in root["services"].as_hash().context("Missing services")? {
-        let svc = string(k)?;
-        key(&svc)?;
-        only(
-            v,
-            &[
-                "image",
-                "container_name",
-                "build",
-                "command",
-                "environment",
-                "depends_on",
-                "ports",
-                "volumes",
-                "read_only",
-                "restart",
-                "healthcheck",
-                "mem_limit",
-                "network_mode",
-                "cap_drop",
-                "security_opt",
-            ],
-        )?;
-        let build = if v["build"].is_badvalue() {
-            None
-        } else {
-            let context = if v["build"].as_hash().is_some() {
-                only(&v["build"], &["context"])?;
-                string(&v["build"]["context"])?
-            } else {
-                string(&v["build"])?
-            };
-            Some(path_arg(&context)?)
-        };
-        let image = if v["image"].is_badvalue() && build.is_some() {
-            format!("{name}-{svc}:latest")
-        } else {
-            string(&v["image"]).context("Each service needs an image or build")?
-        };
-        ensure!(
-            !image.is_empty() && !image.starts_with('-') && !image.contains(char::is_whitespace),
-            "Invalid image"
-        );
-        let container = if v["container_name"].is_badvalue() {
-            format!("core-{name}-{svc}-1")
-        } else {
-            let n = string(&v["container_name"])?;
-            ensure!(identity::routable_name(&n), "Invalid Core container name");
-            n
-        };
-        let mut args = vec!["--name".into(), container];
-        if !v["network_mode"].is_badvalue() {
-            ensure!(
-                v["network_mode"].as_str() == Some("none") && v["ports"].is_badvalue(),
-                "Only network_mode: none can override the default bridge"
-            );
-        } else {
-            args.extend(["--network".into(), format!("core-{name}-default")])
-        }
-        if !v["read_only"].is_badvalue()
-            && !v["read_only"]
-                .as_bool()
-                .context("read_only must be boolean")?
-        {
-            args.push("--writable".into())
-        }
-        if !v["restart"].is_badvalue() {
-            let restart = string(&v["restart"])?;
-            policy::validate(&restart, &Value::Null)?;
-            args.extend(["--restart".into(), restart]);
-        }
-        let h = &v["healthcheck"];
-        if !h.is_badvalue() {
-            only(
-                h,
-                &[
-                    "test",
-                    "interval",
-                    "timeout",
-                    "start_period",
-                    "start_interval",
-                    "retries",
-                    "disable",
-                ],
-            )?;
-            if h["disable"].as_bool() == Some(true) {
-                args.push("--no-healthcheck".into())
-            } else {
-                let test = if h["test"].as_str().is_some() {
-                    vec!["CMD-SHELL".into(), string(&h["test"])?]
-                } else {
-                    list(&h["test"])?
-                };
-                policy::validate("no", &json!({"Test":test}))?;
-                args.extend(["--health-test".into(), serde_json::to_string(&test)?]);
-                for k in [
-                    "interval",
-                    "timeout",
-                    "start_period",
-                    "start_interval",
-                    "retries",
-                ] {
-                    if !h[k].is_badvalue() {
-                        args.extend([format!("--health-{}", k.replace('_', "-")), string(&h[k])?]);
-                    }
-                }
-            }
-        }
-        if !v["mem_limit"].is_badvalue() {
-            args.extend(["--memory".into(), string(&v["mem_limit"])?])
-        }
-        for opt in list(&v["cap_drop"])? {
-            ensure!(opt == "ALL", "Core drops all capabilities")
-        }
-        for opt in list(&v["security_opt"])? {
-            ensure!(
-                matches!(
-                    opt.as_str(),
-                    "no-new-privileges:true" | "no-new-privileges=true"
-                ),
-                "Unsupported security option"
-            )
-        }
-        for p in list(&v["ports"])? {
-            let (host, _) = resources::bridge::port(&p)?;
-            ensure!(ports.insert(host), "Duplicate host port");
-            args.extend(["-p".into(), p]);
-        }
-        for mount in list(&v["volumes"])? {
-            let (vol, dest) = mount
-                .split_once(':')
-                .context("Expected named volume mount")?;
-            ensure!(
-                volumes.contains(vol) && dest.starts_with('/'),
-                "Unknown volume or bind mount {vol}"
-            );
-            args.extend(["-v".into(), format!("core-{name}-{vol}:{dest}")]);
-        }
-        if let Some(env) = v["environment"].as_hash() {
-            for (k, val) in env {
-                let k = string(k)?;
-                ensure!(!k.is_empty() && !k.contains('='), "Invalid environment key");
-                args.extend(["-e".into(), format!("{k}={}", string(val)?)])
-            }
-        } else {
-            for pair in list(&v["environment"])? {
-                ensure!(pair.contains('='), "Expected KEY=value");
-                args.extend(["-e".into(), pair])
-            }
-        }
-        args.push(image.clone());
-        args.extend(list(&v["command"]).context("Use command in list form")?);
-        let mut conditions = json!({});
-        let deps = if let Some(map) = v["depends_on"].as_hash() {
-            let mut deps = vec![];
-            for (dep, cfg) in map {
-                only(cfg, &["condition"])?;
-                let c = string(&cfg["condition"])?;
-                ensure!(
-                    matches!(
-                        c.as_str(),
-                        "service_started" | "service_healthy" | "service_completed_successfully"
-                    ),
-                    "Unsupported condition"
-                );
-                conditions[string(dep)?] = json!(c);
-                deps.push(string(dep)?);
-            }
-            deps
-        } else {
-            list(&v["depends_on"])?
-        };
-        services.insert(
-            svc,
-            Service {
-                args,
-                deps,
-                conditions,
-                image,
-                build,
-            },
-        );
-    }
-    ensure!(
-        !services.is_empty() && services.len() <= 128,
-        "Expected 1 to 128 services"
-    );
-    let mut order = vec![];
-    let mut layers = vec![];
-    while order.len() < services.len() {
-        let before = order.len();
-        for (k, v) in &services {
-            if !order.contains(k) && v.deps.iter().all(|d| order[..before].contains(d)) {
-                order.push(k.clone())
-            }
-        }
-        ensure!(order.len() > before, "Unknown service or dependency cycle");
-        layers.push(order[before..].to_vec());
-    }
-    Ok(Plan {
-        name: name.to_owned(),
-        services,
-        order,
-        layers,
-        volumes,
-        driver: driver.into(),
-    })
-}
 pub(super) fn path_arg(raw: &str) -> Result<PathBuf> {
     if raw.as_bytes().get(1) == Some(&b':') {
         let out = Command::new("/usr/bin/wslpath")
@@ -323,26 +19,39 @@ pub(super) fn path_arg(raw: &str) -> Result<PathBuf> {
     }
     Ok(raw.into())
 }
-pub(crate) fn source(args: &[String]) -> Result<(PathBuf, Option<&str>, usize)> {
+struct Options<'a> {
+    file: PathBuf,
+    project: Option<&'a str>,
+    env_files: Vec<PathBuf>,
+    profiles: Vec<String>,
+    /// Position of the verb.
+    verb: usize,
+}
+fn source(args: &[String]) -> Result<Options<'_>> {
     let mut file = None;
     let mut directory = None;
     let mut project = None;
+    let mut env_files = vec![];
+    let mut profiles = vec![];
     let mut i = 0;
     while i < args.len() {
+        let next = || args.get(i + 1);
         match args[i].as_str() {
             "--project-directory" => {
-                directory = Some(
-                    path_arg(args.get(i + 1).context("Missing project directory")?)?
-                        .canonicalize()?,
-                )
+                directory =
+                    Some(path_arg(next().context("Missing project directory")?)?.canonicalize()?)
             }
             "-f" | "--file" => {
                 ensure!(file.is_none(), "Only one Compose file supported");
-                file = Some(path_arg(args.get(i + 1).context("Missing file")?)?)
+                file = Some(path_arg(next().context("Missing file")?)?)
             }
-            "-p" | "--project-name" => {
-                project = Some(args.get(i + 1).context("Missing project")?.as_str())
-            }
+            "-p" | "--project-name" => project = Some(next().context("Missing project")?.as_str()),
+            "--env-file" => env_files.push(
+                path_arg(next().context("Missing environment file")?)?
+                    .canonicalize()
+                    .context("Environment file missing")?,
+            ),
+            "--profile" => profiles.push(next().context("Missing profile")?.clone()),
             _ => break,
         }
         i += 2;
@@ -387,132 +96,480 @@ pub(crate) fn source(args: &[String]) -> Result<(PathBuf, Option<&str>, usize)> 
         directory.is_none() || directory.as_deref() == file.parent(),
         "Use the Compose file directory"
     );
-    Ok((file, project, i))
+    Ok(Options {
+        file,
+        project,
+        env_files,
+        profiles,
+        verb: i,
+    })
 }
-fn apply(project: &Plan, folder: &Path, manifest: &Path, record: &mut Value) -> Result<()> {
-    let net = format!("core-{}-default", project.name);
-    for service in project.services.values() {
-        if image::find(&service.image).is_err() {
-            if let Some(path) = &service.build {
-                builder::build(&service.image, &folder.join(path))?
-            } else {
-                image::pull(&service.image)?
+fn sha(data: &[u8]) -> Result<String> {
+    let mut child = Command::new("/usr/bin/sha256sum")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .context("Missing input")?
+        .write_all(data)?;
+    let out = child.wait_with_output()?;
+    ensure!(out.status.success(), "Could not fingerprint project");
+    Ok(String::from_utf8(out.stdout)?
+        .split_whitespace()
+        .next()
+        .context("Missing digest")?
+        .to_owned())
+}
+fn container(id: &str) -> PathBuf {
+    Path::new(BASE).join(id)
+}
+/// The container of a service, if it still exists.
+fn existing<'a>(record: &'a Value, name: &str) -> Result<Option<&'a str>> {
+    let Some(id) = record["ids"][name].as_str() else {
+        return Ok(None);
+    };
+    ensure!(identity::full_id(id), "Invalid project ID");
+    Ok(container(id).is_dir().then_some(id))
+}
+/// Give the process its regular stop signal before removing the container.
+fn retire(id: &str) -> Result<()> {
+    if state(&container(id))?["Running"] == true {
+        mutate("stop", id)?;
+    }
+    mutate("force-rm", id)
+}
+fn pull_missing(images: BTreeSet<&str>) -> Result<()> {
+    let missing = images
+        .into_iter()
+        .filter(|i| image::find(i).is_err())
+        .collect::<Vec<_>>();
+    for batch in missing.chunks(4) {
+        std::thread::scope(|scope| {
+            let jobs = batch
+                .iter()
+                .map(|i| scope.spawn(move || image::pull(i).with_context(|| format!("Pull {i}"))))
+                .collect::<Vec<_>>();
+            // Wait for every download before reporting the first failure.
+            jobs.into_iter()
+                .map(|j| {
+                    j.join()
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("Pull thread failed")))
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .collect::<Result<()>>()
+        })?;
+    }
+    Ok(())
+}
+struct Update<'a> {
+    names: &'a BTreeSet<String>,
+    /// Services whose images are built again.
+    rebuild: &'a BTreeSet<String>,
+    remove_orphans: bool,
+    /// The file is unchanged since a version that stored no fingerprints.
+    legacy_same: bool,
+}
+fn images(plan: &Plan, update: &Update, manifest: &Path, record: &mut Value) -> Result<()> {
+    let mut pulls = BTreeSet::new();
+    for name in update.names {
+        let service = &plan.services[name];
+        let Some(recipe) = &service.build else {
+            pulls.insert(service.image.as_str());
+            continue;
+        };
+        // Older versions kept rebuilt images under a generated tag.
+        if let Some(tag) = record["built"][name].as_str() {
+            if image::find(tag).is_ok() {
+                image::retag(tag, &service.image)?;
+            }
+            record["built"][name] = Value::Null;
+            write(manifest, record)?;
+        }
+        let digest = sha(format!(
+            "{:?}",
+            (
+                &recipe.context,
+                &recipe.dockerfile,
+                &recipe.args,
+                &recipe.target
+            )
+        )
+        .as_bytes())?;
+        let old = &record["recipe"][name];
+        if update.rebuild.contains(name)
+            || image::find(&service.image).is_err()
+            || !old.is_null() && *old != digest
+        {
+            builder::build(&service.image, recipe).with_context(|| format!("Build {name}"))?;
+        }
+        record["recipe"][name] = json!(digest);
+        write(manifest, record)?;
+    }
+    pull_missing(pulls)
+}
+fn network(plan: &Plan, manifest: &Path, record: &mut Value) -> Result<()> {
+    let net = format!("core-{}-default", plan.name);
+    let dir = Path::new(ROOT).join("networks").join(&net);
+    if !record["network"].is_null() {
+        ensure!(
+            record["network"] == fs::read_to_string(dir.join("id"))?,
+            "Project network changed"
+        );
+        let driver = if dir.join("egress").exists() {
+            "outbound"
+        } else {
+            "bridge"
+        };
+        if driver == plan.driver {
+            return Ok(());
+        }
+        // Every endpoint belongs to the old bridge.
+        let ids: BTreeMap<String, Value> = serde_json::from_value(record["ids"].clone())?;
+        for name in ids.keys() {
+            if let Some(id) = existing(record, name)? {
+                retire(id)?;
+            }
+            record["ids"][name] = Value::Null;
+            write(manifest, record)?;
+        }
+        resources::run("network", &["rm".into(), net.clone()])?;
+        record["network"] = Value::Null;
+        write(manifest, record)?;
+    }
+    resources::run(
+        "network",
+        &[
+            "create".into(),
+            "--driver".into(),
+            plan.driver.clone(),
+            net.clone(),
+        ],
+    )?;
+    record["network"] = json!(fs::read_to_string(dir.join("id"))?);
+    write(manifest, record)
+}
+fn apply(
+    plan: &mut Plan,
+    folder: &Path,
+    manifest: &Path,
+    record: &mut Value,
+    update: &Update,
+) -> Result<()> {
+    images(plan, update, manifest, record)?;
+    let mut fingerprints = BTreeMap::new();
+    for name in update.names {
+        let service = plan.services.get_mut(name).context("Unknown service")?;
+        let source = image::find(&service.image)?;
+        // Images may declare volumes the file does not mention.
+        let info = read(&source.join("image"))?;
+        if let Some(paths) = info["info"][0]["Config"]["Volumes"].as_object() {
+            for path in paths.keys().map(|p| p.trim_end_matches('/')) {
+                if !service.mounted.contains(path) {
+                    let volume = project::Service::anonymous(&plan.name, name, path);
+                    service
+                        .options
+                        .extend(["-v".into(), format!("{volume}:{path}")]);
+                    plan.volumes.insert(volume);
+                }
+            }
+        }
+        fingerprints.insert(
+            name.clone(),
+            sha(
+                json!([service.args(), source.file_name().and_then(|n| n.to_str())])
+                    .to_string()
+                    .as_bytes(),
+            )?,
+        );
+    }
+    // Like Docker, create a missing bind source, but only inside the project.
+    for name in update.names {
+        for pair in plan.services[name].options.windows(2) {
+            if pair[0] == "-v" {
+                let source = Path::new(resources::split(&pair[1])?.0);
+                if source.starts_with(folder)
+                    && !source.components().any(|c| c.as_os_str() == "..")
+                    && !source.exists()
+                {
+                    fs::create_dir_all(source)?;
+                }
             }
         }
     }
-    for vol in &project.volumes {
-        let name = format!("core-{}-{vol}", project.name);
-        if !Path::new(ROOT).join("volumes").join(&name).is_dir() {
-            resources::run("volume", &["create".into(), name])?;
+    for vol in &plan.volumes {
+        if !Path::new(ROOT).join("volumes").join(vol).is_dir() {
+            resources::run("volume", &["create".into(), vol.clone()])?;
         }
     }
-    if record["network"].is_null() {
-        resources::run(
-            "network",
-            &[
-                "create".into(),
-                "--driver".into(),
-                project.driver.clone(),
-                net.clone(),
-            ],
-        )?;
-        record["network"] = json!(fs::read_to_string(
-            Path::new(ROOT).join("networks").join(&net).join("id")
-        )?);
+    record["volumes"] = json!(plan.volumes);
+    network(plan, manifest, record)?;
+
+    let recorded: BTreeMap<String, Value> = serde_json::from_value(record["ids"].clone())?;
+    for name in recorded.keys() {
+        if plan.services.contains_key(name) || plan.inactive.contains(name) {
+            continue;
+        }
+        if let Some(id) = existing(record, name)? {
+            if !update.remove_orphans {
+                eprintln!("Service {name} is no longer defined. Use up -d --remove-orphans.");
+                continue;
+            }
+            retire(id)?;
+        }
+        for field in ["ids", "hash"] {
+            if let Some(map) = record[field].as_object_mut() {
+                map.remove(name);
+            }
+        }
         write(manifest, record)?;
     }
-    ensure!(
-        record["network"]
-            == fs::read_to_string(Path::new(ROOT).join("networks").join(&net).join("id"))?,
-        "Project network changed"
-    );
-    let mut hosts = "127.0.0.1 localhost\n".to_string();
-    for name in &project.order {
-        let service = &project.services[name];
-        let id = match record["ids"][name].as_str() {
-            Some(id) if Path::new(BASE).join(id).is_dir() => id.to_string(),
-            _ => {
-                let id = image::create_for(&service.args, Some((&project.name, name, folder)))?;
+    for name in plan.order.iter().filter(|n| update.names.contains(*n)) {
+        let service = &plan.services[name];
+        let hash = json!(fingerprints[name]);
+        let id = match existing(record, name)?.map(String::from) {
+            Some(id)
+                if record["hash"][name] == hash
+                    || record["hash"][name].is_null() && update.legacy_same =>
+            {
+                id
+            }
+            old => {
+                if let Some(old) = old {
+                    eprintln!("Recreating {name}");
+                    retire(&old)?;
+                }
+                let id = image::create_for(&service.args(), Some((&plan.name, name, folder)))?;
                 record["ids"][name] = json!(id);
-                write(manifest, record)?;
                 id
             }
         };
-        let m = read(&Path::new(BASE).join(&id).join("meta"))?;
+        record["hash"][name] = hash;
+        write(manifest, record)?;
+        let m = read(&container(&id).join("meta"))?;
         ensure!(
-            m["Project"] == project.name && m["Service"] == *name,
+            m["Project"] == plan.name && m["Service"] == *name,
             "Ownership mismatch"
         );
-        if let Some(ip) = m["IPAddress"].as_str().filter(|s| !s.is_empty()) {
-            hosts.push_str(&format!("{ip} {name}\n"));
+    }
+    hosts(record)
+}
+/// Running containers see the new addresses because the file is changed in place.
+fn hosts(record: &Value) -> Result<()> {
+    let ids: BTreeMap<String, Value> = serde_json::from_value(record["ids"].clone())?;
+    let mut text = "127.0.0.1 localhost\n".to_string();
+    let mut dirs = vec![];
+    for name in ids.keys() {
+        if let Some(id) = existing(record, name)? {
+            let dir = container(id);
+            let m = read(&dir.join("meta"))?;
+            if let Some(ip) = m["IPAddress"].as_str().filter(|s| !s.is_empty()) {
+                text.push_str(&format!("{ip} {name}\n"));
+            }
+            if dir.join("bridge").exists() {
+                dirs.push(dir);
+            }
         }
     }
-    for name in &project.order {
-        let dir = Path::new(BASE).join(record["ids"][name].as_str().unwrap());
-        if dir.join("bridge").exists() {
-            let path = dir.join("hosts");
-            if fs::read_to_string(&path).ok().as_deref() != Some(&hosts) {
-                fs::write(path, &hosts)?
-            }
+    for dir in dirs {
+        let path = dir.join("hosts");
+        if fs::read_to_string(&path).ok().as_deref() != Some(&text) {
+            fs::write(path, &text)?
         }
     }
     Ok(())
 }
-fn wait_for_dependencies(record: &Value, name: &str) -> Result<()> {
-    if let Some(deps) = record["dependencies"][name].as_object() {
-        for (dep, condition) in deps {
-            if condition == "service_started" {
-                continue;
-            }
-            let id = record["ids"][dep].as_str().context("Missing dependency")?;
-            ensure!(identity::full_id(id), "Invalid dependency");
-            let dir = Path::new(BASE).join(id);
-            let begin = Instant::now();
-            loop {
-                let st = state(&dir)?;
-                if condition == "service_healthy" && st["Health"]["Status"] == "healthy" {
-                    break;
-                }
-                if condition == "service_completed_successfully"
-                    && st["Status"] == "exited"
-                    && st["ExitCode"] == 0
+fn dependencies(record: &Value, name: &str) -> Result<Vec<String>> {
+    if let Some(deps) = record["deps"].get(name) {
+        return Ok(serde_json::from_value(deps.clone())?);
+    }
+    // Records of older versions and imports only store start layers.
+    let layers: Vec<Vec<String>> =
+        serde_json::from_value(record["layers"].clone()).unwrap_or_default();
+    Ok(layers
+        .iter()
+        .position(|l| l.iter().any(|n| n == name))
+        .and_then(|i| i.checked_sub(1))
+        .map(|i| layers[i].clone())
+        .unwrap_or_default())
+}
+fn wait_for(record: &Value, dep: &str, condition: &str, stop: Stop) -> Result<()> {
+    if condition == "service_started" {
+        return Ok(());
+    }
+    let dir = container(existing(record, dep)?.context("Missing dependency")?);
+    let begin = Instant::now();
+    loop {
+        let st = state(&dir)?;
+        if condition == "service_healthy" && st["Health"]["Status"] == "healthy"
+            || condition == "service_completed_successfully"
+                && st["Status"] == "exited"
+                && st["ExitCode"] == 0
+        {
+            return Ok(());
+        }
+        ensure!(
+            begin.elapsed() < Duration::from_secs(180)
+                && (st["Running"] == true
+                    || st["Restarting"] == true
+                    || st["Status"] == "starting"
+                    || st["ExitCode"].is_null() && begin.elapsed() < Duration::from_secs(1)),
+            "Dependency {dep} failed {condition}"
+        );
+        ensure!(!stop(), "Canceled");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+#[derive(Default)]
+struct Progress {
+    done: BTreeSet<String>,
+    active: usize,
+    failed: bool,
+}
+type Stop<'a> = &'a dyn Fn() -> bool;
+/// Run one job per service as soon as its own dependencies are done. At most
+/// four jobs start at a time. Waiting for a dependency does not take a slot.
+fn schedule(
+    names: &BTreeSet<String>,
+    deps: &BTreeMap<String, Vec<String>>,
+    ready: &(dyn Fn(&str, Stop) -> Result<()> + Sync),
+    job: &(dyn Fn(&str) -> Result<()> + Sync),
+) -> Result<()> {
+    let progress = Mutex::new(Progress::default());
+    let changed = Condvar::new();
+    let stopped = || progress.lock().unwrap().failed;
+    let run = |name: &str| -> Result<()> {
+        let mut p = progress.lock().unwrap();
+        while !p.failed
+            && deps[name]
+                .iter()
+                .any(|d| names.contains(d) && !p.done.contains(d))
+        {
+            p = changed.wait(p).unwrap();
+        }
+        if p.failed {
+            return Ok(());
+        }
+        drop(p);
+        ready(name, &stopped)?;
+        let mut p = progress.lock().unwrap();
+        while !p.failed && p.active >= 4 {
+            p = changed.wait(p).unwrap();
+        }
+        if p.failed {
+            return Ok(());
+        }
+        p.active += 1;
+        drop(p);
+        let result = job(name);
+        let mut p = progress.lock().unwrap();
+        p.active -= 1;
+        if result.is_ok() {
+            p.done.insert(name.to_owned());
+        }
+        drop(p);
+        changed.notify_all();
+        result
+    };
+    std::thread::scope(|scope| {
+        let jobs = names
+            .iter()
+            .map(|name| {
+                let (run, progress, changed) = (&run, &progress, &changed);
+                scope.spawn(move || {
+                    let result = run(name).with_context(|| format!("Service {name}"));
+                    if result.is_err() {
+                        let first = !std::mem::replace(&mut progress.lock().unwrap().failed, true);
+                        changed.notify_all();
+                        // Later errors only follow from the first one.
+                        return if first { result } else { Ok(()) };
+                    }
+                    result
+                })
+            })
+            .collect::<Vec<_>>();
+        jobs.into_iter()
+            .map(|j| {
+                j.join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("Start thread failed")))
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .collect()
+    })
+}
+fn start_all(record: &Value, names: &BTreeSet<String>) -> Result<Vec<String>> {
+    let deps = names
+        .iter()
+        .map(|n| Ok((n.clone(), dependencies(record, n)?)))
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    let running = |name: &str| -> Result<bool> {
+        let id = existing(record, name)?.context("Incomplete project, run up")?;
+        Ok(state(&container(id))?["Running"] == true)
+    };
+    let started = Mutex::new(vec![]);
+    let result = schedule(
+        names,
+        &deps,
+        &|name, stop| {
+            if !running(name)? {
+                for (dep, condition) in record["dependencies"][name]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
                 {
-                    break;
+                    if names.contains(dep) {
+                        wait_for(record, dep, condition.as_str().unwrap_or(""), stop)?;
+                    }
                 }
-                ensure!(
-                    begin.elapsed() < Duration::from_secs(180)
-                        && (st["Running"] == true
-                            || st["Restarting"] == true
-                            || st["Status"] == "starting"
-                            || st["ExitCode"].is_null()
-                                && begin.elapsed() < Duration::from_secs(1)),
-                    "Dependency {dep} failed {condition}"
-                );
-                std::thread::sleep(Duration::from_millis(100));
             }
+            Ok(())
+        },
+        &|name| {
+            if !running(name)? {
+                let id = existing(record, name)?.context("Missing container")?;
+                mutate("start", id)?;
+                started.lock().unwrap().push(id.to_owned());
+            }
+            Ok(())
+        },
+    );
+    let started = started.into_inner().unwrap();
+    if let Err(e) = result {
+        for id in started.iter().rev() {
+            let _ = mutate("kill", id);
         }
+        return Err(e);
     }
-    Ok(())
+    Ok(started)
 }
-fn lifecycle(record: &Value, verb: &str) -> Result<()> {
-    let names = record["order"]
-        .as_array()
-        .context("Invalid project order")?;
-    let mut ids = vec![];
-    for name in names {
-        if let Some(id) = record["ids"][name.as_str().context("Invalid service")?].as_str() {
-            ensure!(identity::full_id(id), "Invalid project ID");
-            if Path::new(BASE).join(id).exists() {
-                ids.push(id)
-            }
-        }
+fn lifecycle(record: &Value, verb: &str, only: Option<&BTreeSet<String>>) -> Result<()> {
+    let mut names: Vec<String> =
+        serde_json::from_value(record["order"].clone()).context("Invalid project order")?;
+    let ids: BTreeMap<String, Value> = serde_json::from_value(record["ids"].clone())?;
+    // Services of other profiles and orphans still belong to the project.
+    if verb == "down" || verb == "stop" {
+        names.extend(
+            ids.keys()
+                .filter(|n| !names.contains(n))
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
+    }
+    if let Some(only) = only {
+        names.retain(|n| only.contains(n));
     }
     if matches!(verb, "down" | "stop" | "restart") {
-        for id in ids.iter().rev() {
+        for name in names.iter().rev() {
+            let Some(id) = existing(record, name)? else {
+                continue;
+            };
             if verb == "down" {
                 mutate("force-rm", id)?
             } else {
-                let st = state(&Path::new(BASE).join(id))?;
+                let st = state(&container(id))?;
                 if st["Running"] == true || st["Restarting"] == true {
                     mutate("stop", id)?
                 }
@@ -520,90 +577,148 @@ fn lifecycle(record: &Value, verb: &str) -> Result<()> {
         }
     }
     if matches!(verb, "start" | "restart" | "up") {
-        let mut started = vec![];
-        let layers: Vec<Vec<String>> = serde_json::from_value(record["layers"].clone())?;
-        for layer in layers {
-            for batch in layer.chunks(4) {
-                let results = std::thread::scope(|scope| {
-                    let mut handles = Vec::new();
-                    for name in batch {
-                        handles.push(scope.spawn(move || -> Result<Option<&str>> {
-                            let id = record["ids"][name]
-                                .as_str()
-                                .context("Incomplete project, run up")?;
-                            ensure!(identity::full_id(id), "Invalid project ID");
-                            if state(&Path::new(BASE).join(id))?["Running"] == true {
-                                return Ok(None);
-                            }
-                            wait_for_dependencies(record, name)?;
-                            mutate("start", id)?;
-                            Ok(Some(id))
-                        }));
-                    }
-                    handles
-                        .into_iter()
-                        .map(|h| {
-                            h.join()
-                                .unwrap_or_else(|_| Err(anyhow::anyhow!("Start thread failed")))
-                        })
-                        .collect::<Vec<_>>()
-                });
-                let mut failure = None;
-                for result in results {
-                    match result {
-                        Ok(Some(id)) => started.push(id),
-                        Ok(None) => (),
-                        Err(e) => failure = Some(e),
-                    }
-                }
-                if let Some(e) = failure {
-                    for old in started.into_iter().rev() {
-                        let _ = mutate("kill", old);
-                    }
-                    return Err(e);
-                }
-            }
-        }
+        start_all(record, &names.into_iter().collect())?;
     }
+    Ok(())
+}
+/// Start the given containers of one project again after a WSL restart.
+pub fn resume(project: &str, ids: &[String]) -> Result<()> {
+    key(project)?;
+    let dir = Path::new(ROOT).join("projects").join(project);
+    let _guard = lock(&dir)?;
+    let record = read(&dir.join("project.json"))?;
+    let known: BTreeMap<String, Value> = serde_json::from_value(record["ids"].clone())?;
+    let names = known
+        .into_iter()
+        .filter(|(_, id)| id.as_str().is_some_and(|id| ids.iter().any(|i| i == id)))
+        .map(|(name, _)| name)
+        .collect::<BTreeSet<_>>();
+    start_all(&record, &names)?;
     Ok(())
 }
 pub fn rebuild(service: &str) -> Result<()> {
     key(service)?;
     run(&["up".into(), "--build".into(), "-d".into(), service.into()])
 }
-pub fn run(args: &[String]) -> Result<()> {
-    let (file, project, i) = source(args)?;
-    let cmd = args
-        .get(i)
-        .context("Expected up -d, down, start, stop, restart, config, logs or ps")?
-        .as_str();
-    let mut flags = &args[i + 1..];
-    let rebuild = cmd == "up" && flags.first().is_some_and(|v| v == "--build");
-    let mut target = None;
-    if rebuild {
-        flags = &flags[1..];
-        if flags.len() == 2 {
-            target = Some(flags[1].clone());
-            flags = &flags[..1];
+fn show_logs(project: &str, flags: &[String]) -> Result<()> {
+    let mut follow = false;
+    let mut lines = None;
+    let mut only = vec![];
+    let mut it = flags.iter();
+    while let Some(f) = it.next() {
+        match f.as_str() {
+            "-f" | "--follow" => follow = true,
+            "--tail" | "-n" => {
+                let n = it.next().context("Missing line count")?;
+                lines = if n == "all" { None } else { Some(n.parse()?) };
+            }
+            name => {
+                key(name)?;
+                only.push(name);
+            }
         }
     }
+    let rows = rows()?
+        .into_iter()
+        .filter(|r| {
+            r["Project"] == project && (only.is_empty() || only.iter().any(|n| r["Service"] == *n))
+        })
+        .collect::<Vec<_>>();
+    ensure!(!rows.is_empty() || only.is_empty(), "Unknown service");
+    let one = |row: &Value, prefix: bool| {
+        let prefix = if prefix {
+            format!("{} | ", row["Service"].as_str().unwrap_or(""))
+        } else {
+            String::new()
+        };
+        logs::show(
+            &container(row["ID"].as_str().unwrap()),
+            lines,
+            follow,
+            &prefix,
+        )
+    };
+    if !follow {
+        return rows.iter().try_for_each(|r| one(r, only.len() != 1));
+    }
+    std::thread::scope(|scope| {
+        rows.iter()
+            .map(|r| scope.spawn(|| one(r, rows.len() > 1)))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .try_for_each(|j| {
+                j.join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("Log thread failed")))
+            })
+    })
+}
+struct Flags {
+    build: bool,
+    orphans: bool,
+    volumes: bool,
+    names: Vec<String>,
+}
+fn flags(cmd: &str, args: &[String]) -> Result<Flags> {
+    let mut out = Flags {
+        build: false,
+        orphans: false,
+        volumes: false,
+        names: vec![],
+    };
+    let mut detached = false;
+    for a in args {
+        match (cmd, a.as_str()) {
+            ("up", "-d" | "--detach") => detached = true,
+            ("up", "--build") => out.build = true,
+            ("up", "--remove-orphans") => out.orphans = true,
+            ("down", "-v" | "--volumes") => out.volumes = true,
+            ("up", name) if !name.starts_with('-') => {
+                key(name)?;
+                out.names.push(name.into())
+            }
+            _ => anyhow::bail!("Unsupported option {a} for compose {cmd}"),
+        }
+    }
+    ensure!(cmd != "up" || detached, "Use up -d for detached projects");
+    Ok(out)
+}
+fn print_rows(project: &str) -> Result<()> {
+    for row in rows()? {
+        if row["Project"] == project {
+            println!("{row}")
+        }
+    }
+    Ok(())
+}
+pub fn run(args: &[String]) -> Result<()> {
+    let options = source(args)?;
+    let file = &options.file;
+    let cmd = args
+        .get(options.verb)
+        .context("Expected up -d, down, start, stop, restart, config, logs or ps")?
+        .as_str();
     ensure!(
-        match cmd {
-            "up" => flags == ["-d"] || flags == ["--detach"],
-            "down" | "ps" | "config" | "logs" | "start" | "stop" | "restart" => flags.is_empty(),
-            _ => false,
-        },
-        "Unsupported Compose command or options. Use up -d for detached projects"
+        matches!(
+            cmd,
+            "up" | "down" | "ps" | "config" | "logs" | "start" | "stop" | "restart"
+        ),
+        "Unsupported Compose command {cmd}"
     );
+    let rest = &args[options.verb + 1..];
+    let flags = if cmd == "logs" {
+        flags(cmd, &[])?
+    } else {
+        flags(cmd, rest)?
+    };
     let folder = file.parent().context("Invalid project directory")?;
-    let candidate = project
+    let candidate = options
+        .project
         .or_else(|| folder.file_name()?.to_str())
         .context("Missing project name")?;
     if key(candidate).is_ok() {
         let dir = Path::new(ROOT).join("projects").join(candidate);
         let manifest = dir.join("project.json");
         if manifest.try_exists()? {
-            let _guard = lock(&dir)?;
             let record = read(&manifest)?;
             if record["imported"] == true {
                 ensure!(
@@ -611,124 +726,139 @@ pub fn run(args: &[String]) -> Result<()> {
                     "Imported project belongs to a different Compose file"
                 );
                 ensure!(
-                    !rebuild,
-                    "Rebuilding a captured writable root requires an explicit recreation"
+                    !flags.build && !flags.volumes && flags.names.is_empty(),
+                    "Rebuilding or partly changing an imported project requires an explicit recreation"
                 );
                 match cmd {
-                    "ps" | "logs" => {
-                        for row in rows()? {
-                            if row["Project"] == candidate {
-                                if cmd == "ps" {
-                                    println!("{row}")
-                                } else {
-                                    cli::run(&["logs".into(), row["ID"].as_str().unwrap().into()])?;
-                                }
-                            }
-                        }
-                    }
+                    "ps" => print_rows(candidate)?,
+                    "logs" => show_logs(candidate, rest)?,
                     "config" => println!(
                         "{}",
                         json!({"name":candidate,"services":record["order"],"imported":true})
                     ),
-                    _ => lifecycle(&record, if cmd == "down" { "stop" } else { cmd })?,
+                    _ => {
+                        let _guard = lock(&dir)?;
+                        lifecycle(&record, if cmd == "down" { "stop" } else { cmd }, None)?
+                    }
                 }
                 return Ok(());
             }
         }
     }
-    let raw = fs::read_to_string(&file)?;
-    let sum = Command::new("/usr/bin/sha256sum").arg(&file).output()?;
-    ensure!(sum.status.success(), "Could not fingerprint project");
-    let digest = String::from_utf8(sum.stdout)?
-        .split_whitespace()
-        .next()
-        .context("Missing file digest")?
-        .to_owned();
-    let mut plan = plan(
-        &raw,
-        project,
-        folder.file_name().and_then(|n| n.to_str()).unwrap_or(""),
-    )?;
+    let raw = fs::read_to_string(file)?;
+    let mut env = Env::new();
+    let mut env_files = options.env_files.clone();
+    if env_files.is_empty() && folder.join(".env").is_file() {
+        env_files.push(folder.join(".env"));
+    }
+    for path in env_files {
+        for (k, v) in project::dotenv(&fs::read_to_string(&path)?)? {
+            if let Some(v) = v {
+                env.insert(k, v);
+            }
+        }
+    }
+    let mut profiles = options.profiles.clone();
+    if let Some(list) = project::lookup(&env, "COMPOSE_PROFILES") {
+        profiles.extend(list.split(',').map(|p| p.trim().to_owned()));
+    }
+    let mut plan = project::plan(&raw, options.project, folder, &env, &profiles)?;
     if cmd == "config" {
         println!(
             "{}",
-            json!({"name":plan.name,"services":plan.order,"driver":plan.driver})
+            json!({"name":plan.name,"services":plan.order,"driver":plan.driver,"inactive":plan.inactive})
         );
         return Ok(());
+    }
+    if cmd == "ps" {
+        return print_rows(&plan.name);
+    }
+    // Following logs must not block other commands on the project.
+    if cmd == "logs" {
+        return show_logs(&plan.name, rest);
     }
     let dir = Path::new(ROOT).join("projects").join(&plan.name);
     mkdir(&dir)?;
     let _guard = lock(&dir)?;
     let manifest = dir.join("project.json");
+    let digest = sha(raw.as_bytes())?;
     let mut record = if manifest.exists() {
         let value = read(&manifest)?;
         ensure!(
             value["file"] == json!(file),
             "Project name already used in another folder"
         );
-        ensure!(
-            cmd != "up" || value["source"] == digest,
-            "Compose file changed. Run down before up"
-        );
         value
     } else {
-        if cmd == "down" || cmd == "ps" {
+        if cmd == "down" {
             return Ok(());
         }
         ensure!(cmd == "up", "Project not created");
-        json!({"file":file,"source":digest,"dependencies":plan.services.iter().map(|(k,v)|(k.clone(),v.conditions.clone())).collect::<BTreeMap<_,_>>(),"order":plan.order,"layers":plan.layers,"ids":{}})
+        json!({"file":file,"ids":{}})
     };
-    if rebuild {
-        let mut built = vec![];
-        for (name, service) in &mut plan.services {
-            if target.as_ref().is_some_and(|n| n != name) {
-                continue;
-            }
-            if let Some(path) = &service.build {
-                let tag = format!("{}-{}:{}", plan.name, name, &random_id()?[..12]);
-                builder::build(&tag, &folder.join(path))?;
-                built.push((name.clone(), tag));
-            }
-        }
-        ensure!(!built.is_empty(), "No matching build contexts");
-        for (name, tag) in built {
-            if let Some(id) = record["ids"][&name].as_str()
-                && Path::new(BASE).join(id).exists()
-            {
-                mutate("force-rm", id)?;
-            }
-            record["ids"][&name] = Value::Null;
-            record["built"][&name] = json!(tag);
-            write(&manifest, &record)?;
-        }
-    }
     if cmd == "up" {
-        for (name, service) in &mut plan.services {
-            if let Some(tag) = record["built"][name].as_str() {
-                let index = service
-                    .args
-                    .iter()
-                    .position(|v| v == &service.image)
-                    .context("Image argument missing")?;
-                service.args[index] = tag.to_string();
-                service.image = tag.to_string();
-            }
-        }
-        apply(&plan, folder, &manifest, &mut record)?
+        let names = plan.select(&flags.names)?;
+        let rebuild = if flags.build {
+            names
+                .iter()
+                .filter(|n| plan.services[*n].build.is_some())
+                .filter(|n| flags.names.is_empty() || flags.names.contains(n))
+                .cloned()
+                .collect::<BTreeSet<_>>()
+        } else {
+            BTreeSet::new()
+        };
+        ensure!(
+            !flags.build || !rebuild.is_empty(),
+            "No matching build contexts"
+        );
+        let legacy_same = record["source"] == digest;
+        apply(
+            &mut plan,
+            folder,
+            &manifest,
+            &mut record,
+            &Update {
+                names: &names,
+                rebuild: &rebuild,
+                remove_orphans: flags.orphans,
+                legacy_same,
+            },
+        )?;
+        record["source"] = json!(digest);
+        record["order"] = json!(plan.order);
+        record["deps"] = json!(
+            plan.services
+                .iter()
+                .map(|(k, v)| (k, &v.deps))
+                .collect::<BTreeMap<_, _>>()
+        );
+        record["dependencies"] = json!(
+            plan.services
+                .iter()
+                .map(|(k, v)| (k, &v.conditions))
+                .collect::<BTreeMap<_, _>>()
+        );
+        write(&manifest, &record)?;
+        return lifecycle(&record, cmd, Some(&names));
     }
-    if cmd == "ps" || cmd == "logs" {
-        for row in rows()? {
-            if row["Project"] == plan.name {
-                if cmd == "ps" {
-                    println!("{row}")
-                } else {
-                    cli::run(&["logs".into(), row["ID"].as_str().unwrap().into()])?
-                }
-            }
-        }
-        return Ok(());
+    // An interrupted first up may have stopped before the order was stored.
+    if record["order"].is_null() {
+        record["order"] = json!(plan.order);
     }
-    lifecycle(&record, cmd)?;
+    if cmd != "down" && cmd != "stop" {
+        // Only services that were created can start.
+        let made = plan
+            .order
+            .iter()
+            .chain(record["ids"].as_object().into_iter().flat_map(|m| m.keys()))
+            .filter(|n| existing(&record, n).is_ok_and(|id| id.is_some()))
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        ensure!(!made.is_empty(), "Incomplete project, run up");
+        return lifecycle(&record, cmd, Some(&made));
+    }
+    lifecycle(&record, cmd, None)?;
     if cmd == "down" {
         let net = format!("core-{}-default", plan.name);
         let marker = Path::new(ROOT).join("networks").join(&net).join("id");
@@ -739,6 +869,14 @@ pub fn run(args: &[String]) -> Result<()> {
             );
             resources::run("network", &["rm".into(), net])?;
         }
+        if flags.volumes {
+            for volume in record["volumes"].as_array().into_iter().flatten() {
+                let name = volume.as_str().context("Invalid volume")?;
+                if Path::new(ROOT).join("volumes").join(name).is_dir() {
+                    resources::run("volume", &["rm".into(), name.into()])?;
+                }
+            }
+        }
         fs::remove_file(manifest)?;
     }
     Ok(())
@@ -746,39 +884,53 @@ pub fn run(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn graph(edges: &[(&str, &[&str])]) -> (BTreeSet<String>, BTreeMap<String, Vec<String>>) {
+        let deps = edges
+            .iter()
+            .map(|(n, d)| (n.to_string(), d.iter().map(|s| s.to_string()).collect()))
+            .collect::<BTreeMap<_, _>>();
+        (deps.keys().cloned().collect(), deps)
+    }
     #[test]
-    fn ordered() {
-        let p = plan(
-            "services:\n  api: {image: busybox, depends_on: [db]}\n  db: {image: busybox}\n  worker: {image: busybox}",
-            None,
-            "test",
-        )
+    fn slow_services_only_hold_back_their_dependents() {
+        let (names, deps) = graph(&[
+            ("slow", &[]),
+            ("app", &["slow"]),
+            ("fast", &[]),
+            ("next", &["fast"]),
+        ]);
+        let log = Mutex::new(vec![]);
+        schedule(&names, &deps, &|_, _| Ok(()), &|n| {
+            if n == "slow" {
+                // Finishes only after an unrelated chain has completed.
+                let begin = Instant::now();
+                while !log.lock().unwrap().contains(&"next".to_string()) {
+                    ensure!(begin.elapsed() < Duration::from_secs(5), "blocked");
+                    sleep();
+                }
+            }
+            log.lock().unwrap().push(n.to_owned());
+            Ok(())
+        })
         .unwrap();
-        assert_eq!(p.order, ["db", "worker", "api"]);
-        assert_eq!(p.layers[0], ["db", "worker"]);
+        assert_eq!(log.into_inner().unwrap(), ["fast", "next", "slow", "app"]);
     }
     #[test]
-    fn compose_build() {
-        let p = plan("services: {web: {build: {context: ./web}}}", None, "demo").unwrap();
-        assert_eq!(p.services["web"].image, "demo-web:latest");
-        assert_eq!(p.services["web"].build.as_deref(), Some(Path::new("./web")));
-        assert!(
-            plan(
-                "services: {web: {build: {context: ., args: {x: y}}}}",
-                None,
-                "demo"
-            )
-            .is_err()
-        );
+    fn failures_cancel_dependents() {
+        let (names, deps) = graph(&[("a", &[]), ("b", &["a"]), ("c", &["b"])]);
+        let ran = Mutex::new(vec![]);
+        let err = schedule(&names, &deps, &|_, _| Ok(()), &|n| {
+            ran.lock().unwrap().push(n.to_owned());
+            anyhow::bail!("broken")
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("Service a: broken"));
+        assert_eq!(ran.into_inner().unwrap(), ["a"]);
     }
     #[test]
-    fn invalid() {
-        for raw in [
-            "services: {web: {image: a, privileged: true}}",
-            "services: {web: {image: a, depends_on: [web]}}",
-            "services: {web: {image: a, volumes: ['/tmp:/data']}}",
-        ] {
-            assert!(plan(raw, None, "test").is_err());
-        }
+    fn older_records_keep_their_layers() {
+        let record = json!({"layers":[["db"],["api","web"]]});
+        assert!(dependencies(&record, "db").unwrap().is_empty());
+        assert_eq!(dependencies(&record, "web").unwrap(), ["db"]);
     }
 }

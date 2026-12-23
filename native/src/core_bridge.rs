@@ -43,11 +43,18 @@ pub fn allocate(stage: &Path, dir: &Path, net: &str, id: &str) -> Result<PathBuf
     }
     Ok(net_path(&endpoint(id)))
 }
+fn mac(addr: Ipv4Addr) -> String {
+    let [a, b, c, d] = addr.octets();
+    format!("02:42:{a:02x}:{b:02x}:{c:02x}:{d:02x}")
+}
 fn setup_link(ns: &str, sw: &str, ip_addr: &str, id: &str, iface: &str) -> Result<()> {
     let peer = format!("v{}", &id[..13]);
     ip(&["-n", ns, "link", "set", "lo", "up"])?;
+    // A replacement may reuse the address. Neighbors keep reaching it because
+    // the hardware address follows the IP instead of being random.
+    let mac = mac(ip_addr.parse()?);
     ip(&[
-        "-n", ns, "link", "add", iface, "type", "veth", "peer", "name", &peer,
+        "-n", ns, "link", "add", iface, "address", &mac, "type", "veth", "peer", "name", &peer,
     ])?;
     ip(&["-n", ns, "link", "set", &peer, "netns", sw])?;
     ip(&["-n", sw, "link", "set", &peer, "master", "br0", "up"])?;
@@ -227,6 +234,10 @@ async fn relay(listener: tokio::net::TcpListener, port: u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stable_hardware_address() {
+        assert_eq!(mac(Ipv4Addr::new(10, 89, 0, 17)), "02:42:0a:59:00:11");
+    }
     #[test]
     fn local_only() {
         assert_eq!(port("127.0.0.1:8080:80/tcp").unwrap(), (8080, 80));

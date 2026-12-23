@@ -100,7 +100,9 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         let tmp = dir.join("archive.tar");
         if let Some(a) = &mut transfer {
-            File::create_new(dir.join("rootfs/archive.tar"))?;
+            overlay::with(&dir, || {
+                Ok(File::create_new(dir.join("rootfs/archive.tar"))?)
+            })?;
             let mut stage = File::create_new(&tmp)?;
             if a.input {
                 std::io::copy(&mut a.file, &mut stage)?;
@@ -110,7 +112,10 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         write(&config, &spec)?;
         mkdir(Path::new(LIVE))?;
-        check(crun().current_dir(&dir).args(["run", &id]))?;
+        let mut run = crun();
+        run.current_dir(&dir).args(["run", &id]);
+        overlay::attach(&mut run, &dir)?;
+        check(&mut run)?;
         if let Some(a) = &mut transfer
             && !a.input
         {

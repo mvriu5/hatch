@@ -176,19 +176,68 @@ pub fn run(kind: &str, args: &[String]) -> Result<()> {
     }
     Ok(())
 }
-fn target(root: &Path, dest: &str) -> Result<()> {
+/// Split NAME:/dest[:mode] or /source:/dest[:mode], including C:\source:/dest.
+pub fn split(raw: &str) -> Result<(&str, &str, bool)> {
+    let drive =
+        raw.as_bytes().get(1) == Some(&b':') && matches!(raw.as_bytes().get(2), Some(b'/' | b'\\'));
+    let skip = if drive { 2 } else { 0 };
+    let at = raw[skip..]
+        .find(':')
+        .context("Use NAME:/destination[:ro]")?
+        + skip;
+    let (dest, mode) = raw[at + 1..]
+        .split_once(':')
+        .unwrap_or((&raw[at + 1..], "rw"));
+    let mut writable = true;
+    for option in mode.split(',') {
+        match option {
+            "ro" => writable = false,
+            // Consistency hints of Docker Desktop have no effect on Linux.
+            "rw" | "z" | "cached" | "delegated" | "consistent" => {}
+            _ => anyhow::bail!("Expected ro or rw"),
+        }
+    }
+    Ok((&raw[..at], dest, writable))
+}
+/// Host directories that would expose the runtime or the whole system.
+fn host_source(raw: &str) -> Result<PathBuf> {
+    let path = compose::path_arg(raw)?
+        .canonicalize()
+        .with_context(|| format!("Bind source {raw} missing"))?;
+    ensure!(
+        path != Path::new("/")
+            && ![
+                "/proc",
+                "/sys",
+                "/dev",
+                "/run",
+                "/boot",
+                "/etc",
+                "/var/lib/hatch"
+            ]
+            .iter()
+            .any(|p| path.starts_with(p) || Path::new(p).starts_with(&path)),
+        "Protected bind source {raw}"
+    );
+    Ok(path)
+}
+fn target(root: &Path, dest: &str, bind: bool, file: bool) -> Result<()> {
     let mut path = root.to_path_buf();
     let tail = dest
         .strip_prefix('/')
         .context("Absolute volume destination required")?;
-    ensure!(
-        !matches!(
-            tail.split('/').next(),
-            Some("proc" | "sys" | "dev" | "run" | "etc" | "bin" | "sbin" | "lib" | "lib64" | "usr")
-        ),
-        "Protected destination"
-    );
-    for part in tail.split('/') {
+    // Projects often mount single configuration files below /etc or /usr.
+    let protected = match tail.split('/').next() {
+        Some("proc" | "sys" | "dev") => true,
+        Some("run" | "etc" | "bin" | "sbin" | "lib" | "lib64" | "usr") => {
+            !bind || !tail.contains('/')
+        }
+        _ => false,
+    };
+    ensure!(!protected, "Protected destination");
+    let count = tail.split('/').count();
+    for (i, part) in tail.split('/').enumerate() {
+        let leaf = file && i + 1 == count;
         ensure!(
             !matches!(part, "" | "." | "..")
                 && part
@@ -198,7 +247,11 @@ fn target(root: &Path, dest: &str) -> Result<()> {
         );
         path.push(part);
         match fs::symlink_metadata(&path) {
+            Ok(meta) if leaf => ensure!(meta.is_file(), "Destination must be a regular file"),
             Ok(meta) => ensure!(meta.is_dir(), "Destination must be a real directory"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && leaf => {
+                File::create_new(&path)?;
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&path)?,
             Err(e) => return Err(e.into()),
         }
@@ -211,30 +264,87 @@ pub fn attach(
     spec: &mut Value,
     net: &str,
     vols: &[&str],
+    tmpfs: &[&str],
 ) -> Result<Vec<Value>> {
+    let root = stage.join("rootfs");
     let mut result: Vec<Value> = vec![];
-    for v in vols {
-        let mut parts = v.split(':');
-        let name = parts.next().unwrap();
-        let dest = parts.next().context("Use NAME:/destination[:ro]")?;
-        let mode = parts.next().unwrap_or("rw");
-        ensure!(
-            matches!(mode, "ro" | "rw") && parts.next().is_none(),
-            "Expected ro or rw"
-        );
-        let src = resource(VOLUME, name)?.join("data");
-        ensure!(src.is_dir(), "Create the named volume first");
-        for m in &result {
-            let prev = Path::new(m["Destination"].as_str().unwrap());
+    let mut mounts = vec![];
+    for t in tmpfs {
+        let (dest, options) = t.split_once(':').unwrap_or((t, ""));
+        let mut list = vec!["nosuid".to_owned(), "nodev".into()];
+        for o in options.split(',').filter(|o| !o.is_empty()) {
             ensure!(
-                !prev.starts_with(dest) && !Path::new(dest).starts_with(prev),
-                "Overlapping mounts"
+                matches!(o, "rw" | "ro" | "noexec" | "exec")
+                    || o.split_once('=').is_some_and(|(k, v)| matches!(
+                        k,
+                        "size" | "mode" | "uid" | "gid"
+                    ) && v
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric())),
+                "Unsupported tmpfs option {o}"
             );
+            list.push(o.into());
         }
-        target(&stage.join("rootfs"), dest)?;
-        spec["mounts"].as_array_mut().context("Missing mounts")?.push(json!({"destination":dest,"type":"bind","source":src,"options":["bind","nosuid","nodev","noexec",mode]}));
-        result.push(json!({"Type":"volume","Name":name,"Source":src,"Destination":dest,"Driver":"hatch-core","Mode":mode,"RW":mode=="rw"}));
+        mounts.push((
+            dest.to_owned(),
+            true,
+            false,
+            json!({"destination":dest,"type":"tmpfs","source":"tmpfs","options":list}),
+        ));
     }
+    for v in vols {
+        let (source, dest, writable) = split(v)?;
+        let mode = if writable { "rw" } else { "ro" };
+        let bind = !valid(source);
+        let (src, options) = if bind {
+            let src = host_source(source)?;
+            (src, json!(["bind", "nosuid", "nodev", mode]))
+        } else {
+            let src = resource(VOLUME, source)?.join("data");
+            ensure!(src.is_dir(), "Create the named volume first");
+            // Let a service user write to a new volume like in the image itself.
+            if fs::read_dir(&src)?.next().is_none()
+                && let Some(tail) = dest.strip_prefix('/')
+                && let Ok(meta) =
+                    overlay::with(stage, || Ok(fs::symlink_metadata(root.join(tail))?))
+                && meta.is_dir()
+            {
+                use std::os::unix::fs::MetadataExt;
+                std::os::unix::fs::chown(&src, Some(meta.uid()), Some(meta.gid()))?;
+                fs::set_permissions(&src, meta.permissions())?;
+            }
+            (src, json!(["bind", "nosuid", "nodev", "noexec", mode]))
+        };
+        let file = src.is_file();
+        result.push(json!({"Type":if bind{"bind"}else{"volume"},"Name":if bind{Value::Null}else{json!(source)},"Source":src,"Destination":dest,"Driver":if bind{""}else{"hatch-core"},"Mode":mode,"RW":writable}));
+        mounts.push((
+            dest.to_owned(),
+            bind,
+            file,
+            json!({"destination":dest,"type":"bind","source":src,"options":options}),
+        ));
+    }
+    // A parent has to be mounted before anything nested below it.
+    mounts.sort_by_key(|m| m.0.matches('/').count());
+    for (i, m) in mounts.iter().enumerate() {
+        ensure!(
+            !mounts[..i].iter().any(|o| o.0 == m.0),
+            "Duplicate mount destination {}",
+            m.0
+        );
+    }
+    if !mounts.is_empty() {
+        overlay::with(stage, || {
+            for (dest, bind, file, _) in &mounts {
+                target(&root, dest, *bind, *file)?;
+            }
+            Ok(())
+        })?;
+    }
+    spec["mounts"]
+        .as_array_mut()
+        .context("Missing mounts")?
+        .extend(mounts.into_iter().map(|m| m.3));
     if net != "none" {
         let network = resource(NETWORK, net)?;
         let path = if network.join("bridge").try_exists()? {
@@ -309,7 +419,24 @@ mod tests {
             "relative",
             "/etc/passwd",
         ] {
-            assert!(target(Path::new("/"), d).is_err())
+            assert!(target(Path::new("/"), d, false, false).is_err())
         }
+        for d in ["/proc/x", "/dev/null", "/etc", "/usr", "/../x"] {
+            assert!(target(Path::new("/"), d, true, true).is_err())
+        }
+        for s in ["/", "/etc/passwd", "/run", "/var/lib", "/proc/self"] {
+            assert!(host_source(s).is_err())
+        }
+    }
+    #[test]
+    fn mount_syntax() {
+        assert_eq!(split("data:/x").unwrap(), ("data", "/x", true));
+        assert_eq!(split("/a:/x:ro").unwrap(), ("/a", "/x", false));
+        assert_eq!(
+            split("C:\\src:/x:ro,cached").unwrap(),
+            ("C:\\src", "/x", false)
+        );
+        assert!(split("data").is_err());
+        assert!(split("data:/x:exec").is_err());
     }
 }

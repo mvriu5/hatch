@@ -42,6 +42,24 @@ The chart's persistent Node.js SDK client measured median starts of 8.70 ms by I
 
 The [preceding high-load comparison](https://github.com/mvriu5/hatch/blob/1392300/docs/benchmarks.json) recorded 110.85 ms for Core at 99.89% active CPU. The different system load prevents attributing the entire difference to code changes.
 
+### Container creation and Compose
+
+The chart starts existing containers. Creating them and waiting for health checks took far longer in practice. [measure-setup.py](../scripts/measure-setup.py) alternates two workers in one run on an idle Ubuntu, inside a private catalog. It compared 1c01e3a with the version that introduced overlay roots on 2026-12-23. The table shows medians of five rounds. The range is in parentheses.
+
+| Operation | Before | After |
+| --- | ---: | ---: |
+| Create an nginx container (107 MiB image) | 191 ms (185–233) | 7.6 ms (6.6–32) |
+| Disk space of that container | 106 MiB | 0.04 MiB |
+| Compose `up` of four services with health checks and one dependent | 3089 ms (3061–3192) | 487 ms (486–582) |
+| Warm start through a Linux session, 25 samples | 6.1 ms (5.7–9.5) | 7.4 ms (7.2–9.3) |
+
+A start now mounts the overlay, which adds about 1.3 ms. The Compose health checks use a two-second interval. Much of that gain comes from the early probes and grows with the interval. The Windows chart predates this change and was not measured again.
+
+~~~bash
+# Ubuntu root, in the scripts directory
+bash core-isolated.sh busybox:1.37 nginx:1.31.10-alpine-otel -- python3 "$PWD/measure-setup.py" OLD_WORKER NEW_WORKER
+~~~
+
 ### Device filter caching
 
 The worker creates a private mount namespace for isolated Core starts. Inside it, crun can reuse its cgroup device program between starts while applying each container's own rules. The host mount table stays unchanged. Named networks retain their existing mount path. Hosts that cannot create the private mount continue with ordinary crun setup. Stopping the worker releases its namespace reference.
@@ -66,7 +84,7 @@ The earlier 21-round run used concurrent background activity. A CPU utilization 
 
 In an [earlier complete 21-round run](core-first-run.csv) before the mixed inventory and monitor upgrade fixes, the Core median was 60.14 ms, native was 77.69 ms and Docker Desktop was 240.50 ms. System load varied substantially. The difference between runs cannot be attributed to the code changes alone. During separate checks the cached task median was 0.16 ms across 101 requests and the HTTP resume median was 4.037 ms across nine requests.
 
-Core uses the same executable, image digest, isolation settings, process command and rotating test order. It reads running IDs from its own catalog. The native inventory can include both backends. The SDK series uses the containerd-backed native path. CLI measurements exclude image import and container creation. Core copies the filesystem at creation, which increases setup time and disk space on filesystems without reflinks.
+Core uses the same executable, image digest, isolation settings, process command and rotating test order. It reads running IDs from its own catalog. The native inventory can include both backends. The SDK series uses the containerd-backed native path. CLI measurements exclude image import and container creation. At that time Core copied the filesystem at creation.
 
 Run `pwsh -File scripts/measure-core.ps1` separately for the PowerShell command in an existing shell. It measures through the validated pipe response and verifies the running ID after each sample. Use `bash scripts/core-smoke.sh` as Ubuntu root to verify execution with the containerd socket hidden inside a private mount namespace.
 
@@ -213,6 +231,8 @@ The highest value is about 0.5% of one core. The default interval should cost ab
 The medians differ by 0.5 to 2.8 ms, which is within the spread of each build. The Linux worker grew from 2.4 to 6.7 MB, mostly because of TLS. The charts above were not measured again.
 
 ## Development
+
+Run the Core checks as Ubuntu root with `bash scripts/core-checks.sh`. They need the images `busybox:1.37`, `nginx:1.31.10-alpine-otel` and `docker.io/library/postgres:16-alpine` in Core, plus BuildKit. Each check runs in its own temporary catalog, so existing containers stay untouched. Set `HATCH_BIN` to test a worker before installing it. `core-upgrade.sh` compares against an earlier worker in `OLD_BIN`.
 
 ~~~powershell
 cargo fmt --check

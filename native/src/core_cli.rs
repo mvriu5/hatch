@@ -179,17 +179,13 @@ fn action(args: &[String]) -> Result<bool> {
             };
             let dir = Path::new(BASE).join(id);
             if op == "logs" {
-                if !dir.join("output").exists() {
-                    return Ok(true);
-                }
-                let mut cmd = Command::new("/usr/bin/tail");
                 let n = rest
                     .windows(2)
                     .find(|p| p[0] == "--tail")
                     .map(|p| p[1].parse::<usize>())
                     .transpose()?;
-                cmd.arg("-n").arg(n.map_or("+1".into(), |n| n.to_string()));
-                check(cmd.arg(dir.join("output")))?;
+                let follow = rest.iter().any(|a| a == "-f" || a == "--follow");
+                logs::show(&dir, n, follow, "")?;
             } else {
                 let mut grace = None;
                 loop {
@@ -249,7 +245,9 @@ pub fn dispatch(args: &[String], sub: &[String]) -> Result<bool> {
     {
         for dir in dirs(IMAGES)? {
             let image = read(&dir.join("image"))?;
-            let name = image["ref"].as_str().context("Missing image reference")?;
+            let Some(name) = image["ref"].as_str() else {
+                continue;
+            };
             let info = &image["info"][0];
             let (repo, tag) = name
                 .rsplit_once(':')
@@ -328,13 +326,12 @@ pub fn run(args: &[String]) -> Result<()> {
             run(&["rmi".into(), key.clone()])?
         }
         [op, sep, key] if op == "pull" && sep == "--" => image::pull(key)?,
-        [op, flag, tag, sep, dir] if op == "build" && flag == "--tag" && sep == "--" => {
-            builder::build(tag, &compose::path_arg(dir)?)?
+        [op, rest @ ..] if op == "build" => {
+            let (tag, recipe) = builder::Recipe::parse(rest)?;
+            builder::build(&tag, &recipe)?;
         }
+        [op, rest @ ..] if op == "cache" => cache::run(rest)?,
         [op, flag, rest @ ..] if op == "run" && flag == "--rm" => once::run(rest)?,
-        [op, flag, tag, dir] if op == "build" && matches!(flag.as_str(), "-t" | "--tag") => {
-            builder::build(tag, &compose::path_arg(dir)?)?
-        }
         [op, flag, rest @ ..] if op == "run" && matches!(flag.as_str(), "-d" | "--detach") => {
             let id = image::create_for(rest, None)?;
             if let Err(e) = mutate("start", &id) {
@@ -408,15 +405,14 @@ pub fn run(args: &[String]) -> Result<()> {
             }
         }
         [op, img] if op == "rmi" => {
-            let _guard = catalog()?;
-            let path = image::find(img)?;
-            let trash = Stage(Path::new(IMAGES).join(format!(".removed-{}", random_id()?)));
-            fs::rename(path, &trash.0)?;
+            image::untag(img)?;
             println!("{img}");
         }
         [op] if op == "images" => {
             for dir in dirs(IMAGES)? {
-                println!("{}", read(&dir.join("image"))?["ref"].as_str().unwrap())
+                if let Some(name) = read(&dir.join("image"))?["ref"].as_str() {
+                    println!("{name}")
+                }
             }
         }
         [op, rest @ ..] if op == "create" => image::create(rest)?,

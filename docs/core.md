@@ -20,7 +20,18 @@ Use `hatch daemon --core-only` to disable Docker operations on the inventory pip
 
 The standalone CLI supports detached `run -d` and synchronous, network-disabled `run --rm` jobs. Diffy can use these for file listings and TAR transfers. Only a single regular Windows archive file under `/mnt` can be staged at `/archive.tar`. Export requires an empty file. Core supports `backup VOLUME SNAPSHOT`, `clone VOLUME NEW_VOLUME` and `restore SNAPSHOT NEW_VOLUME`. Stop writers before copying. Use trusted local snapshots.
 
-New Core services default to a read-only root and no capabilities. Use `--writable` for a private writable container root, or `read_only: false` in Compose. For example, the standard nginx configuration writes to `/var/cache/nginx` and fails in this mode. See [migration](migration.md) for the supported transition.
+New Core services default to a read-only root and no capabilities. Use `--writable` for a private writable container root, or `read_only: false` in Compose. See [migration](migration.md) for the supported transition.
+
+### Images that start as root
+
+Many official images start as root, change file ownership and then switch to a service user. The default settings block this. For example, nginx and Postgres exit with `chown: Operation not permitted`. Grant only what the image needs, or Docker's default set at once.
+
+```powershell
+hatch core run -d --writable --cap-add CHOWN --cap-add SETUID --cap-add SETGID nginx:1.31.10-alpine-otel
+hatch core run -d --writable --cap-add DEFAULT nginx:1.31.10-alpine-otel
+```
+
+`--cap-add` accepts the 14 capabilities in Docker's default set. Broader ones such as `SYS_ADMIN` are rejected. `--cap-drop NAME` removes one from `DEFAULT`. Seccomp and no-new-privileges stay active. Use `--user USER[:GROUP]` to run as another user from the image or a numeric ID. `--entrypoint`, `--workdir` and `--tmpfs` are also available.
 
 ## Local builds
 
@@ -33,9 +44,11 @@ hatch core logs core-demo
 hatch core rm -f core-demo
 ```
 
-Use a fresh tag and a local directory containing a Dockerfile. Hatch starts a temporary BuildKit OCI worker with crun, exports Linux amd64 to an OCI layout and imports the result directly. The worker and its temporary cache are removed after the build. BuildKit may use host networking during builds. Only use trusted build contexts and Dockerfiles. Runtime network policy applies to the resulting containers.
+Use a local directory containing a Dockerfile. `-f FILE`, `--build-arg KEY=value` and `--target STAGE` are supported. Hatch starts a temporary BuildKit OCI worker with crun, exports Linux amd64 to an OCI layout and imports the result directly. The worker stops after the build. Its cache stays in `/var/lib/hatch/core/cache` so that the next build only repeats changed steps. BuildKit limits it to about 10 GB. Building an existing tag moves the tag. Containers keep the image they were created from. One build runs at a time. BuildKit may use host networking during builds. Only use trusted build contexts and Dockerfiles. Runtime network policy applies to the resulting containers.
 
-Compose accepts a local `build: ./directory` or `build.context` and builds missing images. Existing tags are reused. Choose a new tag after edits. Custom Dockerfile paths, build arguments and automatic rebuilds remain outside this subset. Use `bash scripts/core-build.sh` as WSL root for a local scratch build and volume clone test.
+Compose accepts `build: ./directory` or a mapping with `context`, `dockerfile`, `args` and `target`. It builds missing images and rebuilds when these settings change. Run `up -d --build` after editing source files. An unchanged result keeps the running container.
+
+Pulled layers are cached as well, up to 5 GB. `hatch core cache` prints both sizes and `hatch core cache prune` deletes them.
 
 ## Adding Core to an existing installation
 
@@ -128,9 +141,34 @@ hatch core exec core-demo-client-1 wget -qO- http://web:8080/
 hatch core compose down
 ```
 
-Core pulls missing images anonymously. It starts up to four services at a time in dependency order. Dependencies wait for process start, without application readiness checks. Service names resolve through a generated hosts file. Repeating `up -d` reuses containers. Use `down` before applying changes to the file. This removes project containers and their bridge and preserves named volumes such as `core-demo-site`.
+Core pulls missing images anonymously. Each service starts as soon as its own dependencies are ready, with up to four starts at a time. Service names resolve through a generated hosts file.
 
-Use `-f FILE` and `-p PROJECT` before the verb. Other verbs are `start`, `restart`, `stop` and `logs`. The preview accepts one file, a list-form command, environment values, named volumes, loopback TCP ports, memory limits and simple dependencies. Core supports `restart`, `healthcheck` with `CMD` or `CMD-SHELL`, and `depends_on` with `service_started`, `service_healthy` or `service_completed_successfully`. Dependency waits time out after 180 seconds. Advanced builds, interpolation, profiles and custom networks require Docker Compose. Project names must be unique. Keep the file available for lifecycle commands.
+Repeating `up -d` compares every service with its running container. Only services with changed settings or a new image are stopped and recreated. `up -d SERVICE` limits this to a service and its dependencies. Services that disappeared from the file keep running until you add `--remove-orphans`. `down` kills and removes project containers and their bridge and preserves volumes such as `core-demo-site`. Run `stop` first if a database should shut down cleanly. `down -v` also **deletes the project's volumes**.
+
+Use `-f FILE`, `-p PROJECT`, `--env-file FILE` and `--profile NAME` before the verb. Other verbs are `start`, `restart`, `stop` and `logs [-f] [--tail N] [SERVICE]`. Unknown keys are errors.
+
+| Area | Supported |
+| --- | --- |
+| Process | `command` and `entrypoint` as list or string, `user`, `working_dir`, `cap_add`, `cap_drop` |
+| Variables | `.env`, `env_file`, `environment`, `$VAR`, `${VAR:-default}`, `${VAR:?message}`, `${VAR:+value}` |
+| Files | named volumes, bind mounts such as `./src:/app`, unnamed volumes such as `/app/node_modules`, long mount syntax, `tmpfs` |
+| Selection | `profiles`, `--profile`, `COMPOSE_PROFILES` |
+| Reuse | YAML anchors, merge keys and `x-` extensions |
+
+Variables come from Ubuntu's environment first, then from `.env`. Variables of your PowerShell session are not passed on. Bind mounts resolve relative to the Compose file. Missing directories inside the project are created. System paths such as `/etc` and `/run` cannot be mounted. A mounted Windows folder works, but file access is slower than inside Ubuntu. Volumes that an image declares are created automatically as `core-PROJECT-SERVICE-PATH`.
+
+Set `x-hatch: compatible` to run a file written for Docker. Its services then get a writable root and Docker's default capabilities unless they set `read_only: true` or `cap_drop: [ALL]`. Use it for trusted images only.
+
+```yaml
+x-hatch: compatible
+services:
+  db:
+    image: postgres:16-alpine
+    environment: {POSTGRES_PASSWORD: "${DB_PASSWORD:-local}"}
+    healthcheck: {test: pg_isready -U postgres}
+```
+
+Core supports `restart`, `healthcheck` with `CMD` or `CMD-SHELL`, and `depends_on` with `service_started`, `service_healthy` or `service_completed_successfully`. Dependency waits time out after 180 seconds. Until the first regular interval has passed, Core probes more often to notice a healthy service early. Failed early probes do not count. Several Compose files, custom networks, secrets and configs require Docker Compose. Project names must be unique. Keep the file available for lifecycle commands.
 
 ## Outbound traffic
 
@@ -175,16 +213,17 @@ hatch core rm -f $web
 hatch core network rm core-lab
 ```
 
-Volumes start empty and survive container removal. Mounts use `nodev,nosuid,noexec` and support `:ro` and `:rw`. Paths must be absolute directories without symlinks or overlapping mounts. Core rejects host bind sources and protected destinations. A stopped container still holds its references. Run `hatch core volume ls` to see stored volumes. `hatch core volume rm core-files` permanently deletes the example data.
+Volumes start empty and survive container removal. An empty volume takes over the owner and mode of its directory in the image. Volume mounts use `nodev,nosuid,noexec` and support `:ro` and `:rw`. Bind mounts with an absolute source path use `nodev,nosuid`. Destinations must be absolute paths without symlinks. Core rejects system directories as bind sources and protected destinations. A stopped container still holds its references. Run `hatch core volume ls` to see stored volumes. `hatch core volume rm core-files` permanently deletes the example data.
 
 Use distinct names across backends. Diffy can list mount associations through the shared inventory. Manage Core resources through `hatch core`. Docker volume backup, restore and Compose workflows remain on their existing backend. Run `wsl -d Ubuntu -u root --exec bash scripts/core-resources.sh` for the isolated HTTP and persistence tests.
 
 ## Limits and storage
 
 - By default each container has a private network namespace with no external networking, a read-only root, dropped capabilities, seccomp and no new privileges. Use `-e KEY=value` to override an environment variable.
-- Core keeps images and container copies in `/var/lib/hatch/core` and runtime state in `/run/hatch-core`. Creating a container copies the root filesystem. When reflinks are unavailable this costs a full copy in disk space and time. Removing an image with `hatch core rmi IMAGE` preserves existing containers. Combined logs have no rotation.
+- Core keeps images and container copies in `/var/lib/hatch/core` and runtime state in `/run/hatch-core`. A container only stores its changes above the shared image. The overlay mount exists in the private mount namespace of the container and ends with it. Filesystems without overlay support fall back to a full copy. Containers created by older versions keep their copy. Removing an image with `hatch core rmi IMAGE` preserves existing containers. Its files are deleted with the last of them.
+- Logs rotate at 10 MiB and keep one older part. Change this with `--log-max-size SIZE`. Follow a log with `hatch core logs -f [--tail N] NAME`.
 - Diffy uses the shared Hatch inventory. Core supports basic lifecycle actions and a subset of inspect templates and statistics. Core does not expose a Docker Engine socket.
-- Use `--restart no|always|unless-stopped|on-failure[:N]` and `--health-cmd`, `--health-interval`, `--health-timeout` and `--health-retries` for supervised services. Duration flags take integer ms, s or m. Manual stops cancel automatic restart. Policies run in the live monitor and do not restore services across host reboots. Test with `bash scripts/core-policy.sh`.
-- Use Docker Compose for advanced Compose options, general UDP and arbitrary host mounts. Existing containers stay on their original backend. Installing Core does not migrate data or stop any shared services.
+- Use `--restart no|always|unless-stopped|on-failure[:N]` and `--health-cmd`, `--health-interval`, `--health-timeout` and `--health-retries` for supervised services. Duration flags take integer ms, s or m. Manual stops cancel automatic restart. After a WSL restart, the worker resumes containers with `always` or `unless-stopped` that were running before. This happens when the Hatch daemon or a private session starts. Containers last started by an older version have to be started once first. Test with `bash scripts/core-policy.sh`.
+- Use Docker Compose for advanced Compose options and general UDP. Existing containers stay on their original backend. Installing Core does not migrate data or stop any shared services.
 
 Run `wsl -d Ubuntu -u root --exec bash scripts/core-smoke.sh` with the example image loaded to check lifecycle operations with the containerd socket hidden in a private mount namespace.

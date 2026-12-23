@@ -22,7 +22,7 @@ $hatch = (Resolve-Path .\target\release\hatch.exe).Path
 & $hatch core run --rm busybox:1.37 echo ready
 ~~~
 
-**Trust boundary** — Native operations run as root inside Ubuntu. Use trusted images, Compose files and build contexts. Containers share the Linux kernel. New containers default to read-only roots and dropped capabilities. Use `--writable` for a writable container root and named volumes for persistent data. Imported containers retain their original OCI permissions.
+**Trust boundary** — Native operations run as root inside Ubuntu. Use trusted images, Compose files and build contexts. Containers share the Linux kernel. New containers default to read-only roots and dropped capabilities. Use `--writable` for a writable container root, `--cap-add` for [images that start as root](docs/core.md#images-that-start-as-root) and named volumes for persistent data. Imported containers retain their original OCI permissions.
 
 ## Choose a runtime
 
@@ -36,13 +36,16 @@ The stores are separate. Installing Hatch does not move containers or change you
 
 ## Develop with Core
 
-Start with the [Compose example](docs/core.md#compose-in-rust). Core starts independent services in parallel, waits for healthy dependencies or completed jobs, resolves service names and publishes TCP ports on loopback. It can restart services after an exit. Outbound IPv4 TCP and DNS are opt-in. Local Dockerfile builds require [BuildKit](docs/core.md#local-builds).
+Start with the [Compose example](docs/core.md#compose-in-rust). Core starts independent services in parallel, waits for healthy dependencies or completed jobs, resolves service names and publishes TCP ports on loopback. After an edit, `up -d` only recreates changed services. Variables, `.env`, profiles, bind mounts and build arguments work as in Docker Compose. Services can restart after an exit and resume after a WSL restart. Outbound IPv4 TCP and DNS are opt-in. Local Dockerfile builds require [BuildKit](docs/core.md#local-builds).
 
 ~~~powershell
 & $hatch core compose up -d
 & $hatch core ps -a
+& $hatch core compose logs -f
 & $hatch core compose down
 ~~~
+
+For files written for Docker, set [`x-hatch: compatible`](docs/core.md#compose-in-rust). It grants a writable root and Docker's default capabilities.
 
 See the [command reference](docs/commands.md) for backups, project forks and the Node.js SDK. The [gateway guide](docs/gateway.md) covers local domains, HTTPS, sleep and wake, diagnostics and resource history.
 
@@ -69,7 +72,7 @@ For one-off checks in another shell, run `.\scripts\preview.ps1 native ps -a`. T
 
 **26.62 ms median Windows CLI start** for Hatch Core. All nine starts finished under 35 ms, with a range of 25.27–33.24 ms. Docker Desktop took 198.13 ms and Docker in WSL 2 took 235.80 ms at the median.
 
-The comparison ran on December 22, 2026 with 29 stopped containers already in the Core inventory. CPU usage averaged 10.34% immediately before the 36 measured starts and 26.85% during the operations. Every pre-start CPU reading was below 20%.
+The comparison ran on December 22, 2026 with 29 stopped containers already in the Core inventory. CPU usage averaged 10.34% immediately before the 36 measured starts and 26.85% during the operations. Every pre-start CPU reading was below 20%. It predates shared image layers, which cut [container creation](docs/performance.md#container-creation-and-compose) from 191 to 7.6 ms and add about 1.3 ms to a start.
 
 Each round starts a stopped container with networking disabled, verifies its ID and kills it. Hatch releases the stopped task during shutdown. The chart includes that cost in the kill measurement. CLI times include Windows process launch and end when each command returns. Engines are warm. The separate Hatch SDK row measures a start from an already running client over the Windows named pipe. Application readiness and WSL boot are outside this test.
 
