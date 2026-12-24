@@ -14,13 +14,27 @@ $h = (Resolve-Path .\target\release\hatch.exe).Path
 & $h core images
 ```
 
-Short image names resolve against Docker Hub. Use a fully qualified reference for other public registries. The pull uses Skopeo with anonymous access, verified HTTPS and Linux amd64 selection. It stores the converted OCI layout in a private temporary directory and imports the unpacked image under the supplied name. The recorded digest describes the OCI copy. Registry manifest conversion can change that digest. Use trusted images. Only the pull step needs registry access.
+Short image names resolve against Docker Hub. Use a fully qualified reference for other registries and [log in](#private-registries) for private ones. The pull uses Skopeo with verified HTTPS and Linux amd64 selection. It stores the converted OCI layout in a private temporary directory and imports the unpacked image under the supplied name. The recorded digest describes the OCI copy. Registry manifest conversion can change that digest. Use trusted images. Only the pull step needs registry access.
 
 Use `hatch daemon --core-only` to disable Docker operations on the inventory pipe. Both daemon modes serve the Core inventory. The explicit Docker CLI bridge is separate.
 
 The standalone CLI supports detached `run -d` and synchronous, network-disabled `run --rm` jobs. Diffy can use these for file listings and TAR transfers. Only a single regular Windows archive file under `/mnt` can be staged at `/archive.tar`. Export requires an empty file. Core supports `backup VOLUME SNAPSHOT`, `clone VOLUME NEW_VOLUME` and `restore SNAPSHOT NEW_VOLUME`. Stop writers before copying. Use trusted local snapshots.
 
 New Core services default to a read-only root and no capabilities. Use `--writable` for a private writable container root, or `read_only: false` in Compose. See [migration](migration.md) for the supported transition.
+
+### Private registries
+
+```powershell
+$env:REGISTRY_TOKEN | hatch core login ghcr.io -u USER --password-stdin
+hatch core pull ghcr.io/USER/app:1
+hatch core logout ghcr.io
+```
+
+Without `--password-stdin`, Hatch asks for the password. Passwords on the command line are rejected. Omit the registry for Docker Hub. Pulls, builds and Compose use the login. It is stored unencrypted in `/var/lib/hatch/core/auth/config.json`, readable by Ubuntu root only. Use a token with read access.
+
+### Stopping containers
+
+`stop` sends the image's stop signal and waits up to 10 seconds before it kills the container. Change this with `stop -t SECONDS` or `--stop-timeout` and `--stop-signal` at creation. A program that runs as the first process ignores TERM unless it handles the signal. `--init` starts a small process in front of it that passes signals on and cleans up finished child processes. `-i` keeps standard input open for programs that exit at the end of their input.
 
 ### Images that start as root
 
@@ -141,15 +155,21 @@ hatch core exec core-demo-client-1 wget -qO- http://web:8080/
 hatch core compose down
 ```
 
-Core pulls missing images anonymously. Each service starts as soon as its own dependencies are ready, with up to four starts at a time. Service names resolve through a generated hosts file.
+Core pulls missing images. Each service starts as soon as its own dependencies are ready, with up to four starts at a time. Service names and network aliases resolve through a generated hosts file.
 
-Repeating `up -d` compares every service with its running container. Only services with changed settings or a new image are stopped and recreated. `up -d SERVICE` limits this to a service and its dependencies. Services that disappeared from the file keep running until you add `--remove-orphans`. `down` kills and removes project containers and their bridge and preserves volumes such as `core-demo-site`. Run `stop` first if a database should shut down cleanly. `down -v` also **deletes the project's volumes**.
+Repeating `up -d` compares every service with its running container. Only services with changed settings or a new image are stopped and recreated. `up -d SERVICE` limits this to a service and its dependencies. Services that disappeared from the file keep running until you add `--remove-orphans`. `down` stops and removes project containers and their networks and preserves volumes such as `core-demo-site`. `down -v` also **deletes the project's volumes**.
+
+`stop` and `down` stop dependent services first and unrelated ones at the same time. Each service gets its `stop_grace_period`, 10 seconds by default. Use `init: true` for commands that ignore TERM, or `-t SECONDS` after `stop`, `restart` or `down` for a shorter wait.
+
+Repeat `-f FILE` to combine files. Later files override earlier ones with Compose's merge rules. Without `-f`, Core also reads `compose.override.yaml` next to `compose.yaml`.
 
 Use `-f FILE`, `-p PROJECT`, `--env-file FILE` and `--profile NAME` before the verb. Other verbs are `start`, `restart`, `stop` and `logs [-f] [--tail N] [SERVICE]`. Unknown keys are errors.
 
 | Area | Supported |
 | --- | --- |
-| Process | `command` and `entrypoint` as list or string, `user`, `working_dir`, `cap_add`, `cap_drop` |
+| Process | `command` and `entrypoint` as list or string, `user`, `working_dir`, `cap_add`, `cap_drop`, `init`, `stdin_open`, `stop_signal`, `stop_grace_period` |
+| Networks | several `networks` per service, `aliases`, `internal` |
+| Development | `develop.watch` with `sync`, `restart`, `sync+restart` and `rebuild` |
 | Variables | `.env`, `env_file`, `environment`, `$VAR`, `${VAR:-default}`, `${VAR:?message}`, `${VAR:+value}` |
 | Files | named volumes, bind mounts such as `./src:/app`, unnamed volumes such as `/app/node_modules`, long mount syntax, `tmpfs` |
 | Selection | `profiles`, `--profile`, `COMPOSE_PROFILES` |
@@ -168,7 +188,36 @@ services:
     healthcheck: {test: pg_isready -U postgres}
 ```
 
-Core supports `restart`, `healthcheck` with `CMD` or `CMD-SHELL`, and `depends_on` with `service_started`, `service_healthy` or `service_completed_successfully`. Dependency waits time out after 180 seconds. Until the first regular interval has passed, Core probes more often to notice a healthy service early. Failed early probes do not count. Several Compose files, custom networks, secrets and configs require Docker Compose. Project names must be unique. Keep the file available for lifecycle commands.
+Core supports `restart`, `healthcheck` with `CMD` or `CMD-SHELL`, and `depends_on` with `service_started`, `service_healthy` or `service_completed_successfully`. Dependency waits time out after 180 seconds. Until the first regular interval has passed, Core probes more often to notice a healthy service early. Failed early probes do not count. Secrets and configs require Docker Compose. Project names must be unique. Keep the file available for lifecycle commands.
+
+### Separate networks
+
+```yaml
+services:
+  proxy: {image: "nginx:1.31.10-alpine-otel", networks: [front]}
+  app: {image: "demo:v1", networks: [front, back]}
+  db: {image: "postgres:16-alpine", networks: {back: {aliases: [store]}}}
+networks:
+  front: {internal: false}
+  back:
+```
+
+Services only reach each other through a network they share. Here `proxy` cannot connect to `db`. Networks are private unless you set `internal: false`. Changing a network recreates its members only.
+
+### Sync edits into containers
+
+```yaml
+services:
+  app:
+    build: .
+    read_only: false
+    develop:
+      watch:
+        - {action: sync, path: ./src, target: /app/src, ignore: ["*.log"]}
+        - {action: rebuild, path: ./package.json}
+```
+
+`hatch core compose watch` starts the services and copies later edits into them until you press Ctrl+C. The files end up in the container's own filesystem, so programs read them faster than through a mounted Windows folder. Syncing needs a writable target. Hatch scans the folders about three times a second, or less often if a scan is slow. Ignore large folders such as `node_modules`. A rule covers up to 50,000 files. Edits made before `watch` starts are not copied.
 
 ## Outbound traffic
 
@@ -188,7 +237,7 @@ hatch core rm -f $id
 hatch core network rm core-demo-net
 ```
 
-Each bridge gets its own Linux network namespace with a private switch and a separate 10.89.0.0/24 subnet. Each attached container gets a veth pair and a stable address for its lifetime. Other members connect by IP to applications listening on the bridge interface. No host routes, firewall rules, external routing or DNS are configured. Stopped containers reserve their addresses until removal.
+Each bridge gets its own Linux network namespace with a private switch and a 10.89.0.0/24 subnet, or another one with `--subnet 10.89.N.0/24`. Each attached container gets a veth pair and a stable address for its lifetime. Other members connect by IP to applications listening on the bridge interface. No host routes, firewall rules, external routing or DNS are configured. Stopped containers reserve their addresses until removal.
 
 The Rust monitor forwards up to 32 local TCP ports per container. Use `-p HOST:CONTAINER` or `-p 127.0.0.1:HOST:CONTAINER`. Both bind only WSL loopback. Windows access requires WSL localhost forwarding. It may take a few seconds for Windows to pick up a new listener. Retry the connection or wait for an application health check before sending traffic. The proxy connects to loopback inside the endpoint namespace, so the application must accept loopback connections. A busy port fails startup. The monitor releases listeners on exit. Test with `bash scripts/core-bridge.sh` as WSL root after adding `busybox:1.37` under that short local name.
 
@@ -220,6 +269,7 @@ Use distinct names across backends. Diffy can list mount associations through th
 ## Limits and storage
 
 - By default each container has a private network namespace with no external networking, a read-only root, dropped capabilities, seccomp and no new privileges. Use `-e KEY=value` to override an environment variable.
+- Images share identical layers on disk. A pull only unpacks layers that are missing. Hatch checks every layer against the digest in the image and deletes it with the last image or container that uses it. Images from older versions stay unpacked separately until you pull or build them again. Older workers cannot use images in the new format. Images with unusual layers, or more than 100, are still unpacked as a whole.
 - Core keeps images and container copies in `/var/lib/hatch/core` and runtime state in `/run/hatch-core`. A container only stores its changes above the shared image. The overlay mount exists in the private mount namespace of the container and ends with it. Filesystems without overlay support fall back to a full copy. Containers created by older versions keep their copy. Removing an image with `hatch core rmi IMAGE` preserves existing containers. Its files are deleted with the last of them.
 - Logs rotate at 10 MiB and keep one older part. Change this with `--log-max-size SIZE`. Follow a log with `hatch core logs -f [--tail N] NAME`.
 - Diffy uses the shared Hatch inventory. Core supports basic lifecycle actions and a subset of inspect templates and statistics. Core does not expose a Docker Engine socket.

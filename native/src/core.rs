@@ -20,6 +20,10 @@ pub mod compose;
 pub mod device_cache;
 #[path = "core_image.rs"]
 pub(crate) mod image;
+#[path = "core_init.rs"]
+pub mod init;
+#[path = "core_layers.rs"]
+mod layers;
 #[path = "core_logs.rs"]
 mod logs;
 #[path = "core_migrate.rs"]
@@ -32,8 +36,12 @@ mod overlay;
 mod policy;
 #[path = "core_process.rs"]
 mod process;
+#[path = "core_registry.rs"]
+mod registry;
 #[path = "core_resources.rs"]
 mod resources;
+#[path = "core_sync.rs"]
+mod sync;
 pub use cli::{dispatch, run};
 const ROOT: &str = "/var/lib/hatch/core";
 const BASE: &str = "/var/lib/hatch/core/containers";
@@ -98,6 +106,24 @@ fn dirs(base: &str) -> Result<Vec<PathBuf>> {
     }
     Ok(dirs)
 }
+/// Another process may delete an entry while a listing reads it.
+fn present<T>(dir: &Path, value: Result<T>) -> Result<Option<T>> {
+    match value {
+        Ok(v) => Ok(Some(v)),
+        Err(_) if !dir.try_exists()? => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+/// The given JSON file of every entry.
+fn entries(base: &str, file: &str) -> Result<Vec<(PathBuf, Value)>> {
+    let mut out = vec![];
+    for dir in dirs(base)? {
+        if let Some(value) = present(&dir, read(&dir.join(file)))? {
+            out.push((dir, value));
+        }
+    }
+    Ok(out)
+}
 pub(crate) fn random_id() -> Result<String> {
     let mut bytes = [0u8; 32];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
@@ -153,8 +179,7 @@ pub fn resolve(key: &str) -> Result<Option<String>> {
         }
         return Ok(None);
     }
-    for dir in dirs(BASE)? {
-        let meta = read(&dir.join("meta"))?;
+    for (dir, meta) in entries(BASE, "meta")? {
         if meta["name"] == key {
             return Ok(Some(
                 dir.file_name().unwrap().to_string_lossy().into_owned(),
@@ -232,12 +257,16 @@ fn state(dir: &Path) -> Result<Value> {
 }
 fn lock(dir: &Path) -> Result<File> {
     let f = File::open(dir)?;
-    f.try_lock()
-        .context("Another Core operation is in progress")?;
+    let begin = Instant::now();
+    // A process that another thread is starting right now shares this lock
+    // until it runs its program. Only a longer owner is a real conflict.
+    while let Err(e) = f.try_lock() {
+        if begin.elapsed() > Duration::from_millis(250) {
+            return Err(e).context("Another Core operation is in progress");
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
     Ok(f)
-}
-fn sleep() {
-    std::thread::sleep(Duration::from_millis(1));
 }
 
 pub fn monitor(id: &str, token: &str) -> Result<()> {
@@ -261,8 +290,16 @@ pub fn monitor(id: &str, token: &str) -> Result<()> {
             .arg(&pidfile)
             .arg(id);
         overlay::attach(&mut run, &dir)?;
-        let limit = read(&dir.join("meta"))?["LogMax"].as_u64();
-        logs::watch(&dir, limit.unwrap_or(logs::LIMIT));
+        let meta = read(&dir.join("meta"))?;
+        // The write end stays open here, so the process never reads an end of file.
+        let _input = if meta["StdinOpen"] == true {
+            let (reader, writer) = std::io::pipe()?;
+            run.stdin(reader);
+            Some(writer)
+        } else {
+            None
+        };
+        logs::watch(&dir, meta["LogMax"].as_u64().unwrap_or(logs::LIMIT));
         let outcome = policy::supervise(&mut run, &dir, id, token);
         if let Some(outgoing) = outgoing {
             outgoing.stop()
@@ -398,7 +435,15 @@ fn start(id: &str, dir: &Path, policy: bool) -> Result<()> {
     )?;
     Ok(())
 }
-fn stop(id: &str, dir: &Path, kill: bool) -> Result<()> {
+/// How long a container may take to react to its stop signal.
+pub fn grace(id: &str) -> Result<Duration> {
+    let meta = read(&Path::new(BASE).join(id).join("meta"))?;
+    Ok(Duration::from_millis(
+        meta["StopTimeout"].as_u64().unwrap_or(10_000),
+    ))
+}
+fn stop(id: &str, dir: &Path, kill: bool, limit: Option<Duration>) -> Result<()> {
+    let limit = limit.map_or_else(|| grace(id), Ok)?;
     let st = state(dir)?;
     fs::write(dir.join("manual-stop"), b"1")?;
     if st["Restarting"] == true {
@@ -425,19 +470,29 @@ fn stop(id: &str, dir: &Path, kill: bool) -> Result<()> {
     let begin = Instant::now();
     let mut forced = kill;
     while read(&dir.join("state"))?["Running"] == true {
-        if !forced && begin.elapsed() > Duration::from_secs(10) {
+        if !forced && begin.elapsed() >= limit {
             check(crun().args(["kill", id, "KILL"]))?;
             forced = true;
         }
         ensure!(
-            begin.elapsed() < Duration::from_secs(14),
+            begin.elapsed() < limit + Duration::from_secs(4),
             "Exit not confirmed"
         );
-        sleep();
+        std::thread::sleep(Duration::from_millis(
+            if begin.elapsed().as_millis() < 100 {
+                1
+            } else {
+                10
+            },
+        ));
     }
     Ok(())
 }
 pub fn mutate(op: &str, id: &str) -> Result<()> {
+    change(op, id, None)
+}
+/// The limit replaces the container's own stop timeout.
+fn change(op: &str, id: &str, limit: Option<Duration>) -> Result<()> {
     ensure!(identity::full_id(id), "Invalid Core id");
     let dir = Path::new(BASE).join(id);
     let _lock = lock(&dir)?;
@@ -451,10 +506,10 @@ pub fn mutate(op: &str, id: &str) -> Result<()> {
     }
     match op {
         "start" | "wake" => start(id, &dir, op == "wake")?,
-        "stop" | "kill" => stop(id, &dir, op == "kill")?,
+        "stop" | "kill" => stop(id, &dir, op == "kill", limit)?,
         "restart" => {
             if state(&dir)?["Running"] == true {
-                stop(id, &dir, false)?;
+                stop(id, &dir, false, limit)?;
                 fs::remove_file(dir.join("manual-stop"))?;
             }
             start(id, &dir, false)?;
@@ -478,7 +533,7 @@ pub fn mutate(op: &str, id: &str) -> Result<()> {
                 "Network namespace still shared"
             );
             if op == "force-rm" && state(&dir)?["Running"] == true {
-                stop(id, &dir, true)?;
+                stop(id, &dir, true, limit)?;
             }
             ensure!(state(&dir)?["Running"] != true, "Stop the container first");
             let live = runstate(id)?;
@@ -552,9 +607,10 @@ pub fn resume() -> Result<()> {
 }
 pub fn rows() -> Result<Vec<Value>> {
     let mut out = vec![];
-    for dir in dirs(BASE)? {
-        let meta = read(&dir.join("meta"))?;
-        let st = state(&dir)?;
+    for (dir, meta) in entries(BASE, "meta")? {
+        let Some(st) = present(&dir, state(&dir))? else {
+            continue;
+        };
         let status = match st["Status"].as_str() {
             Some("running") => st["Health"]["Status"]
                 .as_str()
@@ -573,7 +629,9 @@ pub fn tasks() -> Result<Vec<Value>> {
     // A task query needs no image, port, project or volume metadata.
     let mut tasks = vec![];
     for dir in dirs(BASE)? {
-        let st = state(&dir)?;
+        let Some(st) = present(&dir, state(&dir))? else {
+            continue;
+        };
         let status = match st["Status"].as_str() {
             Some("running") => 2,
             Some("paused") => 4,

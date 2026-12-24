@@ -67,20 +67,21 @@ impl Session {
             _worker: child,
         };
         ensure!(
-            serde_json::from_slice::<Value>(&instance.request("ping").await?[4..])?["ready"]
+            serde_json::from_slice::<Value>(&instance.request("ping", &[]).await?[4..])?["ready"]
                 == true,
             "Linux worker unavailable"
         );
         Ok(instance)
     }
-    async fn request(&mut self, cmd: &str) -> Result<Arc<Vec<u8>>> {
+    async fn request(&mut self, cmd: &str, body: &[u8]) -> Result<Arc<Vec<u8>>> {
         if let Some(hit) = self.burst.lookup(cmd)
             && self._worker.try_wait()?.is_none()
         {
             return Ok(hit);
         }
         ensure!(!cmd.contains(['\r', '\n']), "Invalid request");
-        self.input.write_all(format!("{cmd}\n").as_bytes()).await?;
+        let frame = [cmd.as_bytes(), b"\n", body].concat();
+        self.input.write_all(&frame).await?;
         let size = self.output.read_u32_le().await? as usize;
         ensure!(size <= LIMIT, "Invalid response");
         let mut raw = vec![0; size + 4];
@@ -97,6 +98,7 @@ fn read_only(cmd: &str) -> bool {
     matches!(
         cmd,
         "ping"
+            | "features"
             | "inventory"
             | "running"
             | "native"
@@ -107,17 +109,17 @@ fn read_only(cmd: &str) -> bool {
             | "doctor"
     ) || cmd.starts_with("insights ")
 }
-async fn request(session: &Mutex<Option<Session>>, cmd: &str) -> Result<Arc<Vec<u8>>> {
+async fn request(session: &Mutex<Option<Session>>, cmd: &str, body: &[u8]) -> Result<Arc<Vec<u8>>> {
     let mut guard = session.lock().await;
     let mut active = match guard.take() {
         Some(s) => s,
         None => Session::open().await?,
     };
-    let result = match active.request(cmd).await {
+    let result = match active.request(cmd, body).await {
         Ok(value) => value,
         Err(_) if read_only(cmd) => {
             active = Session::open().await?;
-            active.request(cmd).await?
+            active.request(cmd, body).await?
         }
         Err(e) => return Err(e),
     };
@@ -136,11 +138,18 @@ async fn process(
         return Ok(());
     }
     let cmd = std::str::from_utf8(&buf)?;
+    let mut body = vec![];
+    if let Some(size) = cmd.strip_prefix("core-exec ") {
+        let size: usize = size.parse()?;
+        ensure!(size <= wire::BODY, "Oversized request");
+        body.resize(size, 0);
+        reader.read_exact(&mut body).await?;
+    }
     if cmd == "shutdown" {
         wire::reply(&mut pipe, &json!({"stopped":true}), LIMIT).await?;
     } else {
-        match request(&session, cmd).await {
-            Ok(frame) if cmd == "metrics" => {
+        match request(&session, cmd, &body).await {
+            Ok(frame) if matches!(cmd, "metrics" | "features") => {
                 let mut report: Value = serde_json::from_slice(&frame[4..])?;
                 report["windowsPid"] = json!(std::process::id());
                 wire::reply(&mut pipe, &report, LIMIT).await?;
@@ -219,9 +228,12 @@ pub fn core(args: &[String]) -> Result<bool> {
         }
         _ => return Ok(false),
     };
-    let Some(reply) = sync_request(&cmd)? else {
+    let Some(reply) = sync_request(&cmd, &[])? else {
         return Ok(false);
     };
+    if reply["declined"] == true {
+        return Ok(false);
+    }
     if cmd == "core-running" {
         for id in reply["ids"].as_array().context("Expected Core IDs")? {
             println!("{}", id.as_str().context("Bad Core ID")?)
@@ -233,7 +245,65 @@ pub fn core(args: &[String]) -> Result<bool> {
     Ok(true)
 }
 
-fn sync_request(cmd: &str) -> Result<Option<Value>> {
+/// Run a short command in the worker of the service. None means that it did
+/// not run and needs its own WSL process.
+pub fn exec(args: &[String]) -> Result<Option<i64>> {
+    use std::io::Write;
+    let Some(kind) = quick::kind(args) else {
+        return Ok(None);
+    };
+    let set = |name| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    // A test worker must not be mixed up with the installed service.
+    if set("HATCH_LINUX") && !set("HATCH_PIPE") {
+        return Ok(None);
+    }
+    // Compose files can use variables that only a direct call passes on.
+    let shared = std::env::var("WSLENV").unwrap_or_default();
+    if args.iter().any(|a| a == "compose")
+        && shared
+            .split(':')
+            .any(|v| !v.is_empty() && !v.starts_with("WT_"))
+    {
+        return Ok(None);
+    }
+    let Some(cwd) = std::env::current_dir()
+        .ok()
+        .and_then(|d| d.to_str().map(String::from))
+    else {
+        return Ok(None);
+    };
+    let body = serde_json::to_vec(&json!({"args":args,"cwd":cwd}))?;
+    if body.len() > wire::BODY {
+        return Ok(None);
+    }
+    // Service and worker may have different versions after an update. Both have
+    // to know this request before it is sent.
+    let ready = matches!(sync_request("features", &[]), Ok(Some(f))
+        if f["exec"] == true
+            && f["windowsPid"].is_u64()
+            && (f["coreOnly"] == true) == crate::standalone());
+    if !ready {
+        return Ok(None);
+    }
+    let reply = match sync_request(&format!("core-exec {}", body.len()), &body) {
+        Ok(Some(reply)) => reply,
+        Ok(None) => return Ok(None),
+        Err(_) if kind == quick::Kind::Read => return Ok(None),
+        Err(e) => {
+            return Err(e.context("The command may have finished. Check it with hatch core ps -a"));
+        }
+    };
+    if reply["declined"] == true {
+        return Ok(None);
+    }
+    let text = |key: &str| reply[key].as_str().context("Invalid command output");
+    std::io::stdout().write_all(text("stdout")?.as_bytes())?;
+    std::io::stdout().flush()?;
+    std::io::stderr().write_all(text("stderr")?.as_bytes())?;
+    Ok(Some(reply["code"].as_i64().context("Missing exit code")?))
+}
+
+fn sync_request(cmd: &str, body: &[u8]) -> Result<Option<Value>> {
     use std::{io::Write, os::windows::fs::OpenOptionsExt};
     // The server enforces a 35s session deadline. No async reactor or WSL
     // process is needed for one bounded request to the local worker.
@@ -245,7 +315,7 @@ fn sync_request(cmd: &str) -> Result<Option<Value>> {
     else {
         return Ok(None);
     };
-    stream.write_all(format!("{cmd}\n").as_bytes())?;
+    stream.write_all(&[cmd.as_bytes(), b"\n", body].concat())?;
     // Small replies normally arrive as a single pipe frame.
     let reply = read_reply(stream)?;
     if let Some(message) = reply["error"].as_str() {
@@ -281,7 +351,7 @@ pub fn try_start(key: &str) -> Result<bool> {
     } else {
         "native-start"
     };
-    let Some(reply) = sync_request(&format!("{op} {key}"))? else {
+    let Some(reply) = sync_request(&format!("{op} {key}"), &[])? else {
         return Ok(false);
     };
     if by_name && reply["unsupported"] == true {
@@ -293,7 +363,7 @@ pub fn try_start(key: &str) -> Result<bool> {
 }
 
 pub fn try_kill(key: &str) -> Result<bool> {
-    let Some(reply) = sync_request(&format!("native-kill {key}"))? else {
+    let Some(reply) = sync_request(&format!("native-kill {key}"), &[])? else {
         return Ok(false);
     };
     // The worker may explicitly decline before sending a signal.
@@ -359,6 +429,7 @@ mod tests {
     #[test]
     fn never_replay_mutations() {
         for op in [
+            "core-exec 12",
             "native-kill abc",
             "native-start abc",
             "native-start-name web",

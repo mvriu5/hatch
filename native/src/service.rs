@@ -170,6 +170,10 @@ impl State {
                     "core-stop" => "stop",
                     _ => "start",
                 };
+                // Requests end after 25 seconds. A slower stop needs its own process.
+                if verb == "core-stop" && core::grace(&id)? > Duration::from_secs(15) {
+                    return Ok(json!({"declined":true}));
+                }
                 let target = id.clone();
                 let revision = self.revision.clone();
                 tokio::task::spawn_blocking(move || {
@@ -185,7 +189,11 @@ impl State {
             anyhow::bail!("Unknown Hatch container");
         }
         ensure!(
-            !self.core_only || matches!(cmd, "ping" | "metrics" | "core-running" | "running"),
+            !self.core_only
+                || matches!(
+                    cmd,
+                    "ping" | "features" | "metrics" | "core-running" | "running"
+                ),
             "Unsupported in Core-only session"
         );
         match cmd {
@@ -206,6 +214,7 @@ impl State {
                 json!({"ids":core::tasks()?.iter().filter(|v|v["status"]==2).map(|v|v["id"].clone()).collect::<Vec<_>>()}),
             ),
             "ping" => Ok(json!({"version":1,"ready":true})),
+            "features" => Ok(json!({"exec":true,"coreOnly":self.core_only})),
 
             "metrics" => Ok(
                 json!({"coreOnly":self.core_only,"linuxPid":std::process::id(),"requests":self.requests.load(Ordering::Relaxed),"hits":self.hits.load(Ordering::Relaxed),"revision":self.revision.load(Ordering::Relaxed)}),
@@ -232,15 +241,98 @@ impl State {
         }
     }
 }
+/// The Linux view of the caller's Windows directory.
+fn folder(raw: &str) -> Option<std::path::PathBuf> {
+    let (drive, rest) = raw.split_once(":\\")?;
+    let letter = drive.chars().next().filter(char::is_ascii_alphabetic)?;
+    let path = Path::new("/mnt")
+        .join(letter.to_ascii_lowercase().to_string())
+        .join(rest.replace('\\', "/"));
+    (drive.len() == 1 && path.is_dir()).then_some(path)
+}
+/// Run one short command in its own process and return its complete output.
+async fn execute(state: &State, body: &[u8]) -> Result<Value> {
+    const SIZE: usize = 4 * 1024 * 1024;
+    let request: Value = serde_json::from_slice(body)?;
+    let args: Vec<String> = serde_json::from_value(request["args"].clone())?;
+    let kind = quick::kind(&args).context("Unsupported request")?;
+    let Some(cwd) = request["cwd"].as_str().and_then(folder) else {
+        return Ok(json!({"declined":true}));
+    };
+    let mut cmd = tokio::process::Command::new("/proc/self/exe");
+    if state.core_only {
+        cmd.arg("--core-only");
+    }
+    let out = cmd
+        .args(&args)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await?;
+    if kind == quick::Kind::Change {
+        state.revision.fetch_add(1, Ordering::Release);
+    } else if out.stdout.len() + out.stderr.len() > SIZE
+        || std::str::from_utf8(&out.stdout).is_err()
+        || std::str::from_utf8(&out.stderr).is_err()
+    {
+        // The caller repeats the query with a direct connection.
+        return Ok(json!({"declined":true}));
+    }
+    Ok(json!({
+        "code": out.status.code().unwrap_or(1),
+        "stdout": String::from_utf8_lossy(&out.stdout),
+        "stderr": String::from_utf8_lossy(&out.stderr),
+    }))
+}
+/// Continue with the new program after an update replaced this one. The
+/// service keeps its pipes, so it does not have to restart.
+fn renew() {
+    let Ok(path) = std::fs::read_link("/proc/self/exe") else {
+        return;
+    };
+    let Some(path) = path.to_str().and_then(|p| p.strip_suffix(" (deleted)")) else {
+        return;
+    };
+    if Path::new(path).is_file() {
+        // Only returns if the new program cannot start.
+        let _ = std::process::Command::new(path)
+            .args(std::env::args_os().skip(1))
+            .exec();
+    }
+}
 async fn stream<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     r: R,
     mut w: W,
     state: Arc<State>,
+    own_process: bool,
 ) -> Result<()> {
     let mut reader = tokio::io::BufReader::with_capacity(256, r);
     let mut line = Vec::with_capacity(97);
-    while wire::command(&mut reader, &mut line).await? {
+    let mut served = false;
+    loop {
+        // Between two requests no input is pending and all output is sent.
+        if own_process && served && reader.buffer().is_empty() {
+            renew();
+        }
+        served = true;
+        if !wire::command(&mut reader, &mut line).await? {
+            break;
+        }
         let cmd = std::str::from_utf8(&line)?;
+        if let Some(size) = cmd.strip_prefix("core-exec ") {
+            let size: usize = size.parse()?;
+            ensure!(size <= wire::BODY, "Oversized request");
+            let mut body = vec![0; size];
+            reader.read_exact(&mut body).await?;
+            state.requests.fetch_add(1, Ordering::Relaxed);
+            let reply = match timeout(Duration::from_secs(25), execute(&state, &body)).await {
+                Ok(Ok(data)) => data,
+                Ok(Err(e)) => json!({"error":e.to_string()}),
+                Err(_) => json!({"error":"Request timeout"}),
+            };
+            wire::reply(&mut w, &reply, LIMIT).await?;
+            continue;
+        }
         if matches!(cmd, "inventory" | "native" | "tasks") {
             state.requests.fetch_add(1, Ordering::Relaxed);
             let data = timeout(Duration::from_secs(25), async {
@@ -289,7 +381,7 @@ pub async fn session(core_only: bool) -> Result<()> {
     } else {
         State::new()
     };
-    stream(tokio::io::stdin(), tokio::io::stdout(), state).await
+    stream(tokio::io::stdin(), tokio::io::stdout(), state, true).await
 }
 pub async fn daemon() -> Result<()> {
     core::device_cache::init();
@@ -321,7 +413,7 @@ pub async fn daemon() -> Result<()> {
             tokio::spawn(async move {
                 let _permit = permit;
                 let (r, w) = socket.split();
-                let _ = timeout(Duration::from_secs(45), stream(r, w, state)).await;
+                let _ = timeout(Duration::from_secs(45), stream(r, w, state, false)).await;
             });
         }
     }

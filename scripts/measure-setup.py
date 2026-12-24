@@ -30,22 +30,41 @@ def disk(key):
     out = subprocess.check_output(["du", "-sk", f"/var/lib/hatch/core/containers/{key}"], text=True)
     return int(out.split()[0]) / 1024
 
-def project(worker, folder):
-    with open(f"{folder}/compose.yaml", "w") as f:
-        f.write("name: bench\nservices:\n")
-        for n in range(4):
-            f.write(f"""  web{n}:
-    image: {IMAGE}
-    command: [sh, -c, "touch /dev/shm/ok; exec sleep 60"]
-    healthcheck: {{test: [CMD, test, -f, /dev/shm/ok], interval: 2s}}
-""")
-        f.write("  app:\n    image: busybox:1.37\n    command: [sleep, \"60\"]\n    depends_on:\n")
-        for n in range(4):
-            f.write(f"      web{n}: {{condition: service_healthy}}\n")
+IDLE = "[sh, -c, 'trap \"exit 0\" TERM; touch /dev/shm/ok; sleep 60 & wait']"
+
+def up(worker, folder, text):
     file = f"{folder}/compose.yaml"
+    with open(file, "w") as f:
+        f.write(text)
     took, _ = timed(lambda: core(worker, "compose", "-f", file, "up", "-d"))
     core(worker, "compose", "-f", file, "down")
     return took
+
+def network(worker):
+    """The first start on a private bridge, which sets up its interfaces."""
+    core(worker, "network", "create", "--driver", "outbound", "core-bench-net")
+    key = core(worker, "create", "--network", "core-bench-net", "busybox:1.37", "sleep", "60")
+    took, _ = timed(lambda: core(worker, "start", key))
+    core(worker, "rm", "-f", key)
+    core(worker, "network", "rm", "core-bench-net")
+    return took
+
+def services(worker, folder):
+    return up(worker, folder, "name: many\nservices:\n" + "".join(
+        f"  s{n}: {{image: 'busybox:1.37', command: {IDLE}}}\n" for n in range(8)))
+
+def project(worker, folder):
+    text = "name: bench\nservices:\n"
+    for n in range(4):
+        text += f"""  web{n}:
+    image: {IMAGE}
+    command: {IDLE}
+    healthcheck: {{test: [CMD, test, -f, /dev/shm/ok], interval: 2s}}
+"""
+    text += f"  app:\n    image: busybox:1.37\n    command: {IDLE}\n    depends_on:\n"
+    for n in range(4):
+        text += f"      web{n}: {{condition: service_healthy}}\n"
+    return up(worker, folder, text)
 
 def session(worker, key):
     """Warm starts through one resident worker, like the daemon does them."""
@@ -65,7 +84,8 @@ def session(worker, key):
         p.wait(timeout=5)
     return out
 
-results = {w: {"create_ms": [], "disk_mib": [], "start_ms": [], "compose_ms": []} for w in args}
+results = {w: {"create_ms": [], "disk_mib": [], "start_ms": [],
+               "network_ms": [], "services_ms": [], "compose_ms": []} for w in args}
 with tempfile.TemporaryDirectory() as folder:
     for n in range(rounds + 1):
         for w in args[n % len(args):] + args[:n % len(args)]:
@@ -73,13 +93,17 @@ with tempfile.TemporaryDirectory() as folder:
             size = disk(key)
             starts = session(w, key)
             core(w, "rm", "-f", key)
-            up = project(w, folder)
+            linked = network(w)
+            many = services(w, folder)
+            healthy = project(w, folder)
             if n:  # The first round warms the page cache.
                 r = results[w]
                 r["create_ms"].append(took)
                 r["disk_mib"].append(size)
                 r["start_ms"] += starts
-                r["compose_ms"].append(up)
+                r["network_ms"].append(linked)
+                r["services_ms"].append(many)
+                r["compose_ms"].append(healthy)
 for w, r in results.items():
     print(json.dumps({"worker": w, "rounds": rounds, **{
         k: {"median": round(statistics.median(v), 2), "min": round(min(v), 2), "max": round(max(v), 2)}

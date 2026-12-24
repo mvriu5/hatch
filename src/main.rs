@@ -17,6 +17,7 @@ mod docker;
 mod host;
 mod identity;
 mod pipe;
+mod quick;
 mod runtime;
 mod wire;
 use identity::id;
@@ -281,6 +282,15 @@ fn main() -> Result<()> {
         && prefix == "native"
         && fast_native(rest)?
     {
+        return Ok(());
+    }
+    let direct = match args.first().map(String::as_str) {
+        Some("native") => &args[1..],
+        Some("core" | "network" | "volume" | "images") => &args[..],
+        _ => &[],
+    };
+    if let Some(code) = daemon::exec(direct)? {
+        ensure!(code == 0, "Native command failed (exit code: {code})");
         return Ok(());
     }
     cli(args)

@@ -187,6 +187,114 @@ fn resolve(node: &Yaml, env: &Env) -> Result<Yaml> {
         other => other.clone(),
     })
 }
+fn text(s: &str) -> Yaml {
+    Yaml::String(s.into())
+}
+/// Lists of names and KEY=value pairs merge by key, like their mapping form.
+fn keyed(y: Yaml, field: &str) -> Yaml {
+    let Yaml::Array(items) = y else {
+        return y;
+    };
+    let mut map = Hash::new();
+    for item in items {
+        let Some(raw) = item.as_str() else {
+            continue;
+        };
+        let (k, v) = match (field, raw.split_once('=')) {
+            ("depends_on", _) => {
+                let started = Hash::from_iter([(text("condition"), text("service_started"))]);
+                (raw, Yaml::Hash(started))
+            }
+            ("networks", _) | (_, None) => (raw, Yaml::Null),
+            (_, Some((k, v))) => (k, text(v)),
+        };
+        map.insert(text(k), v);
+    }
+    Yaml::Hash(map)
+}
+/// The path a volume entry is mounted at.
+fn destination(y: &Yaml) -> Option<String> {
+    if y.as_hash().is_some() {
+        return y["target"].as_str().map(String::from);
+    }
+    let raw = y.as_str()?;
+    if !raw.contains(':') {
+        return Some(raw.into());
+    }
+    Some(resources::split(raw).ok()?.1.into())
+}
+/// Apply a later Compose file on top of an earlier one.
+fn merge(base: Yaml, over: Yaml, path: &[&str]) -> Yaml {
+    if missing(&over) {
+        return base;
+    }
+    if missing(&base) {
+        return over;
+    }
+    let field = match path {
+        ["services", _, field] => *field,
+        ["services", _, "healthcheck", "test"] => "test",
+        ["services", _, "build", "args"] => "args",
+        _ => "",
+    };
+    if matches!(field, "command" | "entrypoint" | "test") {
+        return over;
+    }
+    let (base, over) = match field {
+        "environment" | "labels" | "args" | "depends_on" | "networks" => {
+            (keyed(base, field), keyed(over, field))
+        }
+        "build" => {
+            let long = |y: Yaml| match y {
+                Yaml::String(_) => Yaml::Hash(Hash::from_iter([(text("context"), y)])),
+                y => y,
+            };
+            (long(base), long(over))
+        }
+        "env_file" | "tmpfs" => {
+            let many = |y: Yaml| match y {
+                Yaml::Array(_) => y,
+                y => Yaml::Array(vec![y]),
+            };
+            (many(base), many(over))
+        }
+        _ => (base, over),
+    };
+    match (base, over) {
+        (Yaml::Hash(mut a), Yaml::Hash(b)) => {
+            for (k, v) in b {
+                let old = a.get(&k).cloned().unwrap_or(Yaml::BadValue);
+                let mut path = path.to_vec();
+                path.push(k.as_str().unwrap_or_default());
+                let merged = merge(old, v, &path);
+                a.insert(
+                    k,
+                    if merged.is_badvalue() {
+                        Yaml::Null
+                    } else {
+                        merged
+                    },
+                );
+            }
+            Yaml::Hash(a)
+        }
+        (Yaml::Array(mut a), Yaml::Array(b)) => {
+            if field == "volumes" {
+                a.retain(|old| {
+                    destination(old)
+                        .is_none_or(|d| !b.iter().any(|new| destination(new).as_ref() == Some(&d)))
+                });
+            }
+            for item in b {
+                if !a.contains(&item) {
+                    a.push(item);
+                }
+            }
+            Yaml::Array(a)
+        }
+        (_, over) => over,
+    }
+}
 fn missing(y: &Yaml) -> bool {
     y.is_badvalue() || y.is_null()
 }
@@ -319,6 +427,7 @@ pub struct Service {
     pub build: Option<builder::Recipe>,
     /// Destinations that already have a mount.
     pub mounted: BTreeSet<String>,
+    pub watch: Vec<sync::Rule>,
 }
 impl Service {
     pub fn args(&self) -> Vec<String> {
@@ -339,7 +448,8 @@ pub struct Plan {
     /// Full Core volume names.
     pub volumes: BTreeSet<String>,
     pub order: Vec<String>,
-    pub driver: String,
+    /// Networks with at least one service and their driver.
+    pub networks: BTreeMap<String, String>,
 }
 impl Plan {
     /// The requested services together with everything they depend on.
@@ -490,7 +600,7 @@ fn port(y: &Yaml) -> Result<String> {
     }
     Ok(raw)
 }
-const SERVICE: [&str; 27] = [
+const SERVICE: [&str; 31] = [
     "image",
     "container_name",
     "build",
@@ -509,6 +619,7 @@ const SERVICE: [&str; 27] = [
     "mem_limit",
     "cpus",
     "network_mode",
+    "networks",
     "cap_add",
     "cap_drop",
     "security_opt",
@@ -518,17 +629,87 @@ const SERVICE: [&str; 27] = [
     "profiles",
     "init",
     "stdin_open",
+    "stop_grace_period",
+    "stop_signal",
+    "develop",
 ];
+/// Returns the network keys of a service with their aliases.
+fn attached(y: &Yaml, drivers: &BTreeMap<String, String>) -> Result<Vec<(String, Vec<String>)>> {
+    let mut out = vec![];
+    if let Some(map) = y.as_hash() {
+        for (k, v) in map {
+            let mut aliases = vec![];
+            if !missing(v) {
+                only(v, &["aliases"])?;
+                aliases = list(&v["aliases"])?;
+            }
+            out.push((string(k)?, aliases));
+        }
+    } else if missing(y) {
+        out.push(("default".into(), vec![]));
+    } else {
+        out.extend(list(y)?.into_iter().map(|n| (n, vec![])));
+    }
+    ensure!(!out.is_empty(), "Use network_mode: none without a network");
+    for (net, _) in &out {
+        ensure!(drivers.contains_key(net), "Unknown network {net}");
+    }
+    Ok(out)
+}
+fn watches(y: &Yaml, folder: &Path) -> Result<Vec<sync::Rule>> {
+    if missing(y) {
+        return Ok(vec![]);
+    }
+    only(y, &["watch"])?;
+    if missing(&y["watch"]) {
+        return Ok(vec![]);
+    }
+    y["watch"]
+        .as_vec()
+        .context("Expected list form")?
+        .iter()
+        .map(|rule| {
+            only(rule, &["action", "path", "target", "ignore"])?;
+            let action = match string(&rule["action"])?.as_str() {
+                "sync" => sync::Action::Sync,
+                "restart" => sync::Action::Restart,
+                "sync+restart" => sync::Action::SyncRestart,
+                "rebuild" => sync::Action::Rebuild,
+                other => anyhow::bail!("Unsupported watch action {other}"),
+            };
+            let copies = matches!(action, sync::Action::Sync | sync::Action::SyncRestart);
+            let target = if copies {
+                string(&rule["target"]).context("A sync rule needs a target")?
+            } else {
+                String::new()
+            };
+            ensure!(
+                !copies || target.starts_with('/') && !target.split('/').any(|p| p == ".."),
+                "Use an absolute watch target"
+            );
+            Ok(sync::Rule {
+                action,
+                path: folder.join(compose::path_arg(&string(&rule["path"])?)?),
+                target,
+                ignore: list(&rule["ignore"])?,
+            })
+        })
+        .collect()
+}
 pub fn plan(
-    raw: &str,
+    files: &[String],
     project: Option<&str>,
     folder: &Path,
     env: &Env,
     profiles: &[String],
 ) -> Result<Plan> {
-    let docs = YamlLoader::load_from_str(raw)?;
-    ensure!(docs.len() == 1, "Expected one Compose document");
-    let root = &resolve(&docs[0], env)?;
+    let mut root = Yaml::Null;
+    for raw in files {
+        let docs = YamlLoader::load_from_str(raw)?;
+        ensure!(docs.len() == 1, "Expected one Compose document");
+        root = merge(root, resolve(&docs[0], env)?, &[]);
+    }
+    let root = &root;
     only(
         root,
         &["name", "version", "services", "volumes", "networks"],
@@ -549,21 +730,29 @@ pub fn plan(
         .to_ascii_lowercase();
     let name = project.or(root["name"].as_str()).unwrap_or(&fallback);
     key(name)?;
-    let mut driver = "bridge";
+    let mut drivers = BTreeMap::from([("default".to_owned(), "bridge".to_owned())]);
     if !missing(&root["networks"]) {
-        only(&root["networks"], &["default"])?;
-        let network = &root["networks"]["default"];
-        if !missing(network) {
-            only(network, &["internal", "driver"])?;
-            ensure!(
-                missing(&network["driver"]) || network["driver"].as_str() == Some("bridge"),
-                "Only default bridge networking is supported"
-            );
-            if flag(&network["internal"], "internal")? == Some(false) {
-                driver = "outbound"
+        for (net, config) in root["networks"]
+            .as_hash()
+            .context("Expected networks map")?
+        {
+            let net = string(net)?;
+            key(&net)?;
+            let mut driver = "bridge";
+            if !missing(config) {
+                only(config, &["internal", "driver"])?;
+                ensure!(
+                    missing(&config["driver"]) || config["driver"].as_str() == Some("bridge"),
+                    "Only bridge networks are supported"
+                );
+                if flag(&config["internal"], "internal")? == Some(false) {
+                    driver = "outbound"
+                }
             }
+            drivers.insert(net, driver.into());
         }
     }
+    let mut networks = BTreeMap::new();
     let mut declared = BTreeSet::new();
     if !missing(&root["volumes"]) {
         for (v, config) in root["volumes"].as_hash().context("Expected volumes map")? {
@@ -604,9 +793,11 @@ pub fn plan(
                 env,
                 compatible,
                 declared: &declared,
+                drivers: &drivers,
             },
             &mut volumes,
             &mut ports,
+            &mut networks,
         )
         .with_context(|| format!("Service {svc}"))?;
         services.insert(svc, service);
@@ -637,7 +828,7 @@ pub fn plan(
         inactive,
         order,
         volumes,
-        driver: driver.into(),
+        networks,
     })
 }
 struct Scope<'a> {
@@ -647,12 +838,14 @@ struct Scope<'a> {
     env: &'a Env,
     compatible: bool,
     declared: &'a BTreeSet<String>,
+    drivers: &'a BTreeMap<String, String>,
 }
 fn service(
     v: &Yaml,
     cx: &Scope,
     volumes: &mut BTreeSet<String>,
     ports: &mut BTreeSet<u16>,
+    networks: &mut BTreeMap<String, String>,
 ) -> Result<Service> {
     let (name, svc) = (cx.project, cx.name);
     only(v, &SERVICE)?;
@@ -676,11 +869,26 @@ fn service(
     let mut args = vec!["--name".into(), container];
     if !missing(&v["network_mode"]) {
         ensure!(
-            v["network_mode"].as_str() == Some("none") && missing(&v["ports"]),
-            "Only network_mode: none can override the default bridge"
+            v["network_mode"].as_str() == Some("none")
+                && missing(&v["ports"])
+                && missing(&v["networks"]),
+            "Only network_mode: none without ports and networks is supported"
         );
     } else {
-        args.extend(["--network".into(), format!("core-{name}-default")])
+        for (net, aliases) in attached(&v["networks"], cx.drivers)? {
+            let full = format!("core-{name}-{net}");
+            networks.insert(net.clone(), cx.drivers[&net].clone());
+            for alias in aliases {
+                args.extend(["--network-alias".into(), format!("{full}={alias}")]);
+            }
+            args.extend(["--network".into(), full]);
+        }
+    }
+    if flag(&v["init"], "init")? == Some(true) {
+        args.push("--init".into());
+    }
+    if flag(&v["stdin_open"], "stdin_open")? == Some(true) {
+        args.push("--interactive".into());
     }
     if !flag(&v["read_only"], "read_only")?.unwrap_or(!cx.compatible) {
         args.push("--writable".into())
@@ -732,6 +940,8 @@ fn service(
         ("cpus", "--cpus"),
         ("user", "--user"),
         ("working_dir", "--workdir"),
+        ("stop_grace_period", "--stop-timeout"),
+        ("stop_signal", "--stop-signal"),
     ] {
         if !missing(&v[k]) {
             args.extend([option.into(), string(&v[k])?])
@@ -851,6 +1061,7 @@ fn service(
         image,
         build,
         mounted,
+        watch: watches(&v["develop"], cx.folder)?,
     })
 }
 #[cfg(test)]
@@ -861,7 +1072,13 @@ mod tests {
             ("HATCH_T_TAG".into(), "1.37".into()),
             ("HATCH_T_EMPTY".into(), "".into()),
         ]);
-        plan(raw, None, Path::new("/tmp/demo"), &env, &[])
+        plan(
+            &raw.split("\n---\n").map(String::from).collect::<Vec<_>>(),
+            None,
+            Path::new("/tmp/demo"),
+            &env,
+            &[],
+        )
     }
     fn has(s: &Service, pair: [&str; 2]) -> bool {
         s.options.windows(2).any(|w| w == pair)
@@ -952,6 +1169,60 @@ mod tests {
         assert!(p.volumes.contains("core-demo-web-app-node-modules"));
         assert!(p.inactive.contains("extra"));
         assert!(!web.options.contains(&"--writable".to_string()));
+    }
+    #[test]
+    fn later_files_override() {
+        let p = parse("services:\n  web:\n    build: ./web\n    command: [a, b]\n    environment: [A=1, B=2]\n    ports: ['80:80']\n    volumes: ['./src:/app', 'data:/data']\n    depends_on: [db]\n  db: {image: a}\nvolumes: {data: }\n---\nservices:\n  web:\n    build: {target: dev}\n    command: [c]\n    environment: {B: 3}\n    ports: ['81:81']\n    volumes: ['./other:/app']\n    depends_on: {db: {condition: service_healthy}}\n  tool: {image: a}").unwrap();
+        let web = &p.services["web"];
+        assert_eq!(web.command, ["c"]);
+        let build = web.build.as_ref().unwrap();
+        assert!(build.context.ends_with("web") && build.target.as_deref() == Some("dev"));
+        for pair in [
+            ["-e", "A=1"],
+            ["-e", "B=3"],
+            ["-p", "80:80"],
+            ["-p", "81:81"],
+            ["-v", "/tmp/demo/./other:/app:rw"],
+            ["-v", "core-demo-data:/data:rw"],
+        ] {
+            assert!(has(web, pair), "{pair:?}");
+        }
+        assert!(!web.options.iter().any(|o| o.contains("./src")));
+        assert_eq!(web.conditions["db"], "service_healthy");
+        assert!(p.services.contains_key("tool"));
+    }
+    #[test]
+    fn separate_networks() {
+        let p = parse("services:\n  web: {image: a, networks: [front, back]}\n  db: {image: a, networks: {back: {aliases: [store]}}}\nnetworks: {front: {internal: false}, back: }").unwrap();
+        assert_eq!(
+            p.networks,
+            BTreeMap::from([
+                ("front".into(), "outbound".into()),
+                ("back".into(), "bridge".into())
+            ])
+        );
+        assert!(has(&p.services["web"], ["--network", "core-demo-front"]));
+        assert!(has(&p.services["web"], ["--network", "core-demo-back"]));
+        assert!(has(
+            &p.services["db"],
+            ["--network-alias", "core-demo-back=store"]
+        ));
+        assert!(parse("services: {a: {image: a, networks: [nope]}}").is_err());
+        assert!(parse("services: {a: {image: a, networks: []}}").is_err());
+    }
+    #[test]
+    fn process_options() {
+        let p = parse("services:\n  a:\n    image: a\n    init: true\n    stdin_open: true\n    stop_grace_period: 1m30s\n    stop_signal: SIGINT\n    develop: {watch: [{action: sync, path: ./src, target: /app, ignore: [x/]}, {action: rebuild, path: go.mod}]}").unwrap();
+        let a = &p.services["a"];
+        assert!(a.options.contains(&"--init".to_string()));
+        assert!(a.options.contains(&"--interactive".to_string()));
+        assert!(has(a, ["--stop-timeout", "1m30s"]) && has(a, ["--stop-signal", "SIGINT"]));
+        assert_eq!(a.watch.len(), 2);
+        assert_eq!(a.watch[1].action, sync::Action::Rebuild);
+        assert!(
+            parse("services: {a: {image: a, develop: {watch: [{action: sync, path: .}]}}}")
+                .is_err()
+        );
     }
     #[test]
     fn compatible_mode_is_opt_in() {

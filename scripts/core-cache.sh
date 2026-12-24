@@ -27,7 +27,7 @@ YAML
 key=core-cached-app-1
 up(){ "$h" core compose up -d "$@" 2>&1; }
 id(){ "$h" core inspect --format '{{.Id}}' "$key"; }
-stamp(){ cat /var/lib/hatch/core/images/"$(cat /var/lib/hatch/core/containers/"$(id)"/lower)"/rootfs/stamp; }
+stamp(){ "$h" core run --rm --entrypoint=/bin/cat cached-app:latest /stamp; }
 now(){ cut -d' ' -f1 /proc/uptime; }
 t0=$(now);up >/dev/null;t1=$(now)
 first=$(id);mark=$(stamp)

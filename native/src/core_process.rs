@@ -134,6 +134,22 @@ pub fn user(root: &Path, raw: &str) -> Result<(Value, Option<String>)> {
         .filter(|h| h.starts_with('/'));
     Ok((json!({"uid":uid,"gid":gid,"additionalGids":extra}), home))
 }
+/// A name for the generated hosts file.
+pub fn hostname(raw: &str) -> bool {
+    (1..=63).contains(&raw.len())
+        && !raw.starts_with('-')
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+pub fn signal(raw: &str) -> Result<String> {
+    let name = raw.to_ascii_uppercase();
+    ensure!(
+        !name.is_empty() && name.len() <= 12 && name.bytes().all(|b| b.is_ascii_alphanumeric()),
+        "Invalid signal {raw}"
+    );
+    Ok(name)
+}
 /// Bytes from 64m, 1g, 512mb or a plain number.
 pub fn size(raw: &str) -> Result<u64> {
     let text = raw.to_ascii_lowercase();

@@ -8,8 +8,34 @@ use std::{
 };
 
 struct Layer {
+    /// Relative layer names keep the mount options below one page.
+    base: CString,
+    home: CString,
     target: CString,
     options: CString,
+}
+/// The read-only parts of an image from top to bottom, relative to LAYERS.
+fn lowers(image: &Path) -> Result<Vec<String>> {
+    let Some(mut names) = layers::of(image)? else {
+        let root = image.join("rootfs");
+        ensure!(root.is_dir(), "Image layer missing");
+        return Ok(vec![root.to_str().context("Invalid path")?.to_owned()]);
+    };
+    ensure!(
+        names
+            .iter()
+            .all(|n| Path::new(layers::LAYERS).join(n).is_dir()),
+        "Image layer missing"
+    );
+    names.reverse();
+    Ok(names)
+}
+/// Directories that hold the files of an image.
+pub fn parts(image: &Path) -> Result<Vec<PathBuf>> {
+    Ok(lowers(image)?
+        .into_iter()
+        .map(|n| Path::new(layers::LAYERS).join(n))
+        .collect())
 }
 fn layer(dir: &Path) -> Result<Option<Layer>> {
     if !dir.join("lower").try_exists()? {
@@ -17,13 +43,20 @@ fn layer(dir: &Path) -> Result<Option<Layer>> {
     }
     let image = fs::read_to_string(dir.join("lower"))?;
     ensure!(identity::full_id(&image), "Invalid image layer");
-    let lower = Path::new(IMAGES).join(image).join("rootfs");
-    ensure!(lower.is_dir(), "Image layer missing");
+    let lower = lowers(&Path::new(IMAGES).join(image))?.join(":");
+    // Flattened images use an absolute path and may predate this directory.
+    let base = if Path::new(layers::LAYERS).is_dir() {
+        layers::LAYERS
+    } else {
+        "/"
+    };
     Ok(Some(Layer {
+        base: CString::new(base)?,
+        home: CString::new(dir.to_str().context("Invalid path")?)?,
         target: CString::new(dir.join("rootfs").to_str().context("Invalid path")?)?,
         options: CString::new(format!(
             "lowerdir={},upperdir={},workdir={}",
-            lower.display(),
+            lower,
             dir.join("upper").display(),
             dir.join("work").display()
         ))?,
@@ -42,6 +75,7 @@ fn mount(layer: &Layer) -> std::io::Result<()> {
                 libc::MS_REC | libc::MS_SLAVE,
                 std::ptr::null(),
             ) == 0
+            && libc::chdir(layer.base.as_ptr()) == 0
             && libc::mount(
                 c"overlay".as_ptr(),
                 layer.target.as_ptr(),
@@ -49,6 +83,7 @@ fn mount(layer: &Layer) -> std::io::Result<()> {
                 0,
                 layer.options.as_ptr().cast(),
             ) == 0
+            && libc::chdir(layer.home.as_ptr()) == 0
     };
     if ok {
         Ok(())
@@ -68,9 +103,31 @@ pub fn attach(cmd: &mut Command, dir: &Path) -> Result<()> {
 }
 /// Run a change against the merged root filesystem of a stopped container.
 pub fn with<T: Send>(dir: &Path, change: impl FnOnce() -> Result<T> + Send) -> Result<T> {
-    let Some(layer) = layer(dir)? else {
-        return change();
+    match layer(dir)? {
+        Some(layer) => mounted(layer, change),
+        None => change(),
+    }
+}
+/// Read a stack of layers before it belongs to an image.
+pub fn view<T: Send>(
+    names: &[String],
+    stage: &Path,
+    look: impl FnOnce(&Path) -> Result<T> + Send,
+) -> Result<T> {
+    let (root, empty) = (stage.join("view"), stage.join("empty"));
+    fs::create_dir(&root)?;
+    fs::create_dir(&empty)?;
+    let stack = names.iter().rev().cloned().collect::<Vec<_>>().join(":");
+    let layer = Layer {
+        base: CString::new(layers::LAYERS)?,
+        home: c"/".into(),
+        target: CString::new(root.to_str().context("Invalid path")?)?,
+        // A read-only overlay needs at least two layers.
+        options: CString::new(format!("lowerdir={stack}:{}", empty.display()))?,
     };
+    mounted(layer, || look(&root))
+}
+fn mounted<T: Send>(layer: Layer, change: impl FnOnce() -> Result<T> + Send) -> Result<T> {
     std::thread::scope(|scope| {
         scope
             .spawn(move || {
@@ -96,7 +153,7 @@ pub fn fix_root(root: &Path) -> Result<()> {
     Ok(())
 }
 pub fn create(stage: &Path, image: &Path) -> Result<()> {
-    let source = image.join("rootfs");
+    let source = parts(image)?.remove(0);
     let meta = fs::metadata(&source)?;
     for name in ["rootfs", "upper", "work"] {
         fs::create_dir(stage.join(name))?;
@@ -109,8 +166,10 @@ pub fn create(stage: &Path, image: &Path) -> Result<()> {
         .and_then(|n| n.to_str())
         .context("Invalid image")?;
     fs::write(stage.join("lower"), id)?;
-    if with(stage, || Ok(())).is_ok() {
-        return Ok(());
+    match with(stage, || Ok(())) {
+        Ok(()) => return Ok(()),
+        Err(e) if layers::of(image)?.is_some() => return Err(e),
+        Err(_) => {}
     }
     // Filesystems without overlay support keep the previous full copy.
     fs::remove_file(stage.join("lower"))?;
@@ -141,6 +200,7 @@ pub fn collect(image: &str) -> Result<()> {
     if dir.is_dir() && read(&dir.join("image"))?["ref"].is_null() && !users(image)? {
         let trash = Stage(Path::new(IMAGES).join(format!(".removed-{image}")));
         fs::rename(dir, &trash.0)?;
+        layers::collect()?;
     }
     Ok(())
 }

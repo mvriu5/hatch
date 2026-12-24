@@ -9,10 +9,15 @@ See [Hatch Core](core.md) for independent OCI loading, isolated execution and th
 | `hatch core build -t demo:v1 .` | Build a local Dockerfile with a temporary BuildKit OCI worker. |
 | `hatch core run -d --name core-demo demo:v1` | Create and start a detached container from the local catalog. |
 | `hatch core run --rm busybox:1.37 echo ready` | Run a disposable job with networking disabled. |
+| `hatch core login ghcr.io -u USER --password-stdin` | Log in to a [private registry](core.md#private-registries). `logout` removes the login. |
+| `hatch core stop -t 5 core-demo` | Stop cleanly and kill after five seconds. |
+| `hatch core compose watch` | Start a project and [sync edits](core.md#sync-edits-into-containers) into it. |
 | `hatch core port core-demo` | Show loopback TCP mappings. |
 | `hatch core clone core-source core-destination` | Copy a named volume to a fresh volume. Stop writers first. |
 | `hatch core backup core-source snapshot1` | Create a local snapshot. |
 | `hatch core restore snapshot1 core-new` | Restore a trusted snapshot into a fresh volume. |
+
+Short commands such as `ps`, `images`, `inspect`, `create` and `rm` run in the worker of the Hatch daemon when it is active. Without a daemon, or with an older one, each call starts its own `wsl.exe`. Both ways give the same output.
 
 ## Native commands
 

@@ -2,6 +2,9 @@
 use anyhow::{Result, ensure};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+/// Largest request body that may follow a command line.
+pub const BODY: usize = 64 * 1024;
+
 pub async fn command(input: &mut (impl AsyncBufRead + Unpin), line: &mut Vec<u8>) -> Result<bool> {
     line.clear();
     let n = input.take(97).read_until(b'\n', line).await?;

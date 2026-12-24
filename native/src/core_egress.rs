@@ -5,32 +5,25 @@ use std::net::{SocketAddrV4, UdpSocket};
 use tokio::net::{TcpStream, UdpSocket as AsyncUdp};
 use tokio::time::timeout;
 
-pub fn setup(ns: &str) -> Result<()> {
-    ip(&["-n", ns, "route", "add", "default", "dev", "lo"])?;
-    for tail in [
-        &["-d", "127.0.0.0/8", "-j", "RETURN"][..],
-        &["-d", "10.90.0.0/24", "-j", "RETURN"],
-        &["-d", "10.89.0.0/24", "-j", "RETURN"],
-        &["-p", "tcp", "-j", "REDIRECT", "--to-ports", "15001"],
-    ] {
-        check(
-            Command::new("/usr/sbin/ip")
-                .args([
-                    "netns",
-                    "exec",
-                    ns,
-                    "/usr/sbin/iptables",
-                    "-w",
-                    "3",
-                    "-t",
-                    "nat",
-                    "-A",
-                    "OUTPUT",
-                ])
-                .args(tail),
-        )?;
-    }
-    Ok(())
+pub fn redirect(ns: &str) -> Result<()> {
+    let rules = "*nat\n\
+        -A OUTPUT -d 127.0.0.0/8 -j RETURN\n\
+        -A OUTPUT -d 10.90.0.0/24 -j RETURN\n\
+        -A OUTPUT -d 10.89.0.0/16 -j RETURN\n\
+        -A OUTPUT -p tcp -j REDIRECT --to-ports 15001\n\
+        COMMIT\n";
+    feed(
+        Command::new("/usr/sbin/ip").args([
+            "netns",
+            "exec",
+            ns,
+            "/usr/sbin/iptables-restore",
+            "-w",
+            "3",
+            "-n",
+        ]),
+        rules,
+    )
 }
 fn permitted(ip: Ipv4Addr) -> bool {
     let [a, b, c, _] = ip.octets();

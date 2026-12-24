@@ -55,6 +55,20 @@ The chart starts existing containers. Creating them and waiting for health check
 
 A start now mounts the overlay, which adds about 1.3 ms. The Compose health checks use a two-second interval. Much of that gain comes from the early probes and grows with the interval. The Windows chart predates this change and was not measured again.
 
+The next version was compared with b17a800 on 2026-12-24 in the same way, again with five rounds. It sets up network interfaces directly in their target namespace, uses one lock per network and shares image layers. The services now handle TERM, so the Compose row differs from the table above.
+
+| Operation | Before | After |
+| --- | ---: | ---: |
+| First start on an outbound network | 103 ms (97–122) | 42 ms (41–42) |
+| Compose `up` of eight services | 595 ms (534–638) | 130 ms (129–136) |
+| Compose `up` of four services with health checks and one dependent | 559 ms (506–591) | 212 ms (211–214) |
+| Create an nginx container | 7.7 ms (7.5–7.9) | 7.3 ms (7.1–7.8) |
+| Warm start through a Linux session, 25 samples | 7.5 ms (7.4–7.6) | 7.5 ms (7.4–7.6) |
+
+Single pulls from Docker Hub depend on the connection. Pulling `python:3.13-slim` took 5.9 s after 6.9 s before, and 1.9 s after 3.5 s with cached downloads. Adding `python:3.12-slim` took 3.6 s after 5.1 s. Both images and BusyBox together use 177 MiB instead of 252 MiB.
+
+Short Windows commands run in the daemon's worker instead of a new `wsl.exe`. `hatch core ps -a` took 16 ms (16–17) through the daemon and 100 ms (98–104) without it, over 15 calls with 29 containers in the catalog.
+
 ~~~bash
 # Ubuntu root, in the scripts directory
 bash core-isolated.sh busybox:1.37 nginx:1.31.10-alpine-otel -- python3 "$PWD/measure-setup.py" OLD_WORKER NEW_WORKER

@@ -40,14 +40,14 @@ fn ensure_network(dir: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 pub fn prepare(dir: &Path) -> Result<()> {
-    // Named namespaces disappear at WSL shutdown. Only named networks need a lock.
+    // Named namespaces disappear at WSL shutdown.
     if dir.join("network").try_exists()? {
         let name = fs::read_to_string(dir.join("network"))?;
-        let _lock = catalog()?;
         let network = resource(NETWORK, &name)?;
         if dir.join("bridge").try_exists()? {
             bridge::prepare(dir, &network)?;
         } else {
+            let _lock = catalog()?;
             ensure_network(&network)?;
         }
     }
@@ -59,11 +59,18 @@ pub fn mounts(meta: &Value) -> &[Value] {
         .map(Vec::as_slice)
         .unwrap_or_default()
 }
+/// Whether a container belongs to a network.
+pub fn uses(meta: &Value, net: &str) -> bool {
+    meta["NetworkMode"] == net
+        || meta["SecondaryNetwork"] == net
+        || meta["Networks"]
+            .as_array()
+            .is_some_and(|l| l.iter().any(|n| n["Name"] == net))
+}
 fn references(kind: &str, name: &str) -> Result<Vec<String>> {
     let mut refs = vec![];
-    for d in dirs(BASE)? {
-        let m = read(&d.join("meta"))?;
-        if (kind == NETWORK && (m["NetworkMode"] == name || m["SecondaryNetwork"] == name))
+    for (_, m) in entries(BASE, "meta")? {
+        if (kind == NETWORK && uses(&m, name))
             || (kind == VOLUME && mounts(&m).iter().any(|v| v["Name"] == name))
         {
             refs.push(m["id"].as_str().context("Invalid container")?.to_string());
@@ -113,8 +120,9 @@ pub fn run(kind: &str, args: &[String]) -> Result<()> {
     let _lock = catalog()?;
     mkdir(&base(kind))?;
     match args {
-        [op, flag, driver, name]
+        [op, flag, driver, rest @ .., name]
             if kind == NETWORK
+                && (rest.is_empty() || rest.len() == 2 && rest[0] == "--subnet")
                 && op == "create"
                 && matches!(flag.as_str(), "--driver" | "-d")
                 && matches!(driver.as_str(), "bridge" | "outbound") =>
@@ -126,6 +134,14 @@ pub fn run(kind: &str, args: &[String]) -> Result<()> {
             fs::write(stage.0.join("bridge"), "1")?;
             if driver == "outbound" {
                 fs::write(stage.0.join("egress"), "1")?;
+            }
+            if let [_, subnet] = rest {
+                let n = subnet
+                    .strip_prefix("10.89.")
+                    .and_then(|s| s.strip_suffix(".0/24"))
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .context("Use a subnet such as 10.89.1.0/24")?;
+                fs::write(stage.0.join("subnet"), n.to_string())?;
             }
             fs::rename(&stage.0, dest)?;
             println!("{name}");
@@ -262,7 +278,7 @@ pub fn attach(
     id: &str,
     stage: &Path,
     spec: &mut Value,
-    net: &str,
+    nets: &[&str],
     vols: &[&str],
     tmpfs: &[&str],
 ) -> Result<Vec<Value>> {
@@ -345,11 +361,20 @@ pub fn attach(
         .as_array_mut()
         .context("Missing mounts")?
         .extend(mounts.into_iter().map(|m| m.3));
-    if net != "none" {
+    if let Some(net) = nets.first() {
         let network = resource(NETWORK, net)?;
         let path = if network.join("bridge").try_exists()? {
-            bridge::allocate(stage, &network, net, id)?
+            let list = nets
+                .iter()
+                .map(|n| {
+                    let dir = resource(NETWORK, n)?;
+                    ensure!(dir.join("bridge").try_exists()?, "Network {n} is no bridge");
+                    Ok((*n, dir))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            bridge::allocate(stage, &list, id)?
         } else {
+            ensure!(nets.len() == 1, "Only bridge networks can be combined");
             ensure_network(&network)?
         };
         let ns = spec["linux"]["namespaces"]

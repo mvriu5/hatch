@@ -7,7 +7,8 @@ bb=busybox:1.37
 ng=nginx:1.31.10-alpine-otel
 pg=docker.io/library/postgres:16-alpine
 declare -A images=([features]="$bb $ng" [smoke]=$ng [resources]=$bb [bridge]=$bb
-    [compose]=$bb [policy]=$bb [session]=$bb [build]=$bb [cache]=$bb [postgres]=$pg)
+    [compose]=$bb [policy]=$bb [session]=$bb [build]=$bb [cache]=$bb [postgres]=$pg
+    [layers]=$bb [stack]=$bb [login]=$bb)
 names=("$@")
 if [[ ${#names[@]} = 0 ]];then names=("${!images[@]}");fi
 out=$(mktemp -d)

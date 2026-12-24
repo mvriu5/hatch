@@ -108,7 +108,15 @@ fn action(args: &[String]) -> Result<bool> {
     match op.as_str() {
         "start" | "stop" | "restart" | "kill" | "pause" | "unpause" | "rm" => {
             let force = op == "rm" && rest.first().is_some_and(|s| s == "-f");
-            let keys = &rest[usize::from(force)..];
+            let (limit, keys) = match rest {
+                [flag, value, keys @ ..]
+                    if matches!(op.as_str(), "stop" | "restart")
+                        && matches!(flag.as_str(), "-t" | "--time" | "--timeout") =>
+                {
+                    (Some(policy::stop_timeout(value)?), keys)
+                }
+                _ => (None, &rest[usize::from(force)..]),
+            };
             let ids = keys
                 .iter()
                 .map(|k| resolve(k))
@@ -120,7 +128,7 @@ fn action(args: &[String]) -> Result<bool> {
             ensure!(ids.iter().all(Option::is_some), "Unknown Core container");
             for (k, id) in keys.iter().zip(ids) {
                 if let Some(id) = id {
-                    mutate(if force { "force-rm" } else { op }, &id)?;
+                    change(if force { "force-rm" } else { op }, &id, limit)?;
                     println!("{k}");
                 }
             }
@@ -243,8 +251,7 @@ pub fn dispatch(args: &[String], sub: &[String]) -> Result<bool> {
             "{{json .}}",
         ]
     {
-        for dir in dirs(IMAGES)? {
-            let image = read(&dir.join("image"))?;
+        for (_, image) in entries(IMAGES, "image")? {
             let Some(name) = image["ref"].as_str() else {
                 continue;
             };
@@ -330,6 +337,8 @@ pub fn run(args: &[String]) -> Result<()> {
             let (tag, recipe) = builder::Recipe::parse(rest)?;
             builder::build(&tag, &recipe)?;
         }
+        [op, rest @ ..] if op == "login" => registry::login(rest)?,
+        [op, rest @ ..] if op == "logout" => registry::logout(rest)?,
         [op, rest @ ..] if op == "cache" => cache::run(rest)?,
         [op, flag, rest @ ..] if op == "run" && flag == "--rm" => once::run(rest)?,
         [op, flag, rest @ ..] if op == "run" && matches!(flag.as_str(), "-d" | "--detach") => {
@@ -371,8 +380,7 @@ pub fn run(args: &[String]) -> Result<()> {
                 _ => anyhow::bail!("Expected image inspect [--format FORMAT] IMAGE"),
             };
             let mut found = None;
-            for dir in dirs(IMAGES)? {
-                let image = read(&dir.join("image"))?;
+            for (dir, image) in entries(IMAGES, "image")? {
                 if image["ref"] == *key || image["info"][0]["Id"] == *key {
                     found = Some((dir, image));
                     break;
@@ -382,8 +390,8 @@ pub fn run(args: &[String]) -> Result<()> {
             if let Some(fmt) = format {
                 let info = &image["info"][0];
                 let size = Command::new("/usr/bin/du")
-                    .args(["-sb", "--"])
-                    .arg(dir.join("rootfs"))
+                    .args(["-scb", "--"])
+                    .args(overlay::parts(&dir)?)
                     .output()?;
                 ensure!(size.status.success(), "Image size unavailable");
                 let size = String::from_utf8(size.stdout)?;
@@ -397,7 +405,11 @@ pub fn run(args: &[String]) -> Result<()> {
                     .replace("{{json .RepoTags}}", &json!([image["ref"]]).to_string())
                     .replace(
                         "{{.Size}}",
-                        size.split_whitespace().next().context("Missing size")?,
+                        // The last line is the total.
+                        size.lines()
+                            .last()
+                            .and_then(|l| l.split_whitespace().next())
+                            .context("Missing size")?,
                     );
                 println!("{display}");
             } else {
@@ -409,8 +421,8 @@ pub fn run(args: &[String]) -> Result<()> {
             println!("{img}");
         }
         [op] if op == "images" => {
-            for dir in dirs(IMAGES)? {
-                if let Some(name) = read(&dir.join("image"))?["ref"].as_str() {
+            for (_, image) in entries(IMAGES, "image")? {
+                if let Some(name) = image["ref"].as_str() {
                     println!("{name}")
                 }
             }

@@ -19,15 +19,18 @@ name: $project
 services:
   web:
     image: busybox:1.37
+    init: true
     command: [sh, -c, 'printenv MESSAGE >/data/index.html; exec httpd -f -h /data -p 8080']
     environment: {MESSAGE: hatch}
     ports: ["127.0.0.1:$port:8080"]
     volumes: [cache:/data]
   worker:
     image: busybox:1.37
+    init: true
     command: [sleep, "150"]
   client:
     image: busybox:1.37
+    init: true
     command: [sleep, "150"]
     depends_on: [web]
     volumes: ["cache:/data:ro"]

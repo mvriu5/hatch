@@ -22,7 +22,28 @@ pub fn validate(policy: &str, health: &Value) -> Result<()> {
     );
     Ok(())
 }
+/// Seconds, or a duration with a unit. Compose also combines units as in 1m30s.
+pub fn stop_timeout(raw: &str) -> Result<Duration> {
+    let limit = if let Ok(n) = raw.parse::<u64>() {
+        Duration::from_secs(n)
+    } else {
+        Duration::from_nanos(duration(raw)?)
+    };
+    ensure!(
+        limit <= Duration::from_secs(3600),
+        "Use a stop timeout of at most one hour"
+    );
+    Ok(limit)
+}
 pub fn duration(s: &str) -> Result<u64> {
+    if let Some((minutes, rest)) = s.split_once('m')
+        && rest.ends_with('s')
+        && rest != "s"
+    {
+        return duration(&format!("{minutes}m"))?
+            .checked_add(duration(rest)?)
+            .context("Invalid duration");
+    }
     for (unit, k) in [
         ("ms", 1_000_000),
         ("s", 1_000_000_000),
@@ -192,6 +213,10 @@ mod tests {
         assert!(retry("on-failure:2", 1, 1));
         assert!(!retry("on-failure", 0, 1));
         assert_eq!(duration("2s").unwrap(), 2000000000);
+        assert_eq!(duration("1m30s").unwrap(), 90_000_000_000);
+        assert_eq!(duration("5ms").unwrap(), 5_000_000);
+        assert_eq!(stop_timeout("0").unwrap(), Duration::ZERO);
+        assert!(stop_timeout("2h").is_err() && stop_timeout("61m").is_err());
         assert!(validate("always", &json!({"Test":["CMD"]})).is_err());
     }
 }

@@ -33,6 +33,14 @@ for image in "${images[@]}";do
     for dir in /var/lib/hatch/core/images/*/;do
         if grep -qF "\"ref\":\"$image\"" "$dir/image";then
             cp -a --reflink=auto "$dir" "$root/core/images/";found=1
+            if [[ -f $dir/layers ]];then
+                mkdir -p "$root/core/layers"
+                for layer in $(tr -d '[]"' <"$dir/layers" | tr , ' ');do
+                    if [[ ! -e $root/core/layers/$layer ]];then
+                        cp -a --reflink=auto "/var/lib/hatch/core/layers/$layer" "$root/core/layers/"
+                    fi
+                done
+            fi
         fi
     done
     if [[ -z $found ]];then echo "Image $image missing in Core" >&2;exit 1;fi

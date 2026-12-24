@@ -14,6 +14,8 @@ mod inventory;
 mod isolated;
 mod logger;
 mod projects;
+#[path = "../../src/quick.rs"]
+mod quick;
 mod service;
 mod watch;
 #[path = "../../src/wire.rs"]
@@ -28,6 +30,10 @@ fn check(c: &mut Command) -> Result<()> {
     Ok(())
 }
 fn main() -> Result<()> {
+    if std::env::args().next().as_deref() == Some(core::init::TARGET) {
+        let a = std::env::args().skip(1).collect::<Vec<_>>();
+        std::process::exit(core::init::run(&a));
+    }
     if std::env::args().nth(1).as_deref() == Some("core-monitor") {
         let a = std::env::args().collect::<Vec<_>>();
         ensure!(a.len() == 4, "Invalid monitor request");

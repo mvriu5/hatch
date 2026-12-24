@@ -36,7 +36,7 @@ The stores are separate. Installing Hatch does not move containers or change you
 
 ## Develop with Core
 
-Start with the [Compose example](docs/core.md#compose-in-rust). Core starts independent services in parallel, waits for healthy dependencies or completed jobs, resolves service names and publishes TCP ports on loopback. After an edit, `up -d` only recreates changed services. Variables, `.env`, profiles, bind mounts and build arguments work as in Docker Compose. Services can restart after an exit and resume after a WSL restart. Outbound IPv4 TCP and DNS are opt-in. Local Dockerfile builds require [BuildKit](docs/core.md#local-builds).
+Start with the [Compose example](docs/core.md#compose-in-rust). Core starts independent services in parallel, waits for healthy dependencies or completed jobs, resolves service names and publishes TCP ports on loopback. After an edit, `up -d` only recreates changed services. Variables, `.env`, profiles, override files, separate networks, bind mounts and build arguments work as in Docker Compose. `compose watch` [syncs edits](docs/core.md#sync-edits-into-containers) into running containers. Services can restart after an exit and resume after a WSL restart. Outbound IPv4 TCP and DNS are opt-in. Local Dockerfile builds require [BuildKit](docs/core.md#local-builds).
 
 ~~~powershell
 & $hatch core compose up -d

@@ -19,23 +19,60 @@ pub fn port(raw: &str) -> Result<(u16, u16)> {
 fn endpoint(id: &str) -> String {
     format!("hatch-ep-{id}")
 }
-pub fn allocate(stage: &Path, dir: &Path, net: &str, id: &str) -> Result<PathBuf> {
-    let mut used = [false; 256];
-    for other in references(NETWORK, net)? {
-        let peer = read(&Path::new(BASE).join(other).join("meta"))?;
-        let ip = peer["IPAddress"]
-            .as_str()
-            .context("Missing bridge address")?
-            .parse::<Ipv4Addr>()?;
-        used[ip.octets()[3] as usize] = true;
+/// Networks of one project use different subnets, so a service can join several.
+pub fn subnet(dir: &Path) -> Result<u8> {
+    let path = dir.join("subnet");
+    if !path.try_exists()? {
+        return Ok(0);
     }
-    let slot = (2..255).find(|n| !used[*n]).context("Bridge is full")?;
-    let addr = format!("10.89.0.{slot}");
+    Ok(fs::read_to_string(path)?.trim().parse()?)
+}
+/// Every bridge of a container with its address there.
+pub fn addresses(meta: &Value) -> Vec<(&str, &str)> {
+    let own = [
+        (&meta["NetworkMode"], &meta["IPAddress"]),
+        (&meta["SecondaryNetwork"], &meta["SecondaryAddress"]),
+    ];
+    let extra = meta["Networks"].as_array().into_iter().flatten();
+    own.into_iter()
+        .chain(extra.map(|e| (&e["Name"], &e["IPAddress"])))
+        .filter_map(|(net, ip)| Some((net.as_str()?, ip.as_str().filter(|s| !s.is_empty())?)))
+        .collect()
+}
+pub fn allocate(stage: &Path, nets: &[(&str, PathBuf)], id: &str) -> Result<PathBuf> {
+    let mut links = vec![];
+    let mut subnets = vec![];
+    let mut outgoing = false;
+    for (net, dir) in nets {
+        let mut used = [false; 256];
+        for other in references(NETWORK, net)? {
+            let peer = read(&Path::new(BASE).join(other).join("meta"))?;
+            let ip = addresses(&peer)
+                .into_iter()
+                .find(|(name, _)| name == net)
+                .context("Missing bridge address")?
+                .1
+                .parse::<Ipv4Addr>()?;
+            used[ip.octets()[3] as usize] = true;
+        }
+        let slot = (2..255).find(|n| !used[*n]).context("Bridge is full")?;
+        let subnet = subnet(dir)?;
+        ensure!(
+            !subnets.contains(&subnet),
+            "Networks share the subnet 10.89.{subnet}.0/24"
+        );
+        subnets.push(subnet);
+        links.push(
+            json!({"Name":net,"switch":net_id(dir)?,"address":format!("10.89.{subnet}.{slot}")}),
+        );
+        outgoing |= dir.join("egress").try_exists()?;
+    }
+    let first = links.remove(0);
     write(
         &stage.join("bridge"),
-        &json!({"switch":net_id(dir)?,"address":addr}),
+        &json!({"switch":first["switch"],"address":first["address"],"extra":links}),
     )?;
-    if dir.join("egress").try_exists()? {
+    if outgoing {
         fs::write(
             stage.join("egress"),
             "nameserver 127.0.0.11\noptions timeout:3 attempts:2\n",
@@ -47,41 +84,105 @@ fn mac(addr: Ipv4Addr) -> String {
     let [a, b, c, d] = addr.octets();
     format!("02:42:{a:02x}:{b:02x}:{c:02x}:{d:02x}")
 }
-fn setup_link(ns: &str, sw: &str, ip_addr: &str, id: &str, iface: &str) -> Result<()> {
-    let peer = format!("v{}", &id[..13]);
-    ip(&["-n", ns, "link", "set", "lo", "up"])?;
-    // A replacement may reuse the address. Neighbors keep reaching it because
-    // the hardware address follows the IP instead of being random.
-    let mac = mac(ip_addr.parse()?);
-    ip(&[
-        "-n", ns, "link", "add", iface, "address", &mac, "type", "veth", "peer", "name", &peer,
-    ])?;
-    ip(&["-n", ns, "link", "set", &peer, "netns", sw])?;
-    ip(&["-n", sw, "link", "set", &peer, "master", "br0", "up"])?;
-    ip(&[
-        "-n",
-        ns,
-        "addr",
-        "add",
-        &format!("{ip_addr}/24"),
-        "dev",
-        iface,
-    ])?;
-    ip(&["-n", ns, "link", "set", iface, "up"])
+/// Feed several commands to one process instead of starting one for each.
+fn feed(cmd: &mut Command, input: &str) -> Result<()> {
+    let mut child = cmd.stdin(Stdio::piped()).spawn()?;
+    let mut pipe = child.stdin.take().context("Missing input")?;
+    let sent = std::io::Write::write_all(&mut pipe, input.as_bytes());
+    drop(pipe);
+    let status = child.wait()?;
+    ensure!(status.success(), "Network setup failed: {status}");
+    Ok(sent?)
 }
-fn switch(sw: &str) -> Result<()> {
-    if !net_path(sw).try_exists()? {
-        ip(&["netns", "add", sw])?;
-        let init = ip(&["-n", sw, "link", "add", "br0", "type", "bridge"])
-            .and_then(|_| ip(&["-n", sw, "link", "set", "br0", "up"]));
-        if let Err(e) = init {
-            let _ = ip(&["netns", "delete", sw]);
+fn batch(ns: &str, input: &str) -> Result<()> {
+    feed(
+        Command::new("/usr/sbin/ip").args(["-n", ns, "-batch", "-"]),
+        input,
+    )
+}
+/// The first command prepares /run/netns, which must not happen twice at once.
+fn add_namespace(name: &str) -> Result<()> {
+    let guard = File::create(Path::new(LIVE).join("netns.lock"))?;
+    guard.lock()?;
+    ip(&["netns", "add", name])
+}
+fn switch(network: &Path) -> Result<()> {
+    // Containers of one network may start at the same time.
+    let guard = File::open(network)?;
+    guard.lock()?;
+    let sw = net_id(network)?;
+    if !net_path(&sw).try_exists()? {
+        add_namespace(&sw)?;
+        if let Err(e) = batch(&sw, "link add br0 type bridge\nlink set br0 up\n") {
+            let _ = ip(&["netns", "delete", &sw]);
             return Err(e);
         }
     }
-
     Ok(())
 }
+struct Link {
+    network: PathBuf,
+    address: Ipv4Addr,
+}
+fn links(dir: &Path, network: &Path) -> Result<Vec<Link>> {
+    let data = read(&dir.join("bridge"))?;
+    ensure!(data["switch"] == net_id(network)?, "Network changed");
+    let mut out = vec![Link {
+        network: network.to_owned(),
+        address: data["address"].as_str().context("Missing IP")?.parse()?,
+    }];
+    for extra in data["extra"].as_array().into_iter().flatten() {
+        let network = resource(NETWORK, extra["Name"].as_str().context("Missing network")?)?;
+        ensure!(extra["switch"] == net_id(&network)?, "Network changed");
+        out.push(Link {
+            network,
+            address: extra["address"].as_str().context("Missing IP")?.parse()?,
+        });
+    }
+    // Imported containers keep their second network in the metadata.
+    let m = read(&dir.join("meta"))?;
+    if let Some(other) = m["SecondaryNetwork"].as_str() {
+        out.push(Link {
+            network: resource(NETWORK, other)?,
+            address: m["SecondaryAddress"]
+                .as_str()
+                .context("Missing secondary address")?
+                .parse()?,
+        });
+    }
+    Ok(out)
+}
+fn connect(ns: &str, id: &str, links: &[Link], egress: bool) -> Result<()> {
+    let peer = format!("v{}", &id[..13]);
+    let mut text = "link set lo up\n".to_owned();
+    for (i, link) in links.iter().enumerate() {
+        // Create the peer in the bridge namespace. Moving it there later costs
+        // tens of milliseconds. A replacement may reuse the address. Neighbors
+        // keep reaching it because the hardware address follows the IP.
+        text.push_str(&format!(
+            "link add eth{i} address {} type veth peer name {peer} netns {}\naddr add {}/24 dev eth{i}\nlink set eth{i} up\n",
+            mac(link.address),
+            net_id(&link.network)?,
+            link.address
+        ));
+    }
+    if egress {
+        text.push_str("route add default dev lo\n");
+    }
+    batch(ns, &text)?;
+    for link in links {
+        batch(
+            &net_id(&link.network)?,
+            &format!("link set {peer} master br0 up\n"),
+        )?;
+    }
+    if egress {
+        egress::redirect(ns)?;
+    }
+    Ok(())
+}
+/// The caller holds the lock of this container. Its metadata keeps the
+/// network from being removed, so no other container has to wait.
 pub fn prepare(dir: &Path, network: &Path) -> Result<()> {
     let id = dir
         .file_name()
@@ -89,35 +190,15 @@ pub fn prepare(dir: &Path, network: &Path) -> Result<()> {
         .to_str()
         .context("Invalid endpoint")?;
     ensure!(identity::full_id(id), "Invalid ID");
-    let sw = net_id(network)?;
-    let data = read(&dir.join("bridge"))?;
-    ensure!(data["switch"] == sw, "Network changed");
-    let addr = data["address"].as_str().context("Missing IP")?;
+    let links = links(dir, network)?;
+    for link in &links {
+        switch(&link.network)?;
+    }
     let ns = endpoint(id);
-    switch(&sw)?;
     if !net_path(&ns).try_exists()? {
-        ip(&["netns", "add", &ns])?;
-        if let Err(e) = setup_link(&ns, &sw, addr, id, "eth0").and_then(|_| {
-            let m = read(&dir.join("meta"))?;
-            if let Some(other) = m["SecondaryNetwork"].as_str() {
-                let second = net_id(&resource(NETWORK, other)?)?;
-                switch(&second)?;
-                setup_link(
-                    &ns,
-                    &second,
-                    m["SecondaryAddress"]
-                        .as_str()
-                        .context("Missing secondary address")?,
-                    id,
-                    "eth1",
-                )?;
-            }
-            if dir.join("egress").try_exists()? {
-                egress::setup(&ns)
-            } else {
-                Ok(())
-            }
-        }) {
+        add_namespace(&ns)?;
+        let egress = dir.join("egress").try_exists()?;
+        if let Err(e) = connect(&ns, id, &links, egress) {
             let _ = ip(&["netns", "delete", &ns]);
             return Err(e);
         }

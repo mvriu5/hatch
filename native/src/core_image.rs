@@ -15,8 +15,8 @@ pub fn find(image: &str) -> Result<PathBuf> {
     // The short and the qualified Docker Hub name mean the same image.
     let full = qualified(image);
     let mut same = None;
-    for dir in dirs(IMAGES)? {
-        let name = read(&dir.join("image"))?["ref"].clone();
+    for (dir, data) in entries(IMAGES, "image")? {
+        let name = data["ref"].clone();
         if name == image {
             return Ok(dir);
         }
@@ -95,32 +95,15 @@ pub fn pull(local_name: &str) -> Result<()> {
     mkdir(Path::new(ROOT))?;
     let tmp = Stage::new(ROOT)?;
     let layout = tmp.0.join("layout");
-    let local = Path::new("/opt/hatch/registry");
-    let mut cmd = if Path::new("/usr/bin/skopeo").is_file() {
-        Command::new("/usr/bin/skopeo")
-    } else {
-        let binary = local.join("usr/bin/skopeo");
-        ensure!(
-            binary.is_file(),
-            "Run scripts/install-registry.sh or install skopeo"
-        );
-        let mut cmd = Command::new(binary);
-        cmd.env("LD_LIBRARY_PATH", local.join("usr/lib/x86_64-linux-gnu"));
-        if !Path::new("/etc/containers/policy.json").exists() {
-            cmd.arg("--policy")
-                .arg(local.join("etc/containers/policy.json"));
-        }
-        cmd
-    };
     let path = layout.to_str().context("Invalid layout")?;
     let (lock, layers) = cache::layers()?;
+    let mut cmd = registry::skopeo()?;
+    cmd.args(["--override-os", "linux", "--override-arch", "amd64", "copy"]);
+    match registry::credentials(host)? {
+        Some(file) => cmd.arg("--src-authfile").arg(file),
+        None => cmd.arg("--src-no-creds"),
+    };
     check(cmd.args([
-        "--override-os",
-        "linux",
-        "--override-arch",
-        "amd64",
-        "copy",
-        "--src-no-creds",
         "--src-tls-verify=true",
         "--dest-shared-blob-dir",
         layers.to_str().context("Invalid cache path")?,
@@ -148,11 +131,8 @@ pub fn pull(local_name: &str) -> Result<()> {
     cache::used(lock, &used)
 }
 fn unused(image: &str) -> Result<()> {
-    for dir in dirs(IMAGES)? {
-        ensure!(
-            read(&dir.join("image"))?["ref"] != image,
-            "Already imported. Use a fresh tag"
-        );
+    for (_, data) in entries(IMAGES, "image")? {
+        ensure!(data["ref"] != image, "Already imported. Use a fresh tag");
     }
     Ok(())
 }
@@ -194,14 +174,37 @@ fn release(path: &Path) -> Result<()> {
     }
     let trash = Stage(Path::new(IMAGES).join(format!(".removed-{}", random_id()?)));
     fs::rename(path, &trash.0)?;
-    Ok(())
+    layers::collect()
 }
-pub fn import(image: &str, layout: Option<(&str, &str)>) -> Result<()> {
-    ensure!(isolated::crun_available(), "Unsupported host for Core");
-    ensure!(
-        !image.is_empty() && !image.starts_with('-') && !image.contains(char::is_whitespace),
-        "Invalid local image name"
-    );
+/// The process an image starts, resolved against its files.
+fn configured(root: &Path, cfg: &Value) -> Result<Value> {
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let mut args = list(&cfg["Entrypoint"]);
+    args.extend(list(&cfg["Cmd"]));
+    let user = cfg["User"].as_str().filter(|u| !u.is_empty());
+    let (user, home) = process::user(root, user.unwrap_or("0"))?;
+    let mut env = list(&cfg["Env"]);
+    let has = |env: &[Value], key: &str| {
+        env.iter()
+            .any(|v| v.as_str().is_some_and(|v| v.starts_with(key)))
+    };
+    if !has(&env, "PATH=") {
+        env.push(json!(
+            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        ));
+    }
+    if !has(&env, "HOME=") {
+        env.push(json!(format!("HOME={}", home.as_deref().unwrap_or("/"))));
+    }
+    let cwd = cfg["WorkingDir"]
+        .as_str()
+        .filter(|d| !d.is_empty())
+        .unwrap_or("/");
+    ensure!(cwd.starts_with('/'), "Invalid working directory");
+    Ok(json!({"args":args,"env":env,"user":user,"cwd":cwd}))
+}
+/// Unpack a whole image into one directory and return its process.
+fn flatten(temp: &Path, source: &Path, mut desc: Value) -> Result<Value> {
     let tool = if Path::new("/usr/bin/umoci").is_file() {
         "/usr/bin/umoci"
     } else {
@@ -210,6 +213,33 @@ pub fn import(image: &str, layout: Option<(&str, &str)>) -> Result<()> {
     ensure!(
         Path::new(tool).is_file(),
         "Install umoci or run scripts/install-core.sh"
+    );
+    let selected = temp.join("selected");
+    fs::create_dir(&selected)?;
+    std::os::unix::fs::symlink(source.join("blobs"), selected.join("blobs"))?;
+    desc["annotations"] = json!({"org.opencontainers.image.ref.name":"core"});
+    write(
+        &selected.join("oci-layout"),
+        &json!({"imageLayoutVersion":"1.0.0"}),
+    )?;
+    write(
+        &selected.join("index.json"),
+        &json!({"schemaVersion":2,"manifests":[desc]}),
+    )?;
+    check(Command::new(tool).current_dir(temp).args([
+        "unpack",
+        "--image",
+        "selected:core",
+        "bundle",
+    ]))?;
+    overlay::fix_root(&temp.join("bundle/rootfs"))?;
+    Ok(read(&temp.join("bundle/config.json"))?["process"].clone())
+}
+pub fn import(image: &str, layout: Option<(&str, &str)>) -> Result<()> {
+    ensure!(isolated::crun_available(), "Unsupported host for Core");
+    ensure!(
+        !image.is_empty() && !image.starts_with('-') && !image.contains(char::is_whitespace),
+        "Invalid local image name"
     );
     // Unpack without the catalog lock so other images and containers can proceed.
     drop(catalog()?);
@@ -231,37 +261,37 @@ pub fn import(image: &str, layout: Option<(&str, &str)>) -> Result<()> {
         "Linux amd64 required"
     );
     let cfg = &conf["config"];
-    let selected = temp.0.join("selected");
-    fs::create_dir(&selected)?;
-    std::os::unix::fs::symlink(source.join("blobs"), selected.join("blobs"))?;
-    desc["annotations"] = json!({"org.opencontainers.image.ref.name":"core"});
-    write(
-        &selected.join("oci-layout"),
-        &json!({"imageLayoutVersion":"1.0.0"}),
-    )?;
-    write(
-        &selected.join("index.json"),
-        &json!({"schemaVersion":2,"manifests":[desc]}),
-    )?;
-    check(Command::new(tool).current_dir(&temp.0).args([
-        "unpack",
-        "--image",
-        "selected:core",
-        "bundle",
-    ]))?;
-    let p = &read(&temp.0.join("bundle/config.json"))?["process"];
+    // Images with a common base share its files. Unusual layers fall back to
+    // one directory for the whole image.
+    let hold = layers::hold()?;
+    let layered = layers::unpack(&source, &manifest, &conf).and_then(|names| {
+        let process = overlay::view(&names, &temp.0, |root| configured(root, cfg))?;
+        Ok((names, process))
+    });
+    let (names, p) = match layered {
+        Ok((names, process)) => (Some(names), process),
+        Err(e) if e.is::<layers::Mismatch>() => return Err(e),
+        Err(e) => {
+            eprintln!("Cannot share layers of {image}: {e:#}");
+            (None, flatten(&temp.0, &source, desc)?)
+        }
+    };
     let mut spec: Value = serde_json::from_str(include_str!("core_spec.json"))?;
     spec["process"] = json!({"args":p["args"],"env":p["env"],"user":p["user"],"cwd":p["cwd"],"capabilities":{},"noNewPrivileges":true});
     validate(&spec)?;
     let info = json!([{"Id":manifest["config"]["digest"],"RepoDigests":[format!("{image}@sha256:{}",digest(root)?)],"Os":"linux","Architecture":"amd64","Config":cfg}]);
-    overlay::fix_root(&temp.0.join("bundle/rootfs"))?;
     let _lock = catalog()?;
     unused(image)?;
     let stage = Stage::new(IMAGES)?;
-    fs::rename(temp.0.join("bundle/rootfs"), stage.0.join("rootfs"))?;
+    if let Some(names) = names {
+        write(&stage.0.join("layers"), &json!(names))?;
+    } else {
+        fs::rename(temp.0.join("bundle/rootfs"), stage.0.join("rootfs"))?;
+    }
     write(&stage.0.join("spec"), &spec)?;
     write(&stage.0.join("image"), &json!({"ref":image,"info":info}))?;
     stage.commit(IMAGES, &random_id()?)?;
+    drop(hold);
     println!("{image}");
     Ok(())
 }
@@ -304,7 +334,12 @@ pub fn create_for(args: &[String], project: Option<(&str, &str, &Path)>) -> Resu
     let mut labels = json!({});
     let mut env = vec![];
     let mut publish = vec![];
-    let mut network = "none";
+    let mut networks: Vec<&str> = vec![];
+    let mut aliases = json!({});
+    let mut init = false;
+    let mut stdin = false;
+    let mut stop_signal = Value::Null;
+    let mut stop_timeout = Value::Null;
     let mut volumes = vec![];
     let mut writable = false;
     let mut restart = "no";
@@ -368,9 +403,29 @@ pub fn create_for(args: &[String], project: Option<(&str, &str, &Path)>) -> Resu
                 );
                 labels[key] = json!(value);
             }
-            "--network" | "--net" => network = it.next().context("Expected network")?,
+            "--network" | "--net" => networks.push(it.next().context("Expected network")?),
+            "--network-alias" => {
+                let (net, alias) = it
+                    .next()
+                    .and_then(|a| a.split_once('='))
+                    .context("Use --network-alias NETWORK=NAME")?;
+                ensure!(process::hostname(alias), "Invalid network alias {alias}");
+                if aliases[net].is_null() {
+                    aliases[net] = json!([]);
+                }
+                aliases[net].as_array_mut().unwrap().push(json!(alias));
+            }
+            "--init" => init = true,
+            "-i" | "--interactive" => stdin = true,
+            "--stop-signal" => {
+                stop_signal = json!(process::signal(it.next().context("Missing signal")?)?)
+            }
+            "--stop-timeout" => {
+                let limit = policy::stop_timeout(it.next().context("Missing stop timeout")?)?;
+                stop_timeout = json!(limit.as_millis() as u64);
+            }
             "-v" | "--volume" => volumes.push(it.next().context("Expected volume")?.as_str()),
-            option if option.starts_with("--network=") => network = &option[10..],
+            option if option.starts_with("--network=") => networks.push(&option[10..]),
             "--cap-drop" => caps.drop(it.next().context("Missing capability")?)?,
             "--cap-add" => caps.add(it.next().context("Missing capability")?)?,
             "-u" | "--user" => user = Some(it.next().context("Missing user")?),
@@ -420,6 +475,16 @@ pub fn create_for(args: &[String], project: Option<(&str, &str, &Path)>) -> Resu
             _ => anyhow::bail!("Unsupported Core option {flag}"),
         }
     }
+    if networks == ["none"] {
+        networks.clear();
+    }
+    ensure!(
+        networks
+            .iter()
+            .enumerate()
+            .all(|(i, n)| *n != "none" && !networks[..i].contains(n)),
+        "Network none and repeated networks cannot be combined"
+    );
     let image = it.next().context("Expected imported image")?;
     let src = find(image)?;
     let id = random_id()?;
@@ -456,8 +521,10 @@ pub fn create_for(args: &[String], project: Option<(&str, &str, &Path)>) -> Resu
     if let Some(dir) = workdir {
         spec["process"]["cwd"] = json!(dir);
     }
+    let stage = Stage::new(BASE)?;
+    overlay::create(&stage.0, &src)?;
     if let Some(raw) = user {
-        let (id, home) = process::user(&src.join("rootfs"), raw)?;
+        let (id, home) = overlay::with(&stage.0, || process::user(&stage.0.join("rootfs"), raw))?;
         spec["process"]["user"] = id;
         if let Some(home) = home {
             let vars = spec["process"]["env"]
@@ -476,6 +543,13 @@ pub fn create_for(args: &[String], project: Option<(&str, &str, &Path)>) -> Resu
         args.extend(it.map(|a| json!(a)));
         spec["process"]["args"] = json!(args);
     }
+    if init {
+        let args = spec["process"]["args"]
+            .as_array_mut()
+            .context("Missing command")?;
+        args.insert(0, json!(init::TARGET));
+        spec["mounts"].as_array_mut().context("Missing mounts")?.push(json!({"source":init::binary()?,"destination":init::TARGET,"type":"bind","options":["bind","ro","nodev","nosuid"]}));
+    }
     for pair in env {
         let prefix = pair.split_once('=').unwrap().0.to_owned() + "=";
         let vars = spec["process"]["env"]
@@ -493,11 +567,17 @@ pub fn create_for(args: &[String], project: Option<(&str, &str, &Path)>) -> Resu
     }
     spec["hostname"] = json!(&id[..12]);
     spec["linux"]["cgroupsPath"] = json!(format!("/hatch-core/{id}"));
-    let stage = Stage::new(BASE)?;
-    overlay::create(&stage.0, &src)?;
-    let mounts = resources::attach(&id, &stage.0, &mut spec, network, &volumes, &tmpfs)?;
+    let mounts = resources::attach(&id, &stage.0, &mut spec, &networks, &volumes, &tmpfs)?;
+    let mut extra = Value::Null;
     let addr = if stage.0.join("bridge").exists() {
-        read(&stage.0.join("bridge"))?["address"].clone()
+        let bridge = read(&stage.0.join("bridge"))?;
+        if let Some(list) = bridge["extra"].as_array().filter(|l| !l.is_empty()) {
+            extra = list
+                .iter()
+                .map(|l| json!({"Name":l["Name"],"IPAddress":l["address"]}))
+                .collect();
+        }
+        bridge["address"].clone()
     } else {
         ensure!(
             publish.is_empty(),
@@ -513,7 +593,7 @@ pub fn create_for(args: &[String], project: Option<(&str, &str, &Path)>) -> Resu
     write(&stage.0.join("config.json"), &spec)?;
     write(
         &stage.0.join("meta"),
-        &json!({"id":id,"name":name,"RestartPolicy":restart,"StopSignal":config["StopSignal"],"Healthcheck":health,"LogMax":log_max,"image":image,"Labels":labels,"Project":project,"Service":service,"Folder":folder,"NetworkMode":network,"IPAddress":addr,"Publish":publish,"Mounts":mounts,"created":logger::timestamp()?}),
+        &json!({"id":id,"name":name,"RestartPolicy":restart,"StopSignal":if stop_signal.is_null(){config["StopSignal"].clone()}else{stop_signal},"StopTimeout":stop_timeout,"StdinOpen":stdin,"Healthcheck":health,"LogMax":log_max,"image":image,"Labels":labels,"Project":project,"Service":service,"Folder":folder,"NetworkMode":networks.first().unwrap_or(&"none"),"Networks":extra,"Aliases":aliases,"IPAddress":addr,"Publish":publish,"Mounts":mounts,"created":logger::timestamp()?}),
     )?;
     stage.commit(BASE, &id)?;
     Ok(id)

@@ -136,6 +136,9 @@ pub fn build(image: &str, recipe: &Recipe) -> Result<()> {
         .map(|(k, v)| format!("build-arg:{k}={v}"))
         .chain(recipe.target.iter().map(|t| format!("target={t}")))
         .flat_map(|o| ["--opt".to_owned(), o]);
+    if registry::dir().join("config.json").is_file() {
+        client.env("DOCKER_CONFIG", registry::dir());
+    }
     client.current_dir(context).args([
         "--addr",
         &address,
