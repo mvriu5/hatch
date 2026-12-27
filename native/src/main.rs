@@ -4,11 +4,13 @@ use std::{os::unix::process::CommandExt, path::Path, process::Command};
 use tokio::net::UnixStream;
 #[path = "../../src/identity.rs"]
 mod identity;
+#[cfg(feature = "docker-compat")]
 use identity::id;
 mod core;
 mod dev;
 mod endpoints;
 mod gateway;
+#[cfg(feature = "docker-compat")]
 #[path = "../../src/inventory.rs"]
 mod inventory;
 mod isolated;
@@ -21,9 +23,7 @@ mod watch;
 #[path = "../../src/wire.rs"]
 mod wire;
 
-const BUILDKIT: &str = "unix:///run/hatch-buildkit/buildkitd.sock";
-const BINPATH: &str =
-    "/opt/hatch/buildkit/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+const BINPATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 fn check(c: &mut Command) -> Result<()> {
     let s = c.status()?;
     ensure!(s.success(), "Command failed: {s}");
@@ -63,7 +63,7 @@ async fn cli() -> Result<()> {
         "follow" => service::follow().await,
         "dev" => dev::run(&args[1..]).await,
         "watch" => watch::run(&args[1..]).await,
-        "daemon" => service::daemon().await,
+        "daemon" => service::daemon(restricted).await,
         "session" | "core-session" => service::session(restricted || op == "core-session").await,
         "query" => service::query(&args[1..]).await,
         "builder" | "fork" | "sleep" | "wake" | "rebuild" => projects::run(&args),
@@ -73,7 +73,7 @@ async fn cli() -> Result<()> {
         }
         "help" | "--help" => {
             println!(
-                "Hatch Core | pull | load | build | images | create | run | ps | start | stop | exec | logs | inspect | stats | rm | compose | volume | network | backup | restore | clone | migrate | follow | dev | watch | doctor | gateway | domains | insights"
+                "Hatch Core | pull | load | build | images | create | run | ps | start | stop | exec | logs | inspect | stats | rm | compose | volume | network | backup | restore | clone | api | system | auth | push | follow | dev | watch | doctor | gateway | domains | insights"
             );
             Ok(())
         }

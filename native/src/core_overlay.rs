@@ -152,7 +152,9 @@ pub fn fix_root(root: &Path) -> Result<()> {
     fs::set_permissions(root, fs::Permissions::from_mode(root_mode(mode)))?;
     Ok(())
 }
-pub fn create(stage: &Path, image: &Path) -> Result<()> {
+/// Prepare the private upper and work directories. When the caller mounts
+/// immediately via with(), it can skip the container mount probe.
+pub fn prepare(stage: &Path, image: &Path) -> Result<()> {
     let source = parts(image)?.remove(0);
     let meta = fs::metadata(&source)?;
     for name in ["rootfs", "upper", "work"] {
@@ -166,6 +168,10 @@ pub fn create(stage: &Path, image: &Path) -> Result<()> {
         .and_then(|n| n.to_str())
         .context("Invalid image")?;
     fs::write(stage.join("lower"), id)?;
+    Ok(())
+}
+pub fn create(stage: &Path, image: &Path) -> Result<()> {
+    prepare(stage, image)?;
     match with(stage, || Ok(())) {
         Ok(()) => return Ok(()),
         Err(e) if layers::of(image)?.is_some() => return Err(e),
@@ -179,7 +185,7 @@ pub fn create(stage: &Path, image: &Path) -> Result<()> {
     check(
         Command::new("/usr/bin/cp")
             .args(["-a", "--reflink=auto"])
-            .arg(source)
+            .arg(parts(image)?.remove(0))
             .arg(stage.join("rootfs")),
     )?;
     fix_root(&stage.join("rootfs"))

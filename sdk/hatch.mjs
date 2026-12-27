@@ -1,4 +1,5 @@
 import {createConnection} from 'node:net'
+export {coreApi, coreSocketPath} from './api.mjs'
 
 /** Local read-only client. All responses are live from Hatch or its short-lived inventory cache. */
 export function query(command, {timeout = 3000} = {}) {
@@ -6,7 +7,8 @@ export function query(command, {timeout = 3000} = {}) {
       !/^insights \d{2,7}( [A-Za-z0-9][\w.-]{0,79})?$/.test(command)) {
     throw new TypeError('Unknown read request')
   }
-  return exchange(command, timeout)
+  const op = command === 'inventory' ? 'native' : command === 'running' ? 'core-running' : command
+  return exchange(op, timeout)
 }
 
 /** Start once. A transport error can follow a successful start. Inspect before retrying. */
@@ -24,8 +26,11 @@ export async function startNative(key, {timeout = 40000} = {}) {
 
 function exchange(command, timeout) {
   return new Promise((resolve, reject) => {
-    const pipe = process.env.HATCH_PIPE || 'wsl-inventory-v1'
-    if (!/^[a-zA-Z0-9-]{1,64}$/.test(pipe)) throw new TypeError('Invalid Hatch pipe name')
+    const distro = process.env.HATCH_DISTRO ?? 'Ubuntu'
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/.test(distro)) throw new TypeError('Invalid Hatch distribution')
+    const override = process.env.HATCH_PIPE
+    if (override && !/^[a-zA-Z0-9-]{1,64}$/.test(override)) throw new TypeError('Invalid Hatch pipe name')
+    const pipe = override || ('wsl-inventory-v1' + (distro.toLowerCase() === 'ubuntu' ? '' : '-' + distro))
     const endpoint = process.platform === 'win32' ? '\\\\.\\pipe\\' + pipe : '/run/hatch/api.sock'
     const socket = createConnection(endpoint)
     let header = Buffer.alloc(4)

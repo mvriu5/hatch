@@ -2,31 +2,28 @@
 //! containerd storage and only reads Hatch-owned copies.
 use super::*;
 
-fn output(cmd: &mut Command) -> Result<String> {
-    let out = cmd.output()?;
-    ensure!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(String::from_utf8(out.stdout)?)
-}
+use registry::distribution;
+use sha2::{Digest, Sha256};
 pub fn find(image: &str) -> Result<PathBuf> {
-    // The short and the qualified Docker Hub name mean the same image.
-    let full = qualified(image);
+    lookup(image)?.with_context(|| format!("Image {image} missing. Run hatch core pull IMAGE"))
+}
+fn lookup(image: &str) -> Result<Option<PathBuf>> {
+    // Short names and their configured registry references name the same image.
+    let config = registry::Config::load()?;
+    let full = config.resolve(image);
     let mut same = None;
     for (dir, data) in entries(IMAGES, "image")? {
         let name = data["ref"].clone();
         if name == image {
-            return Ok(dir);
+            return Ok(Some(dir));
         }
-        if name.as_str().is_some_and(|n| qualified(n) == full) {
+        if name.as_str().is_some_and(|n| config.resolve(n) == full) {
             same = Some(dir);
         }
     }
-    same.with_context(|| format!("Image {image} missing. Run hatch core pull IMAGE"))
+    Ok(same)
 }
-fn digest(d: &Value) -> Result<&str> {
+pub(super) fn digest(d: &Value) -> Result<&str> {
     d["digest"]
         .as_str()
         .and_then(|s| s.strip_prefix("sha256:"))
@@ -34,20 +31,143 @@ fn digest(d: &Value) -> Result<&str> {
         .context("Expected SHA-256 descriptor")
 }
 fn blob(dir: &Path, d: &Value) -> Result<Value> {
-    let hash = digest(d)?;
-    let file = dir.join("blobs/sha256").join(hash);
+    metadata_blob(&dir.join("blobs/sha256"), digest(d)?)
+}
+fn metadata_blob(dir: &Path, hash: &str) -> Result<Value> {
+    ensure!(identity::full_id(hash), "Invalid blob ID");
+    let file = dir.join(hash);
+    let meta = fs::symlink_metadata(&file)?;
     ensure!(
-        fs::metadata(&file)?.len() <= 16 * 1024 * 1024,
-        "Oversized metadata"
+        meta.is_file() && meta.len() <= 16 * 1024 * 1024,
+        "Invalid or oversized metadata"
     );
-    let sum = output(Command::new("/usr/bin/sha256sum").arg(&file))?;
+    let bytes = fs::read(file)?;
     ensure!(
-        sum.split_whitespace().next() == Some(hash),
+        format!("{:x}", Sha256::digest(&bytes)) == hash,
         "Blob digest mismatch"
     );
-    read(&file)
+    Ok(serde_json::from_slice(&bytes)?)
 }
-fn select<'a>(index: &'a Value, tag: Option<&str>) -> Result<&'a Value> {
+/// The caller holds the catalog lock. Pin the base in the private build layout
+/// before releasing the cache lease, so concurrent pruning cannot break export.
+pub(super) fn base_blobs(image: &Path, dest: &Path) -> Result<(Vec<Value>, Vec<Value>)> {
+    let (_lease, cache) = cache::try_layers()?;
+    pin_base(image, &cache, dest)
+}
+
+fn pin_base(image: &Path, cache: &Path, dest: &Path) -> Result<(Vec<Value>, Vec<Value>)> {
+    let names = layers::of(image)?.context("Flat base image")?;
+    let info = read(&image.join("image"))?;
+    let migrated = image.join("migrated-oci");
+    let original = &info["info"][0]["Id"];
+    let local = if migrated.try_exists()? {
+        let data = read(&migrated)?;
+        ensure!(
+            data["source"] == *original && original.is_string(),
+            "Legacy image changed"
+        );
+        Some(data)
+    } else {
+        None
+    };
+    let hash = local.as_ref().unwrap_or(&info)["manifest"]
+        .as_str()
+        .context("Missing base manifest")?;
+    let manifest = metadata_blob(cache, hash)?;
+    let config = &manifest["config"];
+    let expected = local.as_ref().map_or(original, |v| &v["config"]);
+    ensure!(config["digest"] == *expected, "Base image changed");
+    let conf = metadata_blob(cache, digest(config)?)?;
+    if local.is_some() {
+        ensure!(
+            conf["config"] == info["info"][0]["Config"],
+            "Legacy config changed"
+        );
+    }
+    let diffs = conf["rootfs"]["diff_ids"]
+        .as_array()
+        .context("Missing layer IDs")?;
+    layers::check_base(&names, diffs)?;
+    let parts = manifest["layers"]
+        .as_array()
+        .context("Missing base layers")?;
+    ensure!(parts.len() == names.len(), "Base layer count mismatch");
+    let parent = dest
+        .parent()
+        .and_then(Path::to_str)
+        .context("Invalid blob path")?;
+    let stage = Stage::new(parent)?;
+    for part in parts {
+        let id = digest(part)?;
+        let path = stage.0.join(id);
+        // Repeated layer descriptors are legal. Pin each distinct blob once.
+        if !path.try_exists()? {
+            fs::hard_link(cache.join(id), &path)?;
+            ensure!(fs::symlink_metadata(&path)?.is_file(), "Invalid base layer");
+            distribution::verified(
+                &path,
+                id,
+                part["size"].as_u64().context("Missing layer size")?,
+            )?;
+        } else {
+            ensure!(
+                part["size"] == fs::metadata(path)?.len(),
+                "Layer size mismatch"
+            );
+        }
+    }
+    fs::rename(&stage.0, dest)?;
+    Ok((parts.clone(), diffs.clone()))
+}
+
+/// Local layouts are mutable, including those on Windows filesystems. Keep an
+/// independent verified copy in the same bounded cache used by registry pulls.
+fn retain_layout(source: &Path, desc: &Value, manifest: &Value) -> Result<()> {
+    let (lock, cache) = cache::layers()?;
+    let used = copy_layout(source, desc, manifest, &cache)?;
+    cache::used(lock, &used)
+}
+fn copy_layout(source: &Path, desc: &Value, manifest: &Value, cache: &Path) -> Result<Vec<String>> {
+    let dir = cache.join("sha256");
+    mkdir(&dir)?;
+    let stage = Stage::new(cache.to_str().context("Invalid cache path")?)?;
+    let mut used = std::collections::BTreeSet::new();
+    for part in manifest["layers"]
+        .as_array()
+        .context("Missing layers")?
+        .iter()
+        .chain([&manifest["config"], desc])
+    {
+        let id = digest(part)?;
+        if !used.insert(id.to_owned()) {
+            continue;
+        }
+        let size = part["size"].as_u64().context("Missing descriptor size")?;
+        let dest = dir.join(id);
+        if distribution::verified(&dest, id, size).is_err() {
+            let path = stage.0.join(id);
+            let input = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(source.join("blobs/sha256").join(id))?;
+            let meta = input.metadata()?;
+            ensure!(meta.is_file() && meta.len() == size, "Invalid source blob");
+            let mut output = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)?;
+            std::io::copy(&mut input.take(size), &mut output)?;
+            distribution::verified(&path, id, size)?;
+        }
+    }
+    for entry in fs::read_dir(&stage.0)? {
+        let entry = entry?;
+        fs::rename(entry.path(), dir.join(entry.file_name()))?;
+    }
+    Ok(used.into_iter().collect())
+}
+pub(super) fn select<'a>(index: &'a Value, tag: Option<&str>) -> Result<&'a Value> {
     let mut items = index["manifests"]
         .as_array()
         .context("Missing OCI manifests")?
@@ -65,19 +185,65 @@ fn select<'a>(index: &'a Value, tag: Option<&str>) -> Result<&'a Value> {
     ensure!(items.next().is_none(), "Ambiguous OCI selection");
     Ok(d)
 }
-/// Skopeo resolves the registry protocol. Import only the resulting local
-/// layout, without a Docker credential helper or a containerd namespace.
-pub(crate) fn qualified(image: &str) -> String {
-    match image.split_once('/') {
-        None => format!("docker.io/library/{image}"),
-        Some((host, _)) if host.contains('.') || host.contains(':') || host == "localhost" => {
-            image.to_owned()
-        }
-        _ => format!("docker.io/{image}"),
-    }
+/// Push only to an explicit registry and repository. Mirrors are read-only.
+pub fn push(name: &str) -> Result<()> {
+    let (host, repo) = name
+        .split_once('/')
+        .context("Use REGISTRY/REPOSITORY:TAG")?;
+    ensure!(
+        (host.contains('.') || host.contains(':') || host == "localhost")
+            && repo.contains(':')
+            && !repo.contains('@'),
+        "Use REGISTRY/REPOSITORY:TAG"
+    );
+    let info = read(&find(name)?.join("image"))?;
+    let hash = info["manifest"]
+        .as_str()
+        .context("Only images with cached manifests can be pushed")?;
+    let (_lock, layers) = cache::layers()?;
+    distribution::blocking(|| distribution::upload(host, repo, hash, &layers))?;
+    println!("{name}@sha256:{hash}");
+    Ok(())
+}
+fn wincred(name: &str, credentials: &Value) -> Result<String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let (host, _) = name.split_once('/').context("Use REGISTRY/REPOSITORY")?;
+    ensure!(
+        (host.contains('.') || host.contains(':') || host == "localhost")
+            && credentials["registry"].as_str() == Some(host),
+        "Registry does not match supplied credentials"
+    );
+    let user = credentials["username"]
+        .as_str()
+        .context("Missing username")?;
+    let password = credentials["password"]
+        .as_str()
+        .context("Missing password")?;
+    ensure!(
+        !user.is_empty() && !user.contains(':') && !password.is_empty(),
+        "Invalid credentials"
+    );
+    Ok(STANDARD.encode(format!("{user}:{password}")))
+}
+pub fn pull_wincred(local_name: &str) -> Result<()> {
+    let mut data = vec![];
+    std::io::stdin().take(65537).read_to_end(&mut data)?;
+    ensure!(data.len() <= 65536, "Oversized credentials");
+    let info: Value =
+        serde_json::from_slice(&data).map_err(|_| anyhow::anyhow!("Invalid credentials"))?;
+    pull_with(local_name, local_name, Some(&wincred(local_name, &info)?))
 }
 pub fn pull(local_name: &str) -> Result<()> {
-    let image = qualified(local_name);
+    pull_as(local_name, local_name)
+}
+/// Resolve and authenticate only against the requested remote. A builder
+/// can import under a fresh local tag and retag it after every check passes.
+pub fn pull_as(remote_name: &str, local_tag: &str) -> Result<()> {
+    pull_with(remote_name, local_tag, None)
+}
+fn pull_with(remote_name: &str, local_name: &str, supplied: Option<&str>) -> Result<()> {
+    let config = registry::Config::load()?;
+    let image = config.resolve(remote_name);
     let (host, repo) = image
         .split_once('/')
         .context("Use a fully qualified registry/repository:tag")?;
@@ -97,19 +263,33 @@ pub fn pull(local_name: &str) -> Result<()> {
     let layout = tmp.0.join("layout");
     let path = layout.to_str().context("Invalid layout")?;
     let (lock, layers) = cache::layers()?;
-    let mut cmd = registry::skopeo()?;
-    cmd.args(["--override-os", "linux", "--override-arch", "amd64", "copy"]);
-    match registry::credentials(host)? {
-        Some(file) => cmd.arg("--src-authfile").arg(file),
-        None => cmd.arg("--src-no-creds"),
-    };
-    check(cmd.args([
-        "--src-tls-verify=true",
-        "--dest-shared-blob-dir",
-        layers.to_str().context("Invalid cache path")?,
-        &format!("docker://{image}"),
-        &format!("oci:{path}:core"),
-    ]))?;
+    if supplied.is_some() {
+        distribution::blocking(|| distribution::download(host, repo, &layout, &layers, supplied))?;
+    } else if std::env::var("HATCH_REGISTRY_BACKEND").as_deref() == Ok("skopeo") {
+        let mut cmd = registry::skopeo()?;
+        cmd.args(["--override-os", "linux", "--override-arch", "amd64", "copy"]);
+        match registry::credentials(host)? {
+            Some(file) => cmd.arg("--src-authfile").arg(file),
+            None => cmd.arg("--src-no-creds"),
+        };
+        check(cmd.args([
+            "--src-tls-verify=true",
+            "--dest-shared-blob-dir",
+            layers.to_str().context("Invalid cache path")?,
+            &format!("docker://{image}"),
+            &format!("oci:{path}:core"),
+        ]))?;
+    } else {
+        distribution::blocking(|| {
+            for mirror in config.mirrors.get(host).into_iter().flatten() {
+                match distribution::download(mirror, repo, &layout, &layers, None) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => eprintln!("Mirror {mirror} unavailable: {e}"),
+                }
+            }
+            distribution::download(host, repo, &layout, &layers, None)
+        })?;
+    }
     // The layout only holds an index. Its blobs live in the shared cache.
     let blobs = layout.join("blobs");
     if blobs.is_dir() {
@@ -145,13 +325,13 @@ pub fn untag(image: &str) -> Result<()> {
 pub fn retag(from: &str, to: &str) -> Result<()> {
     let _guard = catalog()?;
     let path = find(from)?;
-    if let Ok(old) = find(to) {
-        if old == path {
-            return Ok(());
-        }
-        release(&old)?;
+    let old = lookup(to)?;
+    if old.as_ref() == Some(&path) {
+        return Ok(());
     }
-    let mut data = read(&path.join("image"))?;
+    let file = path.join("image");
+    let source = read(&file)?;
+    let mut data = source.clone();
     data["ref"] = json!(to);
     if let Some(digest) = data["info"][0]["RepoDigests"][0]
         .as_str()
@@ -160,7 +340,22 @@ pub fn retag(from: &str, to: &str) -> Result<()> {
     {
         data["info"][0]["RepoDigests"] = json!([digest]);
     }
-    write(&path.join("image"), &data)
+    // Publish with an atomic rename before retiring the previous tag. A failed
+    // metadata write cannot take down the old image. Container creation takes
+    // this same catalog lock, so only fully resolved versions are selectable.
+    write(&file, &data)?;
+    if let Some(old) = old
+        && let Err(err) = release(&old)
+    {
+        if old.try_exists()? {
+            write(&file, &source).context("Could not roll back tag replacement")?;
+            return Err(err);
+        }
+        // The old directory was retired. Collection can retry on the next
+        // removal without undoing an already committed tag change.
+        eprintln!("Layer cleanup deferred: {err:#}");
+    }
+    Ok(())
 }
 fn release(path: &Path) -> Result<()> {
     let id = path
@@ -203,39 +398,102 @@ fn configured(root: &Path, cfg: &Value) -> Result<Value> {
     ensure!(cwd.starts_with('/'), "Invalid working directory");
     Ok(json!({"args":args,"env":env,"user":user,"cwd":cwd}))
 }
-/// Unpack a whole image into one directory and return its process.
-fn flatten(temp: &Path, source: &Path, mut desc: Value) -> Result<Value> {
-    let tool = if Path::new("/usr/bin/umoci").is_file() {
-        "/usr/bin/umoci"
-    } else {
-        "/opt/hatch/umoci"
+// Refuse migrations where OCI extraction would silently drop entries or
+// reinterpret their names. In particular an ordinary .wh.* file on disk
+// must never turn into a whiteout. Symlinks are always archived as links.
+fn check_flat(root: &Path) -> Result<()> {
+    use std::{
+        ffi::CString,
+        os::unix::{ffi::OsStrExt, fs::MetadataExt},
     };
-    ensure!(
-        Path::new(tool).is_file(),
-        "Install umoci or run scripts/install-core.sh"
-    );
-    let selected = temp.join("selected");
-    fs::create_dir(&selected)?;
-    std::os::unix::fs::symlink(source.join("blobs"), selected.join("blobs"))?;
-    desc["annotations"] = json!({"org.opencontainers.image.ref.name":"core"});
-    write(
-        &selected.join("oci-layout"),
-        &json!({"imageLayoutVersion":"1.0.0"}),
-    )?;
-    write(
-        &selected.join("index.json"),
-        &json!({"schemaVersion":2,"manifests":[desc]}),
-    )?;
-    check(Command::new(tool).current_dir(temp).args([
-        "unpack",
-        "--image",
-        "selected:core",
-        "bundle",
-    ]))?;
-    overlay::fix_root(&temp.join("bundle/rootfs"))?;
-    Ok(read(&temp.join("bundle/config.json"))?["process"].clone())
+    let mut pending = vec![root.to_owned()];
+    let mut attrs = [0u8; 4096];
+    let meta = fs::symlink_metadata(root)?;
+    ensure!(meta.is_dir(), "Invalid image root");
+    while let Some(path) = pending.pop() {
+        let m = fs::symlink_metadata(&path)?;
+        ensure!(
+            m.dev() == meta.dev() && (m.is_dir() || m.is_file() || m.is_symlink()),
+            "Unsupported image entry"
+        );
+        let name = CString::new(path.as_os_str().as_bytes())?;
+        // SAFETY: name is terminated, attrs is writable for the passed length.
+        let n = unsafe { libc::llistxattr(name.as_ptr(), attrs.as_mut_ptr().cast(), attrs.len()) };
+        if n < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        for key in attrs[..n as usize]
+            .split(|b| *b == 0)
+            .filter(|k| !k.is_empty())
+        {
+            ensure!(
+                key == b"security.capability"
+                    || (key.starts_with(b"user.") && !key.starts_with(b"user.overlay.")),
+                "Unsupported image attribute"
+            );
+        }
+        if m.is_dir() {
+            for entry in fs::read_dir(path)? {
+                let entry = entry?;
+                ensure!(
+                    !entry.file_name().as_bytes().starts_with(b".wh."),
+                    "Reserved OCI whiteout name"
+                );
+                pending.push(entry.path());
+            }
+        }
+    }
+    Ok(())
 }
+
+/// Build an unpublished replacement. The caller keeps layers::hold alive
+/// through publication and rechecks the original under the catalog lock.
+pub(super) fn convert_flat(source: &Path, staged: &Path) -> Result<()> {
+    ensure!(layers::of(source)?.is_none(), "Already layered");
+    let root = source.join("rootfs");
+    check_flat(&root)?;
+    let info = read(&source.join("image"))?;
+    let original = &info["info"][0];
+    ensure!(original["Id"].is_string(), "Missing legacy image ID");
+    let tmp = Stage::new(ROOT)?;
+    let layout = tmp.0.join("layout");
+    builder::native::export_flat(&root, &layout, &original["Config"])?;
+    let index = read(&layout.join("index.json"))?;
+    let desc = &index["manifests"][0];
+    let manifest = blob(&layout, desc)?;
+    let conf = blob(&layout, &manifest["config"])?;
+    let names = layers::unpack(&layout, &manifest, &conf)?;
+    overlay::view(&names, &tmp.0, |_| Ok(()))?;
+    let (lease, blobs) = cache::try_layers()?;
+    let cache = blobs.parent().context("Missing cache path")?;
+    let used = copy_layout(&layout, desc, &manifest, cache)?;
+    cache::used(lease, &used)?;
+    for file in ["image", "spec"] {
+        let src = source.join(file);
+        let dst = staged.join(file);
+        let meta = fs::symlink_metadata(&src)?;
+        ensure!(meta.is_file(), "Invalid image metadata");
+        fs::copy(src, &dst)?;
+        File::open(dst)?.set_modified(meta.modified()?)?;
+    }
+    // A synthesized layer has a new DiffID. Never claim its config digest
+    // is the original one, or change the external ID, tags or RepoDigests.
+    write(
+        &staged.join("migrated-oci"),
+        &json!({
+            "source": original["Id"], "config": manifest["config"]["digest"], "manifest":digest(desc)?
+        }),
+    )?;
+    write(&staged.join("layers"), &json!(names))
+}
+
 pub fn import(image: &str, layout: Option<(&str, &str)>) -> Result<()> {
+    import_layout(image, layout, false)
+}
+pub fn import_local(image: &str, path: &str, tag: &str) -> Result<()> {
+    import_layout(image, Some((path, tag)), true)
+}
+fn import_layout(image: &str, layout: Option<(&str, &str)>, retain: bool) -> Result<()> {
     ensure!(isolated::crun_available(), "Unsupported host for Core");
     ensure!(
         !image.is_empty() && !image.starts_with('-') && !image.contains(char::is_whitespace),
@@ -273,7 +531,9 @@ pub fn import(image: &str, layout: Option<(&str, &str)>) -> Result<()> {
         Err(e) if e.is::<layers::Mismatch>() => return Err(e),
         Err(e) => {
             eprintln!("Cannot share layers of {image}: {e:#}");
-            (None, flatten(&temp.0, &source, desc)?)
+            let flat = temp.0.join("rootfs");
+            layers::flatten(&flat, &source, &manifest, &conf)?;
+            (None, configured(&flat, cfg)?)
         }
     };
     let mut spec: Value = serde_json::from_str(include_str!("core_spec.json"))?;
@@ -286,12 +546,19 @@ pub fn import(image: &str, layout: Option<(&str, &str)>) -> Result<()> {
     if let Some(names) = names {
         write(&stage.0.join("layers"), &json!(names))?;
     } else {
-        fs::rename(temp.0.join("bundle/rootfs"), stage.0.join("rootfs"))?;
+        fs::rename(temp.0.join("rootfs"), stage.0.join("rootfs"))?;
     }
     write(&stage.0.join("spec"), &spec)?;
-    write(&stage.0.join("image"), &json!({"ref":image,"info":info}))?;
+    write(
+        &stage.0.join("image"),
+        &json!({"ref":image,"info":info,"manifest":digest(&desc)?}),
+    )?;
     stage.commit(IMAGES, &random_id()?)?;
     drop(hold);
+    drop(_lock);
+    if retain && let Err(e) = retain_layout(&source, &desc, &manifest) {
+        eprintln!("Image imported without reusable OCI cache: {e:#}");
+    }
     println!("{image}");
     Ok(())
 }
@@ -326,6 +593,13 @@ pub fn create(args: &[String]) -> Result<()> {
     Ok(())
 }
 pub fn create_for(args: &[String], project: Option<(&str, &str, &Path)>) -> Result<String> {
+    create_detailed(args, project, &Value::Null)
+}
+pub fn create_detailed(
+    args: &[String],
+    project: Option<(&str, &str, &Path)>,
+    docker: &Value,
+) -> Result<String> {
     let _lock = catalog()?;
     let mut it = args.iter().peekable();
     let mut name = None;
@@ -333,7 +607,7 @@ pub fn create_for(args: &[String], project: Option<(&str, &str, &Path)>) -> Resu
     let mut quota = None;
     let mut labels = json!({});
     let mut env = vec![];
-    let mut publish = vec![];
+    let mut publish: Vec<resources::bridge::Port> = vec![];
     let mut networks: Vec<&str> = vec![];
     let mut aliases = json!({});
     let mut init = false;
@@ -380,7 +654,7 @@ pub fn create_for(args: &[String], project: Option<(&str, &str, &Path)>) -> Resu
             "-p" | "--publish" => {
                 let p = resources::bridge::port(it.next().context("Expected HOST:CONTAINER")?)?;
                 ensure!(
-                    publish.len() < 32 && !publish.iter().any(|v: &(u16, u16)| v.0 == p.0),
+                    publish.len() < 32 && !publish.iter().any(|v| v.key() == p.key()),
                     "Duplicate port or too many port mappings"
                 );
                 publish.push(p)
@@ -398,7 +672,8 @@ pub fn create_for(args: &[String], project: Option<(&str, &str, &Path)>) -> Resu
                     .split_once('=')
                     .context("Use KEY=value")?;
                 ensure!(
-                    !key.is_empty() && !key.starts_with("com.docker.compose."),
+                    !key.is_empty()
+                        && (!docker.is_null() || !key.starts_with("com.docker.compose.")),
                     "Empty or reserved label"
                 );
                 labels[key] = json!(value);
@@ -499,24 +774,68 @@ pub fn create_for(args: &[String], project: Option<(&str, &str, &Path)>) -> Resu
     validate(&spec)?;
     let metadata = read(&src.join("image"))?;
     let config = &metadata["info"][0]["Config"];
+    if let Some(values) = config["Labels"].as_object() {
+        for (key, val) in values {
+            if labels[key].is_null() {
+                labels[key] = val.clone()
+            }
+        }
+    }
     if writable {
         spec["root"]["readonly"] = json!(false);
     }
     if health.is_null() {
         health = config["Healthcheck"].clone();
     }
-    policy::validate(restart, &health)?;
-    if let Some(paths) = config["Volumes"].as_object() {
-        for path in paths.keys() {
-            ensure!(
-                volumes
-                    .iter()
-                    .any(|v| resources::split(v).is_ok_and(|m| m.1 == path))
-                    || tmpfs.iter().any(|t| t.split(':').next() == Some(path)),
-                "Supply a named volume for {path}"
-            );
+    if let Some(options) = docker["Healthcheck"].as_object() {
+        for (key, val) in options {
+            if !val.is_null()
+                && val != 0
+                && !(key == "Test" && val.as_array().is_some_and(Vec::is_empty))
+            {
+                health[key] = val.clone();
+            }
         }
     }
+    let auto = docker["HostConfig"]["AutoRemove"] == true;
+    ensure!(
+        !auto || restart == "no",
+        "AutoRemove cannot use a restart policy"
+    );
+    policy::validate(restart, &health)?;
+    let mut anonymous = vec![];
+    let mut mappings = vec![];
+    let mut destinations = std::collections::BTreeSet::new();
+    for paths in [&config["Volumes"], &docker["Volumes"]]
+        .into_iter()
+        .filter_map(Value::as_object)
+    {
+        destinations.extend(paths.keys());
+    }
+    for path in destinations {
+        if volumes
+            .iter()
+            .any(|v| resources::split(v).is_ok_and(|m| m.1 == path))
+            || tmpfs.iter().any(|t| t.split(':').next() == Some(path))
+        {
+            continue;
+        }
+        ensure!(!docker.is_null(), "Supply a named volume for {path}");
+        ensure!(
+            path.starts_with('/') && !path.contains(':') && anonymous.len() < 64,
+            "Invalid anonymous volume"
+        );
+        let name = format!("anon-{}", random_id()?);
+        let base = Path::new(ROOT).join("volumes");
+        mkdir(&base)?;
+        let volume = base.join(&name);
+        fs::DirBuilder::new().mode(0o700).create(&volume)?;
+        anonymous.push(Stage(volume.clone()));
+        fs::create_dir(volume.join("data"))?;
+        fs::write(volume.join("anonymous-owner"), &id)?;
+        mappings.push(format!("{name}:{path}"));
+    }
+    volumes.extend(mappings.iter().map(String::as_str));
     caps.apply(&mut spec)?;
     if let Some(dir) = workdir {
         spec["process"]["cwd"] = json!(dir);
@@ -565,16 +884,68 @@ pub fn create_for(args: &[String], project: Option<(&str, &str, &Path)>) -> Resu
         spec["linux"]["resources"]["cpu"]["period"] = json!(100000);
         spec["linux"]["resources"]["cpu"]["quota"] = json!(limit);
     }
-    spec["hostname"] = json!(&id[..12]);
+    spec["hostname"] = json!(
+        docker["Hostname"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&id[..12])
+    );
+    if let Some(n) = docker["HostConfig"]["PidsLimit"]
+        .as_i64()
+        .filter(|n| *n > 0)
+    {
+        spec["linux"]["resources"]["pids"] = json!({"limit":n})
+    }
+    if !docker.is_null() {
+        fs::write(
+            stage.0.join("api-logs"),
+            if docker["StdinOnce"] == true {
+                "once"
+            } else {
+                "open"
+            },
+        )?;
+        if auto {
+            fs::write(stage.0.join("auto-remove"), "1")?;
+        }
+        let mut exposed = config["ExposedPorts"].clone();
+        if let Some(items) = docker["ExposedPorts"].as_object() {
+            for key in items.keys() {
+                exposed[key] = json!({})
+            }
+        }
+        write(
+            &stage.0.join("api-config"),
+            &json!({"Image":metadata["info"][0]["Id"],"Cmd":docker["Cmd"],"Entrypoint":docker["Entrypoint"],"ExposedPorts":exposed,"StdinOnce":docker["StdinOnce"]==true,"AutoRemove":auto,"User":user.map(String::as_str).or_else(||config["User"].as_str()).unwrap_or("")}),
+        )?;
+    }
     spec["linux"]["cgroupsPath"] = json!(format!("/hatch-core/{id}"));
+    if !docker.is_null() && networks.contains(&"core-api-default") {
+        let base = Path::new(ROOT).join("networks");
+        let net = base.join("core-api-default");
+        if !net.try_exists()? {
+            mkdir(&base)?;
+            let temp = Stage::new(base.to_str().unwrap())?;
+            fs::write(temp.0.join("id"), random_id()?)?;
+            fs::write(temp.0.join("bridge"), "1")?;
+            fs::write(temp.0.join("ipv6"), "1")?;
+            temp.commit(base.to_str().unwrap(), "core-api-default")?;
+        }
+        ensure!(
+            net.join("bridge").is_file() && !net.join("egress").exists(),
+            "Core API default network must be internal"
+        );
+    }
     let mounts = resources::attach(&id, &stage.0, &mut spec, &networks, &volumes, &tmpfs)?;
     let mut extra = Value::Null;
+    let mut addr6 = json!("");
     let addr = if stage.0.join("bridge").exists() {
         let bridge = read(&stage.0.join("bridge"))?;
+        addr6 = json!(bridge["address6"].as_str().unwrap_or(""));
         if let Some(list) = bridge["extra"].as_array().filter(|l| !l.is_empty()) {
             extra = list
                 .iter()
-                .map(|l| json!({"Name":l["Name"],"IPAddress":l["address"]}))
+                .map(|l| json!({"Name":l["Name"],"IPAddress":l["address"],"GlobalIPv6Address":l["address6"].as_str().unwrap_or("")}))
                 .collect();
         }
         bridge["address"].clone()
@@ -593,15 +964,121 @@ pub fn create_for(args: &[String], project: Option<(&str, &str, &Path)>) -> Resu
     write(&stage.0.join("config.json"), &spec)?;
     write(
         &stage.0.join("meta"),
-        &json!({"id":id,"name":name,"RestartPolicy":restart,"StopSignal":if stop_signal.is_null(){config["StopSignal"].clone()}else{stop_signal},"StopTimeout":stop_timeout,"StdinOpen":stdin,"Healthcheck":health,"LogMax":log_max,"image":image,"Labels":labels,"Project":project,"Service":service,"Folder":folder,"NetworkMode":networks.first().unwrap_or(&"none"),"Networks":extra,"Aliases":aliases,"IPAddress":addr,"Publish":publish,"Mounts":mounts,"created":logger::timestamp()?}),
+        &json!({"id":id,"name":name,"RestartPolicy":restart,"StopSignal":if stop_signal.is_null(){config["StopSignal"].clone()}else{stop_signal},"StopTimeout":stop_timeout,"StdinOpen":stdin,"Healthcheck":health,"LogMax":log_max,"image":image,"Labels":labels,"Project":project,"Service":service,"Folder":folder,"NetworkMode":networks.first().unwrap_or(&"none"),"Networks":extra,"Aliases":aliases,"IPAddress":addr,"GlobalIPv6Address":addr6,"Publish":publish.iter().map(|p|p.metadata()).collect::<Vec<_>>(),"Mounts":mounts,"created":logger::timestamp()?}),
     )?;
     stage.commit(BASE, &id)?;
+    // The catalog now owns these volumes. Before commit Stage cleans failures.
+    for mut volume in anonymous {
+        volume.0.clear();
+    }
     Ok(id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_base_is_independent_verified_and_pinned() -> Result<()> {
+        let temp = Stage::new("/tmp")?;
+        let source = temp.0.join("source");
+        let blobs = source.join("blobs/sha256");
+        let dest = temp.0.join("pinned");
+        let cache = temp.0.join("cache");
+        let image = temp.0.join("image");
+        mkdir(&image)?;
+        mkdir(&blobs)?;
+        mkdir(&dest)?;
+        let store = |data: &[u8]| -> Result<Value> {
+            let id = format!("{:x}", Sha256::digest(data));
+            fs::write(blobs.join(&id), data)?;
+            Ok(json!({"digest":format!("sha256:{id}"), "size":data.len()}))
+        };
+        let layer = store(b"base")?;
+        let id = digest(&layer)?;
+        let diffs = json!([layer["digest"]]);
+        let config = store(&serde_json::to_vec(&json!({"rootfs":{"diff_ids":diffs}}))?)?;
+        let manifest = json!({"config":config,"layers":[layer]});
+        let desc = store(&serde_json::to_vec(&manifest)?)?;
+        write(
+            &image.join("image"),
+            &json!({"manifest":digest(&desc)?,"info":[{"Id":config["digest"]}]}),
+        )?;
+        write(&image.join("layers"), &json!([&id[..32]]))?;
+        assert_eq!(copy_layout(&source, &desc, &manifest, &cache)?.len(), 3);
+        let sha = cache.join("sha256");
+        fs::write(blobs.join(id), b"edit")?;
+        assert_eq!(fs::read(sha.join(id))?, b"base");
+        fs::write(sha.join(id), b"oops")?;
+        assert!(pin_base(&image, &sha, &dest).is_err());
+        assert!(fs::read_dir(&dest)?.next().is_none());
+        fs::write(sha.join(id), b"base")?;
+        let (parts, ids) = pin_base(&image, &sha, &dest)?;
+        assert_eq!(parts, vec![layer.clone()]);
+        assert_eq!(json!(ids), diffs);
+        fs::remove_file(sha.join(id))?;
+        assert_eq!(fs::read(dest.join(id))?, b"base");
+        Ok(())
+    }
+    #[test]
+    fn flat_preflight_does_not_follow_symlinks_or_allow_whiteouts() -> Result<()> {
+        let temp = Stage::new("/tmp")?;
+        let root = temp.0.join("rootfs");
+        mkdir(&root)?;
+        let link = root.join("link");
+        std::os::unix::fs::symlink("/", &link)?;
+        check_flat(&root)?;
+        assert!(check_flat(&link).is_err());
+        let reserved = root.join(".wh.original");
+        fs::write(&reserved, b"")?;
+        assert!(check_flat(&root).is_err());
+        fs::remove_file(reserved)?;
+        let _socket = std::os::unix::net::UnixListener::bind(root.join("socket"))?;
+        assert!(check_flat(&root).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn synthetic_base_is_bound_to_legacy_config_and_id() -> Result<()> {
+        let temp = Stage::new("/tmp")?;
+        let root = temp.0.join("root");
+        let layout = temp.0.join("layout");
+        let image = temp.0.join("image");
+        let dest = temp.0.join("pinned");
+        mkdir(&root)?;
+        mkdir(&image)?;
+        fs::write(root.join("sample"), "test")?;
+        let cfg = json!({"Cmd":["cat", "/sample"]});
+        builder::native::export_flat(&root, &layout, &cfg)?;
+        let index = read(&layout.join("index.json"))?;
+        let desc = &index["manifests"][0];
+        let manifest = blob(&layout, desc)?;
+        let id = digest(&manifest["layers"][0])?;
+        let cache = layout.join("blobs/sha256");
+        write(&image.join("layers"), &json!([&id[..32]]))?;
+        write(
+            &image.join("migrated-oci"),
+            &json!({
+                "source": "legacy", "config": manifest["config"]["digest"], "manifest": digest(desc)?
+            }),
+        )?;
+        let info = image.join("image");
+        write(&info, &json!({"info":[{"Id":"wrong","Config":cfg}]}))?;
+        assert!(pin_base(&image, &cache, &dest).is_err());
+        write(&info, &json!({"info":[{"Id":"legacy","Config":{}}]}))?;
+        assert!(pin_base(&image, &cache, &dest).is_err());
+        write(&info, &json!({"info":[{"Id":"legacy","Config":cfg}]}))?;
+        assert_eq!(pin_base(&image, &cache, &dest)?.0.len(), 1);
+        assert!(dest.join(id).is_file());
+        Ok(())
+    }
+    #[test]
+    fn credential_scope() {
+        let data = json!({"registry":"r.test","username":"user","password":"secret"});
+        assert!(wincred("r.test/a/b", &data).is_ok());
+        for name in ["a/b", "r.test.evil/app", "r.test:5000/app", "ubuntu"] {
+            assert!(wincred(name, &data).is_err());
+        }
+    }
     #[test]
     fn choose_platform() {
         let mut index = json!({"manifests":[{"platform":{"os":"linux","architecture":"arm64"}},{"platform":{"os":"linux","architecture":"amd64"}}]});

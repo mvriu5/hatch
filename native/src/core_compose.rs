@@ -1,11 +1,14 @@
 //! Conservative Compose subset backed exclusively by Core.
 use super::*;
+#[path = "core_context.rs"]
+pub(crate) mod context;
 #[path = "core_project.rs"]
 mod project;
+#[path = "core_scale.rs"]
+mod scale;
 use project::{Env, Plan, key};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::Write,
     sync::{Condvar, Mutex},
 };
 
@@ -111,22 +114,8 @@ fn source(args: &[String]) -> Result<Options<'_>> {
     })
 }
 pub(super) fn sha(data: &[u8]) -> Result<String> {
-    let mut child = Command::new("/usr/bin/sha256sum")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    child
-        .stdin
-        .take()
-        .context("Missing input")?
-        .write_all(data)?;
-    let out = child.wait_with_output()?;
-    ensure!(out.status.success(), "Could not fingerprint project");
-    Ok(String::from_utf8(out.stdout)?
-        .split_whitespace()
-        .next()
-        .context("Missing digest")?
-        .to_owned())
+    use sha2::{Digest, Sha256};
+    Ok(format!("{:x}", Sha256::digest(data)))
 }
 fn container(id: &str) -> PathBuf {
     Path::new(BASE).join(id)
@@ -171,6 +160,7 @@ fn pull_missing(images: BTreeSet<&str>) -> Result<()> {
     Ok(())
 }
 struct Update<'a> {
+    groups: &'a BTreeSet<String>,
     names: &'a BTreeSet<String>,
     /// Services whose images are built again.
     rebuild: &'a BTreeSet<String>,
@@ -178,9 +168,36 @@ struct Update<'a> {
     /// The file is unchanged since a version that stored no fingerprints.
     legacy_same: bool,
 }
+fn build_parallelism() -> Result<usize> {
+    if let Ok(v) = std::env::var("HATCH_BUILD_JOBS") {
+        let slots: usize = v.parse().context("HATCH_BUILD_JOBS must be 1..16")?;
+        ensure!((1..=16).contains(&slots), "HATCH_BUILD_JOBS must be 1..16");
+        return Ok(slots);
+    }
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    let memory = fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|data| {
+            data.lines().find_map(|line| {
+                line.strip_prefix("MemAvailable:")?
+                    .split_whitespace()
+                    .next()?
+                    .parse::<usize>()
+                    .ok()
+            })
+        })
+        .map_or(1, |kib| kib / (1024 * 1024));
+    Ok(cpus.min(memory).clamp(1, 4))
+}
 fn images(plan: &Plan, update: &Update, manifest: &Path, record: &mut Value) -> Result<()> {
     let mut pulls = BTreeSet::new();
+    let mut digests = BTreeMap::new();
+    let mut jobs = BTreeSet::new();
+    let mut tags = BTreeMap::new();
     for name in update.names {
+        if name.contains('#') {
+            continue;
+        }
         let service = &plan.services[name];
         let Some(recipe) = &service.build else {
             pulls.insert(service.image.as_str());
@@ -194,24 +211,66 @@ fn images(plan: &Plan, update: &Update, manifest: &Path, record: &mut Value) -> 
             record["built"][name] = Value::Null;
             write(manifest, record)?;
         }
-        let digest = sha(format!(
-            "{:?}",
-            (
-                &recipe.context,
-                &recipe.dockerfile,
-                &recipe.args,
-                &recipe.target
-            )
-        )
-        .as_bytes())?;
-        let old = &record["recipe"][name];
-        if update.rebuild.contains(name)
-            || image::find(&service.image).is_err()
-            || !old.is_null() && *old != digest
-        {
-            builder::build(&service.image, recipe).with_context(|| format!("Build {name}"))?;
+        context::check_sources(recipe, &plan.secret_sources)
+            .with_context(|| format!("Check secrets for {name}"))?;
+        let index = manifest.with_file_name(format!("context-{name}.json"));
+        let digest = context::fingerprint(recipe, &index)
+            .with_context(|| format!("Scan context for {name}"))?;
+        let tag = registry::Config::load()?.resolve(&service.image);
+        let policy = (recipe.pull, recipe.no_cache);
+        if let Some((other, sum, previous)) = tags.get(&tag) {
+            ensure!(
+                sum == &digest && policy == *previous,
+                "Services {name} and {other} have conflicting builds for {}",
+                service.image
+            );
+        } else {
+            tags.insert(tag.clone(), (name, digest.clone(), policy));
         }
-        record["recipe"][name] = json!(digest);
+        if recipe.no_cache
+            || recipe.pull
+            || !recipe.secrets.is_empty()
+            || update.rebuild.contains(name)
+            || image::find(&service.image).is_err()
+            || record["recipe"][name] != digest
+            || record["recipeImage"][name] != service.image
+        {
+            // Identical builds for the same tag are run only once.
+            jobs.insert(tags[&tag].0.clone());
+        }
+        digests.insert(name, digest);
+    }
+    if !jobs.is_empty() {
+        let deps = update
+            .names
+            .iter()
+            .map(|n| (n.clone(), plan.services[n].deps.clone()))
+            .collect();
+        schedule(
+            build_parallelism()?,
+            update.names,
+            &deps,
+            &|_, _| Ok(()),
+            &|name| {
+                if jobs.contains(name) {
+                    let service = &plan.services[name];
+                    builder::build(
+                        &service.image,
+                        service.build.as_ref().context("Missing recipe")?,
+                    )
+                    .with_context(|| format!("Build {name}"))?;
+                }
+                Ok(())
+            },
+        )?;
+    }
+    // Worker threads never race on the project manifest. Publish only after
+    // the entire set succeeds, so an interrupted batch can always be retried.
+    if !digests.is_empty() {
+        for (name, digest) in digests {
+            record["recipe"][name] = json!(digest);
+            record["recipeImage"][name] = json!(plan.services[name].image);
+        }
         write(manifest, record)?;
     }
     pull_missing(pulls)
@@ -249,7 +308,10 @@ fn network(plan: &Plan, manifest: &Path, record: &mut Value) -> Result<()> {
             } else {
                 "bridge"
             };
-            if current == driver {
+            if current == driver
+                && dir.join("ipv6").exists() == plan.ipv6.contains(net)
+                && dir.join("udp").exists() == plan.udp.contains(net)
+            {
                 continue;
             }
             // Its endpoints belong to the old bridge.
@@ -286,17 +348,21 @@ fn network(plan: &Plan, manifest: &Path, record: &mut Value) -> Result<()> {
                 .find(|n| !used.contains(n))
                 .context("Too many networks")?;
         }
-        resources::run(
-            "network",
-            &[
-                "create".into(),
-                "--driver".into(),
-                driver.clone(),
-                "--subnet".into(),
-                format!("10.89.{subnet}.0/24"),
-                full,
-            ],
-        )?;
+        let mut args = vec![
+            "create".into(),
+            "--driver".into(),
+            driver.clone(),
+            "--subnet".into(),
+            format!("10.89.{subnet}.0/24"),
+        ];
+        if plan.ipv6.contains(net) {
+            args.push("--ipv6".into());
+        }
+        if plan.udp.contains(net) {
+            args.push("--udp".into());
+        }
+        args.push(full);
+        resources::run("network", &args)?;
         remember_network(record, net, json!(fs::read_to_string(dir.join("id"))?));
         write(manifest, record)?;
     }
@@ -309,6 +375,23 @@ fn apply(
     record: &mut Value,
     update: &Update,
 ) -> Result<()> {
+    // Never turn a missing secret or config into a directory. A changed
+    // inode requires a fresh file bind after an atomic replacement.
+    use std::os::unix::fs::MetadataExt;
+    let mut bindings = BTreeMap::new();
+    for name in update.names {
+        let mut files = Vec::new();
+        for path in &plan.services[name].file_mounts {
+            let meta = fs::symlink_metadata(path)
+                .with_context(|| format!("Missing secret/config file for {name}"))?;
+            ensure!(
+                meta.is_file(),
+                "Expected a regular secret/config file for {name}"
+            );
+            files.push((meta.dev(), meta.ino()));
+        }
+        bindings.insert(name, files);
+    }
     images(plan, update, manifest, record)?;
     let mut fingerprints = BTreeMap::new();
     for name in update.names {
@@ -319,7 +402,11 @@ fn apply(
         if let Some(paths) = info["info"][0]["Config"]["Volumes"].as_object() {
             for path in paths.keys().map(|p| p.trim_end_matches('/')) {
                 if !service.mounted.contains(path) {
-                    let volume = project::Service::anonymous(&plan.name, name, path);
+                    let mut volume =
+                        project::Service::anonymous(&plan.name, scale::base(name), path);
+                    if let Some((_, n)) = name.split_once('#') {
+                        volume.push_str(&format!(".replica-{n}"));
+                    }
                     service
                         .options
                         .extend(["-v".into(), format!("{volume}:{path}")]);
@@ -327,14 +414,11 @@ fn apply(
                 }
             }
         }
-        fingerprints.insert(
-            name.clone(),
-            sha(
-                json!([service.args(), source.file_name().and_then(|n| n.to_str())])
-                    .to_string()
-                    .as_bytes(),
-            )?,
-        );
+        let mut identity = json!([service.args(), source.file_name().and_then(|n| n.to_str())]);
+        if !bindings[name].is_empty() {
+            identity.as_array_mut().unwrap().push(json!(bindings[name]));
+        }
+        fingerprints.insert(name.clone(), sha(identity.to_string().as_bytes())?);
     }
     // Like Docker, create a missing bind source, but only inside the project.
     for name in update.names {
@@ -345,6 +429,13 @@ fn apply(
                     && !source.components().any(|c| c.as_os_str() == "..")
                     && !source.exists()
                 {
+                    ensure!(
+                        !plan.services[name]
+                            .file_mounts
+                            .iter()
+                            .any(|path| path == source),
+                        "Missing file mount"
+                    );
                     fs::create_dir_all(source)?;
                 }
             }
@@ -355,19 +446,33 @@ fn apply(
             resources::run("volume", &["create".into(), vol.clone()])?;
         }
     }
-    record["volumes"] = json!(plan.volumes);
+    // Retain detached replica volumes until an explicit down -v.
+    let mut owned = plan.volumes.clone();
+    owned.extend(
+        record["volumes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned)),
+    );
+    record["volumes"] = json!(owned);
     network(plan, manifest, record)?;
 
     let recorded: BTreeMap<String, Value> = serde_json::from_value(record["ids"].clone())?;
     for name in recorded.keys() {
-        if plan.services.contains_key(name) || plan.inactive.contains(name) {
+        if plan.services.contains_key(name) || plan.inactive.contains(scale::base(name)) {
             continue;
         }
         if let Some(id) = existing(record, name)? {
-            if !update.remove_orphans {
+            if !update.remove_orphans && !update.groups.contains(scale::base(name)) {
                 eprintln!("Service {name} is no longer defined. Use up -d --remove-orphans.");
                 continue;
             }
+            let meta = read(&container(id).join("meta"))?;
+            ensure!(
+                meta["Project"] == plan.name && meta["Service"] == scale::base(name),
+                "Ownership mismatch"
+            );
             retire(id)?;
         }
         for field in ["ids", "hash"] {
@@ -392,7 +497,10 @@ fn apply(
                     eprintln!("Recreating {name}");
                     retire(&old)?;
                 }
-                let id = image::create_for(&service.args(), Some((&plan.name, name, folder)))?;
+                let id = image::create_for(
+                    &service.args(),
+                    Some((&plan.name, scale::base(name), folder)),
+                )?;
                 record["ids"][name] = json!(id);
                 id
             }
@@ -401,7 +509,7 @@ fn apply(
         write(manifest, record)?;
         let m = read(&container(&id).join("meta"))?;
         ensure!(
-            m["Project"] == plan.name && m["Service"] == *name,
+            m["Project"] == plan.name && m["Service"] == scale::base(name),
             "Ownership mismatch"
         );
     }
@@ -433,12 +541,18 @@ fn hosts(record: &Value) -> Result<()> {
                 let mut names = vec![];
                 // One address is enough for the service name itself.
                 if i == 0 {
-                    names.push(name.as_str());
+                    names.push(scale::base(name));
+                    if let Some(container_name) = peer["name"].as_str() {
+                        names.push(container_name);
+                    }
                 }
                 let aliases = peer["Aliases"][net].as_array().into_iter().flatten();
                 names.extend(aliases.filter_map(|a| a.as_str()));
                 if !names.is_empty() {
                     text.push_str(&format!("{ip} {}\n", names.join(" ")));
+                    if let Some(v6) = resources::bridge::ipv6_of(peer, net) {
+                        text.push_str(&format!("{v6} {}\n", names.join(" ")));
+                    }
                 }
             }
         }
@@ -556,7 +670,10 @@ fn schedule(
             .map(|name| {
                 let (run, progress, changed) = (&run, &progress, &changed);
                 scope.spawn(move || {
-                    let result = run(name).with_context(|| format!("Service {name}"));
+                    let result =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(name)))
+                            .unwrap_or_else(|_| Err(anyhow::anyhow!("Worker panicked")))
+                            .with_context(|| format!("Service {name}"));
                     if result.is_err() {
                         let first = !std::mem::replace(&mut progress.lock().unwrap().failed, true);
                         changed.notify_all();
@@ -729,7 +846,7 @@ fn show_logs(project: &str, flags: &[String]) -> Result<()> {
     ensure!(!rows.is_empty() || only.is_empty(), "Unknown service");
     let one = |row: &Value, prefix: bool| {
         let prefix = if prefix {
-            format!("{} | ", row["Service"].as_str().unwrap_or(""))
+            format!("{} | ", row["Names"].as_str().unwrap_or(""))
         } else {
             String::new()
         };
@@ -741,7 +858,7 @@ fn show_logs(project: &str, flags: &[String]) -> Result<()> {
         )
     };
     if !follow {
-        return rows.iter().try_for_each(|r| one(r, only.len() != 1));
+        return rows.iter().try_for_each(|r| one(r, rows.len() > 1));
     }
     std::thread::scope(|scope| {
         rows.iter()
@@ -754,7 +871,130 @@ fn show_logs(project: &str, flags: &[String]) -> Result<()> {
             })
     })
 }
+#[derive(Default)]
+struct BuildFlags {
+    outbound: Option<bool>,
+    pull: bool,
+    no_cache: bool,
+    target: Option<String>,
+    args: BTreeMap<String, String>,
+    labels: BTreeMap<String, String>,
+    secrets: BTreeMap<String, PathBuf>,
+}
+impl BuildFlags {
+    fn option(&mut self, option: &str, next: &mut std::slice::Iter<'_, String>) -> Result<()> {
+        match option {
+            "--pull" => {
+                self.pull = true;
+                return Ok(());
+            }
+            "--no-cache" => {
+                self.no_cache = true;
+                return Ok(());
+            }
+            _ => {}
+        }
+        let (key, inline) = option
+            .split_once('=')
+            .map_or((option, None), |(k, v)| (k, Some(v)));
+        ensure!(
+            matches!(
+                key,
+                "--build-arg"
+                    | "--label"
+                    | "--target"
+                    | "--builder"
+                    | "--secret"
+                    | "--platform"
+                    | "--network"
+            ),
+            "Unsupported compose build option {key}"
+        );
+        let value = inline
+            .or_else(|| next.next().map(String::as_str))
+            .filter(|v| !v.is_empty())
+            .with_context(|| format!("Missing value for {key}"))?;
+        match key {
+            "--network" => {
+                self.outbound = Some(match value {
+                    "none" => false,
+                    "outbound" => true,
+                    _ => anyhow::bail!("Use --network none or outbound"),
+                })
+            }
+            "--platform" => ensure!(value == "linux/amd64", "Only linux/amd64 is available"),
+            "--builder" => ensure!(
+                matches!(value, "native" | "auto"),
+                "Only the native builder is available"
+            ),
+            "--secret" => {
+                let (id, path) = builder::parse_secret(value)?;
+                ensure!(
+                    self.secrets.insert(id.clone(), path).is_none(),
+                    "Duplicate build secret {id}"
+                );
+            }
+            "--target" => self.target = Some(value.into()),
+            _ => {
+                let (name, raw) = value.split_once('=').context("Expected KEY=VALUE")?;
+                ensure!(!name.is_empty(), "Empty key");
+                let dst = if key == "--build-arg" {
+                    &mut self.args
+                } else {
+                    &mut self.labels
+                };
+                dst.insert(name.to_owned(), raw.to_owned());
+            }
+        }
+        Ok(())
+    }
+    fn apply(&self, plan: &mut Plan, names: &BTreeSet<String>, explicit: &[String]) -> Result<()> {
+        // Never pass CLI secrets to a transitive dependency or fan them out
+        // across unrelated builds. Compose grants already have service scope.
+        if !self.secrets.is_empty() {
+            ensure!(
+                matches!(explicit,[name] if names.contains(name))
+                    || explicit.is_empty() && names.len() == 1,
+                "Select one build service for --secret"
+            );
+        }
+        plan.secret_sources.extend(self.secrets.values().cloned());
+        for name in names {
+            if !explicit.is_empty() && !explicit.contains(name) {
+                continue;
+            }
+            let recipe = plan
+                .services
+                .get_mut(name)
+                .and_then(|s| s.build.as_mut())
+                .context("Missing recipe")?;
+            recipe.no_cache |= self.no_cache;
+            recipe.pull |= self.pull;
+            if let Some(enabled) = self.outbound {
+                recipe.outbound = enabled;
+            }
+            if self.target.is_some() {
+                recipe.target.clone_from(&self.target);
+            }
+            for (overrides, values) in [
+                (&self.args, &mut recipe.args),
+                (&self.labels, &mut recipe.labels),
+            ] {
+                values.retain(|(key, _)| !overrides.contains_key(key));
+                values.extend(
+                    overrides
+                        .iter()
+                        .map(|(key, value)| (key.clone(), value.clone())),
+                );
+            }
+            recipe.secrets.extend(self.secrets.clone());
+        }
+        Ok(())
+    }
+}
 struct Flags {
+    options: BuildFlags,
+    scales: BTreeMap<String, usize>,
     build: bool,
     orphans: bool,
     volumes: bool,
@@ -764,6 +1004,8 @@ struct Flags {
 }
 fn flags(cmd: &str, args: &[String]) -> Result<Flags> {
     let mut out = Flags {
+        options: BuildFlags::default(),
+        scales: BTreeMap::new(),
         build: false,
         orphans: false,
         volumes: false,
@@ -777,11 +1019,19 @@ fn flags(cmd: &str, args: &[String]) -> Result<Flags> {
             ("down" | "stop" | "restart", "-t" | "--timeout") => {
                 out.limit = Some(policy::stop_timeout(it.next().context("Missing timeout")?)?)
             }
+            ("build", flag) if flag.starts_with("--") => out.options.option(flag, &mut it)?,
             ("up", "-d" | "--detach") => detached = true,
             ("up", "--build") => out.build = true,
+            ("up", "--scale") => scale::parse(
+                &mut out.scales,
+                it.next().context("Expected SERVICE=COUNT")?,
+            )?,
+            ("up", value) if value.starts_with("--scale=") => {
+                scale::parse(&mut out.scales, &value[8..])?
+            }
             ("up", "--remove-orphans") => out.orphans = true,
             ("down", "-v" | "--volumes") => out.volumes = true,
-            ("up" | "watch", name) if !name.starts_with('-') => {
+            ("up" | "watch" | "build", name) if !name.starts_with('-') => {
                 key(name)?;
                 out.names.push(name.into())
             }
@@ -799,22 +1049,98 @@ fn print_rows(project: &str) -> Result<()> {
     }
     Ok(())
 }
+/// Foreground jobs use a fresh name, isolated network and inherited stdio.
+/// They never replace a regular service or take over its restart policy.
+fn one_shot(plan: &Plan, args: &[String]) -> Result<()> {
+    let [rm, name, command @ ..] = args else {
+        anyhow::bail!("Expected run --rm SERVICE [COMMAND ...]")
+    };
+    ensure!(rm == "--rm", "Only disposable Compose jobs are supported");
+    let service = plan
+        .services
+        .get(name)
+        .context("Unknown or inactive service")?;
+    ensure!(
+        service.isolated && service.deps.is_empty(),
+        "One-shot services require network_mode: none and no dependencies"
+    );
+    for path in &service.file_mounts {
+        ensure!(
+            fs::symlink_metadata(path)?.is_file(),
+            "Expected regular config or secret"
+        );
+    }
+    if image::find(&service.image).is_err() {
+        if let Some(recipe) = &service.build {
+            context::check_sources(recipe, &plan.secret_sources)?;
+            builder::build(&service.image, recipe)?;
+        } else {
+            image::pull(&service.image)?;
+        }
+    }
+    // The first pair is always --name and the service's persistent name.
+    ensure!(
+        service.options.first().is_some_and(|s| s == "--name"),
+        "Missing service name"
+    );
+    let mut create = service.options[2..].to_vec();
+    create.push(service.image.clone());
+    create.extend_from_slice(if command.is_empty() {
+        &service.command
+    } else {
+        command
+    });
+    let id = image::create_for(&create, None)?;
+    let dir = container(&id);
+    let result = (|| -> Result<_> {
+        let _guard = lock(&dir)?;
+        mkdir(Path::new(LIVE))?;
+        let mut task = crun();
+        task.current_dir(&dir).args(["run", &id]);
+        overlay::attach(&mut task, &dir)?;
+        Ok(task.status()?)
+    })();
+    let cleanup = mutate("rm", &id);
+    let status = result?;
+    cleanup?;
+    if !status.success() {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::exit(
+            status
+                .code()
+                .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)),
+        );
+    }
+    Ok(())
+}
 pub fn run(args: &[String]) -> Result<()> {
     let options = source(args)?;
     let file = &options.files[0];
     let cmd = args
         .get(options.verb)
-        .context("Expected up -d, down, start, stop, restart, watch, config, logs or ps")?
+        .context(
+            "Expected up -d, build, exec, run, down, start, stop, restart, watch, config, logs or ps",
+        )?
         .as_str();
     ensure!(
         matches!(
             cmd,
-            "up" | "down" | "ps" | "config" | "logs" | "start" | "stop" | "restart" | "watch"
+            "up" | "build"
+                | "run"
+                | "exec"
+                | "down"
+                | "ps"
+                | "config"
+                | "logs"
+                | "start"
+                | "stop"
+                | "restart"
+                | "watch"
         ),
         "Unsupported Compose command {cmd}"
     );
     let rest = &args[options.verb + 1..];
-    let flags = if cmd == "logs" {
+    let flags = if matches!(cmd, "logs" | "exec" | "run") {
         flags(cmd, &[])?
     } else {
         flags(cmd, rest)?
@@ -835,11 +1161,16 @@ pub fn run(args: &[String]) -> Result<()> {
                     "Imported project belongs to a different Compose file"
                 );
                 ensure!(
-                    !flags.build && !flags.volumes && flags.names.is_empty(),
+                    !flags.build
+                        && !flags.volumes
+                        && flags.names.is_empty()
+                        && flags.scales.is_empty(),
                     "Rebuilding or partly changing an imported project requires an explicit recreation"
                 );
                 match cmd {
-                    "watch" => anyhow::bail!("Imported projects cannot be watched"),
+                    "watch" | "build" | "exec" | "run" => {
+                        anyhow::bail!("Unsupported command for imported projects")
+                    }
                     "ps" => print_rows(candidate)?,
                     "logs" => show_logs(candidate, rest)?,
                     "config" => println!(
@@ -883,9 +1214,11 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     let mut plan = project::plan(&raw, options.project, folder, &env, &profiles)?;
     if cmd == "config" {
+        let groups = plan.select(&[])?;
+        let counts = scale::expand(&mut plan, &groups, &flags.scales, &Value::Null)?;
         println!(
             "{}",
-            json!({"name":plan.name,"services":plan.order,"networks":plan.networks,"inactive":plan.inactive})
+            json!({"name":plan.name,"services":plan.order,"replicas":counts,"networks":plan.networks,"ipv6":plan.ipv6,"udp":plan.udp,"inactive":plan.inactive})
         );
         return Ok(());
     }
@@ -897,6 +1230,57 @@ pub fn run(args: &[String]) -> Result<()> {
         return show_logs(&plan.name, rest);
     }
     let dir = Path::new(ROOT).join("projects").join(&plan.name);
+    if cmd == "run" {
+        return one_shot(&plan, rest);
+    }
+    if cmd == "exec" {
+        let record = read(&dir.join("project.json"))?;
+        ensure!(
+            record["file"] == json!(file),
+            "Project belongs to another directory"
+        );
+        let mut tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
+        let mut index = 1;
+        let mut args = rest;
+        loop {
+            match args {
+                [flag, more @ ..] if flag == "-T" || flag == "--no-tty" => {
+                    tty = false;
+                    args = more;
+                }
+                [flag, more @ ..] if flag == "-it" || flag == "-t" => {
+                    tty = true;
+                    args = more;
+                }
+                [flag, n, more @ ..] if flag == "--index" => {
+                    index = n.parse::<usize>()?;
+                    ensure!((1..=128).contains(&index), "Invalid index");
+                    args = more;
+                }
+                _ => break,
+            }
+        }
+        let [name, command @ ..] = args else {
+            anyhow::bail!("Expected exec SERVICE COMMAND")
+        };
+        ensure!(
+            plan.services.contains_key(name) && !command.is_empty(),
+            "Expected active service and command"
+        );
+        let id = existing(&record, &scale::instance(name, index))?.context("Container missing")?;
+        let meta = read(&container(id).join("meta"))?;
+        ensure!(
+            meta["Project"] == plan.name && meta["Service"] == *name,
+            "Ownership mismatch"
+        );
+        let mut call = vec![
+            "exec".into(),
+            if tty { "-it" } else { "-i" }.into(),
+            id.to_owned(),
+        ];
+        call.extend_from_slice(command);
+        return cli::run(&call);
+    }
     if cmd == "watch" {
         let picked = if flags.names.is_empty() {
             plan.order.clone()
@@ -924,6 +1308,21 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         up(&first)?;
         let manifest = dir.join("project.json");
+        let record = read(&manifest)?;
+        let mut expanded = vec![];
+        for (name, rule) in rules {
+            let count = record["replicas"][&name].as_u64().unwrap_or(1) as usize;
+            ensure!(count > 0 && count <= 128, "Expected running service {name}");
+            let copies = if rule.action == sync::Action::Rebuild {
+                1
+            } else {
+                count
+            };
+            for n in 1..=copies {
+                expanded.push((scale::instance(&name, n), rule.clone()));
+            }
+        }
+        let rules = expanded;
         return sync::watch(
             &rules,
             &|name| {
@@ -949,11 +1348,39 @@ pub fn run(args: &[String]) -> Result<()> {
         if cmd == "down" {
             return Ok(());
         }
-        ensure!(cmd == "up", "Project not created");
+        ensure!(matches!(cmd, "up" | "build"), "Project not created");
         json!({"file":file,"ids":{}})
     };
+    if cmd == "build" {
+        let names = plan
+            .select(&flags.names)?
+            .into_iter()
+            .filter(|n| plan.services[n].build.is_some())
+            .collect::<BTreeSet<_>>();
+        ensure!(!names.is_empty(), "No matching build contexts");
+        flags.options.apply(&mut plan, &names, &flags.names)?;
+        return images(
+            &plan,
+            &Update {
+                groups: &names,
+                names: &names,
+                rebuild: &names,
+                remove_orphans: false,
+                legacy_same: false,
+            },
+            &manifest,
+            &mut record,
+        );
+    }
     if cmd == "up" {
-        let names = plan.select(&flags.names)?;
+        let groups = plan.select(&flags.names)?;
+        let counts = scale::expand(&mut plan, &groups, &flags.scales, &record)?;
+        let names = plan
+            .order
+            .iter()
+            .filter(|id| groups.contains(scale::base(id)))
+            .cloned()
+            .collect::<BTreeSet<_>>();
         let rebuild = if flags.build {
             names
                 .iter()
@@ -975,12 +1402,16 @@ pub fn run(args: &[String]) -> Result<()> {
             &manifest,
             &mut record,
             &Update {
+                groups: &groups,
                 names: &names,
                 rebuild: &rebuild,
                 remove_orphans: flags.orphans,
                 legacy_same,
             },
         )?;
+        for name in &groups {
+            record["replicas"][name] = json!(counts[name]);
+        }
         record["source"] = json!(digest);
         record["order"] = json!(plan.order);
         record["deps"] = json!(
@@ -1042,6 +1473,17 @@ pub fn run(args: &[String]) -> Result<()> {
                 }
             }
         }
+        for name in record["recipe"]
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.keys())
+        {
+            key(name)?;
+            let index = dir.join(format!("context-{name}.json"));
+            if index.try_exists()? {
+                fs::remove_file(index)?;
+            }
+        }
         fs::remove_file(manifest)?;
     }
     Ok(())
@@ -1055,6 +1497,41 @@ mod tests {
             .map(|(n, d)| (n.to_string(), d.iter().map(|s| s.to_string()).collect()))
             .collect::<BTreeMap<_, _>>();
         (deps.keys().cloned().collect(), deps)
+    }
+    #[test]
+    fn build_overrides_do_not_leak_to_dependencies() -> Result<()> {
+        let mut plan=project::plan(&["services: {db: {build: .}, app: {build: {context: ., args: {KEY: a}}, depends_on: [db]}}".into()],Some("demo"),Path::new("/tmp"),&Env::new(),&[])?;
+        let tmp = Stage::new("/tmp")?;
+        let path = tmp.0.join("token");
+        fs::write(&path, "fixture")?;
+        let secret = format!("id=key,src={}", path.display());
+        let args = [
+            "--build-arg=KEY=b",
+            "--network=outbound",
+            "--label",
+            "revision=r3",
+            "--target",
+            "release",
+            "--secret",
+            &secret,
+            "--pull",
+            "--no-cache",
+            "app",
+        ]
+        .map(str::to_owned);
+        let options = flags("build", &args)?;
+        let names = plan.select(&options.names)?;
+        assert!(options.options.apply(&mut plan, &names, &[]).is_err());
+        options.options.apply(&mut plan, &names, &options.names)?;
+        let app = plan.services["app"].build.as_ref().unwrap();
+        assert_eq!(app.args, vec![("KEY".to_owned(), "b".into())]);
+        assert_eq!(app.labels, vec![("revision".to_owned(), "r3".into())]);
+        assert_eq!(app.secrets["key"], path);
+        assert_eq!(app.target.as_deref(), Some("release"));
+        assert!(app.pull && app.no_cache && app.outbound);
+        let db = plan.services["db"].build.as_ref().unwrap();
+        assert!(db.secrets.is_empty() && db.args.is_empty() && !db.pull && !db.no_cache);
+        Ok(())
     }
     #[test]
     fn slow_services_only_hold_back_their_dependents() {

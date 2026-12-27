@@ -1,8 +1,15 @@
 use super::*;
+use std::io::{self, Write};
+
 fn listing(args: &[String], core_only: bool) -> Result<()> {
-    print_rows(args, core_only, rows()?)
+    write_rows(&mut io::stdout().lock(), args, core_only, &rows()?)
 }
-pub(crate) fn print_rows(args: &[String], core_only: bool, items: Vec<Value>) -> Result<()> {
+pub(crate) fn write_rows(
+    out: &mut impl Write,
+    args: &[String],
+    core_only: bool,
+    items: &[Value],
+) -> Result<()> {
     let all = args
         .iter()
         .any(|a| matches!(a.as_str(), "-a" | "-aq" | "-qa" | "--all"));
@@ -40,10 +47,11 @@ pub(crate) fn print_rows(args: &[String], core_only: bool, items: Vec<Value>) ->
         }
         let id = row["ID"].as_str().unwrap();
         if quiet {
-            println!("{id}");
+            writeln!(out, "{id}")?;
         } else if let Some(t) = fmt {
             if t.starts_with("{{json .}}") {
-                println!(
+                writeln!(
+                    out,
                     "{row}{}",
                     if t.contains('\t') {
                         format!(
@@ -53,24 +61,25 @@ pub(crate) fn print_rows(args: &[String], core_only: bool, items: Vec<Value>) ->
                     } else {
                         String::new()
                     }
-                )
+                )?
             } else {
                 let mut line = t.clone();
                 for (k, v) in row.as_object().unwrap() {
                     line = line.replace(&format!("{{{{.{k}}}}}"), v.as_str().unwrap_or(""));
                 }
-                println!("{line}");
+                writeln!(out, "{line}")?;
             }
         } else if core_only {
-            println!("{row}")
+            writeln!(out, "{row}")?
         } else {
-            println!(
+            writeln!(
+                out,
                 "{}\t{}\t{}\t{}",
                 &id[..12],
                 row["Image"],
                 row["Status"],
                 row["Names"]
-            );
+            )?;
         }
     }
     Ok(())
@@ -78,18 +87,26 @@ pub(crate) fn print_rows(args: &[String], core_only: bool, items: Vec<Value>) ->
 fn bindings(meta: &Value) -> Value {
     let mut out = json!({});
     for p in meta["Publish"].as_array().into_iter().flatten() {
-        let key = format!("{}/tcp", p[1]);
+        let key = format!("{}/{}", p[1], resources::bridge::protocol(p));
         if out[&key].is_null() {
             out[&key] = json!([])
         }
         out[&key]
             .as_array_mut()
             .unwrap()
-            .push(json!({"HostIp":"127.0.0.1","HostPort":p[0].to_string()}));
+            .push(json!({"HostIp":resources::bridge::host_ip(p),"HostPort":p[0].to_string()}));
     }
     out
 }
-fn inspect(id: &str) -> Result<Value> {
+pub(super) fn attached_networks(meta: &Value) -> Value {
+    let mut out = json!({});
+    for (name, ip) in resources::bridge::addresses(meta) {
+        let v6 = resources::bridge::ipv6_of(meta, name).unwrap_or_default();
+        out[name] = json!({"IPAddress":ip,"IPPrefixLen":24,"GlobalIPv6Address":v6,"GlobalIPv6PrefixLen":if v6.is_empty(){0}else{64}});
+    }
+    out
+}
+pub(super) fn inspect(id: &str) -> Result<Value> {
     let dir = Path::new(BASE).join(id);
     let m = read(&dir.join("meta"))?;
     let spec = read(&dir.join("config.json"))?;
@@ -98,8 +115,70 @@ fn inspect(id: &str) -> Result<Value> {
     Ok(
         json!({"Id":id,"Name":m["name"],"RestartCount":read(&dir.join("restarts")).unwrap_or(json!(0)),"Created":m["created"],"State":st,
         "Config":{"Image":m["image"],"Env":spec["process"]["env"],"Cmd":spec["process"]["args"],"Healthcheck":m["Healthcheck"],"Labels":m["Labels"]},
-        "NetworkSettings":{"IPAddress":m["IPAddress"],"Ports":bindings(&m)},"HostConfig":{"PortBindings":bindings(&m),"NetworkMode":m["NetworkMode"].as_str().unwrap_or("none"),"ReadonlyRootfs":spec["root"]["readonly"].as_bool().unwrap_or(false),"RestartPolicy":{"Name":m["RestartPolicy"].as_str().unwrap_or("no")},"CapDrop":if m["Imported"]==true{json!(null)}else{json!(["ALL"])}},"Mounts":resources::mounts(&m),"Runtime":"core"}),
+        "NetworkSettings":{"IPAddress":m["IPAddress"],"GlobalIPv6Address":m["GlobalIPv6Address"].as_str().unwrap_or(""),"Networks":attached_networks(&m),"Ports":bindings(&m)},"HostConfig":{"PortBindings":bindings(&m),"NetworkMode":m["NetworkMode"].as_str().unwrap_or("none"),"ReadonlyRootfs":spec["root"]["readonly"].as_bool().unwrap_or(false),"RestartPolicy":{"Name":m["RestartPolicy"].as_str().unwrap_or("no")},"CapDrop":if m["Imported"]==true{json!(null)}else{json!(["ALL"])}},"Mounts":resources::mounts(&m),"Runtime":"core"}),
     )
+}
+pub(crate) fn write_inspect(out: &mut impl Write, rest: &[String]) -> Result<()> {
+    let (fmt, keys) = if let Some(fmt) = rest.first().and_then(|a| a.strip_prefix("--format=")) {
+        (Some(fmt), &rest[1..])
+    } else if rest.len() > 2 && rest[0] == "--format" {
+        (Some(rest[1].as_str()), &rest[2..])
+    } else {
+        (None, rest)
+    };
+    let ids = keys
+        .iter()
+        .map(|k| resolve(k))
+        .collect::<Result<Vec<_>>>()?;
+    let mut output = vec![];
+    if fmt == Some("{{json .Name}}\t{{json .Mounts}}") && keys.iter().all(|k| identity::full_id(k))
+    {
+        // Diffy may have listed a container which has since disappeared.
+        for id in ids.into_iter().flatten() {
+            let dir = Path::new(BASE).join(id);
+            match read(&dir.join("meta")) {
+                Ok(m) => writeln!(out, "{}\t{}", m["name"], json!(resources::mounts(&m)))?,
+                Err(_) if !dir.try_exists()? => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        return Ok(());
+    }
+    for id in ids {
+        let id = id.context("Unknown Core container")?;
+        let row = inspect(&id)?;
+        match fmt {
+            None => output.push(row),
+            Some("{{json .}}") => writeln!(out, "{row}")?,
+            Some("{{.Id}}" | "{{.ID}}") => writeln!(out, "{id}")?,
+            Some("{{.State.Status}}") => {
+                writeln!(out, "{}", row["State"]["Status"].as_str().unwrap())?
+            }
+            Some("{{json .Name}}\t{{json .Mounts}}") => {
+                writeln!(out, "{}\t{}", row["Name"], row["Mounts"])?
+            }
+            _ => anyhow::bail!("Unsupported Core inspect format"),
+        }
+    }
+    if fmt.is_none() {
+        writeln!(out, "{}", json!(output))?
+    }
+
+    Ok(())
+}
+pub(crate) fn write_images(out: &mut impl Write) -> Result<()> {
+    for (_, image) in entries(IMAGES, "image")? {
+        if let Some(name) = image["ref"].as_str() {
+            writeln!(out, "{name}")?
+        }
+    }
+    Ok(())
+}
+pub(crate) fn write_resources(out: &mut impl Write, kind: &str) -> Result<()> {
+    for name in resources::names(kind)? {
+        writeln!(out, "{name}")?;
+    }
+    Ok(())
 }
 fn action(args: &[String]) -> Result<bool> {
     let Some((op, rest)) = args.split_first() else {
@@ -133,54 +212,7 @@ fn action(args: &[String]) -> Result<bool> {
                 }
             }
         }
-        "inspect" => {
-            let (fmt, keys) =
-                if let Some(fmt) = rest.first().and_then(|a| a.strip_prefix("--format=")) {
-                    (Some(fmt), &rest[1..])
-                } else if rest.len() > 2 && rest[0] == "--format" {
-                    (Some(rest[1].as_str()), &rest[2..])
-                } else {
-                    (None, rest)
-                };
-            let ids = keys
-                .iter()
-                .map(|k| resolve(k))
-                .collect::<Result<Vec<_>>>()?;
-            let mut output = vec![];
-            if fmt == Some("{{json .Name}}\t{{json .Mounts}}")
-                && keys.iter().all(|k| identity::full_id(k))
-            {
-                // Diffy may have listed a container which has since disappeared.
-                for id in ids.into_iter().flatten() {
-                    let dir = Path::new(BASE).join(id);
-                    match read(&dir.join("meta")) {
-                        Ok(m) => println!("{}\t{}", m["name"], json!(resources::mounts(&m))),
-                        Err(_) if !dir.try_exists()? => continue,
-                        Err(e) => return Err(e),
-                    }
-                }
-                return Ok(true);
-            }
-            for id in ids {
-                let id = id.context("Unknown Core container")?;
-                let row = inspect(&id)?;
-                match fmt {
-                    None => output.push(row),
-                    Some("{{json .}}") => println!("{row}"),
-                    Some("{{.Id}}" | "{{.ID}}") => println!("{id}"),
-                    Some("{{.State.Status}}") => {
-                        println!("{}", row["State"]["Status"].as_str().unwrap())
-                    }
-                    Some("{{json .Name}}\t{{json .Mounts}}") => {
-                        println!("{}\t{}", row["Name"], row["Mounts"])
-                    }
-                    _ => anyhow::bail!("Unsupported Core inspect format"),
-                }
-            }
-            if fmt.is_none() {
-                println!("{}", json!(output))
-            }
-        }
+        "inspect" => write_inspect(&mut io::stdout().lock(), rest)?,
         "logs" | "wait" => {
             let Some(id) = rest.last().map(|k| resolve(k)).transpose()?.flatten() else {
                 return Ok(false);
@@ -316,22 +348,19 @@ pub fn dispatch(args: &[String], sub: &[String]) -> Result<bool> {
 }
 pub fn run(args: &[String]) -> Result<()> {
     match args {
+        #[cfg(feature = "legacy-migration")]
         [op, rest @ ..] if op == "migrate" => migrate::run(rest)?,
-        [op, flag] if op == "system" && flag == "df" => {
-            resources::inventory(&[
-                "system".into(),
-                "df".into(),
-                "-v".into(),
-                "--format".into(),
-                "{{json .}}".into(),
-            ])?;
-        }
+        [op, rest @ ..] if op == "system" => system::run(rest)?,
+        [op, rest @ ..] if op == "api" => api::run(rest)?,
+        [op, list] if op == "auth" && list == "list" => registry::list()?,
+        [op, name] if op == "push" => image::push(name)?,
         [op, verb, sep, key] if op == "volume" && verb == "rm" && sep == "--" => {
             resources::run(op, &[verb.clone(), key.clone()])?
         }
         [op, verb, sep, key] if op == "image" && verb == "rm" && sep == "--" => {
             run(&["rmi".into(), key.clone()])?
         }
+        [op, flag, key] if op == "pull" && flag == "--wincred" => image::pull_wincred(key)?,
         [op, sep, key] if op == "pull" && sep == "--" => image::pull(key)?,
         [op, rest @ ..] if op == "build" => {
             let (tag, recipe) = builder::Recipe::parse(rest)?;
@@ -356,7 +385,13 @@ pub fn run(args: &[String]) -> Result<()> {
                 .into_iter()
                 .flatten()
             {
-                println!("{}/tcp -> 127.0.0.1:{}", p[1], p[0]);
+                println!(
+                    "{}/{} -> {}:{}",
+                    p[1],
+                    resources::bridge::protocol(p),
+                    resources::bridge::display_ip(p),
+                    p[0]
+                );
             }
         }
         [op, rest @ ..] if matches!(op.as_str(), "backup" | "clone" | "restore" | "snapshots") => {
@@ -368,11 +403,12 @@ pub fn run(args: &[String]) -> Result<()> {
             resources::run(kind, rest)?
         }
         [op, img] if op == "pull" => image::pull(img)?,
-        [op, img, path, tag] if op == "import" => image::import(img, Some((path, tag)))?,
+        [op, img, path, tag] if matches!(op.as_str(), "import" | "load") => {
+            image::import_local(img, path, tag)?
+        }
         [op, _] if op == "import" => anyhow::bail!(
             "Use import IMAGE OCI_DIRECTORY TAG for an offline image or pull IMAGE for a registry"
         ),
-        [op, img, path, tag] if op == "load" => image::import(img, Some((path, tag)))?,
         [op, verb, rest @ ..] if op == "image" && verb == "inspect" => {
             let (key, format) = match rest {
                 [img] => (img, None),
@@ -420,15 +456,9 @@ pub fn run(args: &[String]) -> Result<()> {
             image::untag(img)?;
             println!("{img}");
         }
-        [op] if op == "images" => {
-            for (_, image) in entries(IMAGES, "image")? {
-                if let Some(name) = image["ref"].as_str() {
-                    println!("{name}")
-                }
-            }
-        }
+        [op] if op == "images" => write_images(&mut io::stdout().lock())?,
         [op, rest @ ..] if op == "create" => image::create(rest)?,
-        [op, rest @ ..] if op == "ps" => listing(rest, true)?,
+        [op, rest @ ..] if matches!(op.as_str(), "ps" | "ls" | "list") => listing(rest, true)?,
         [op] if op == "running" => {
             for t in tasks()? {
                 if t["status"] == 2 {

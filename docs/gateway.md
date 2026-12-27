@@ -151,7 +151,6 @@ Repairs only cover Hatch's own files. They move unreadable gateway state aside a
 | T001 to T006 | Pinned tools and versions |
 | R003 | Core catalog |
 | N003 | iproute2 |
-| B001 | BuildKit |
 | S001 | Free storage |
 | P001, P002 | Permissions of private directories |
 | G001 to G005 | Project settings, sleep state, gateway process and ports |

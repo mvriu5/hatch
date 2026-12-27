@@ -12,6 +12,11 @@ function Close-HatchCore {
     }
 }
 $ExecutionContext.SessionState.Module.OnRemove={ Close-HatchCore }
+function Get-HatchDistribution {
+    $distro = $env:HATCH_DISTRO ?? 'Ubuntu'
+    if ($distro -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\z') { throw 'Invalid Hatch distribution' }
+    return $distro
+}
 function Open-HatchCore {
     if ($null -ne $script:CoreProcess) { throw 'Core session already open' }
     $config=[Diagnostics.ProcessStartInfo]::new()
@@ -22,7 +27,7 @@ function Open-HatchCore {
     $config.CreateNoWindow=$true
     $worker=if ($env:HATCH_LINUX) { $env:HATCH_LINUX } else { '/opt/hatch/hatch-core-linux' }
     if (!$worker.StartsWith('/')) {throw 'Expected an absolute Hatch worker path'}
-    foreach ($arg in '-d','Ubuntu','-u','root','--cd','/','--exec',$worker,'core-session') { $config.ArgumentList.Add($arg) }
+    foreach ($arg in '-d',(Get-HatchDistribution),'-u','root','--cd','/','--exec',$worker,'core-session') { $config.ArgumentList.Add($arg) }
     $script:CoreProcess=[Diagnostics.Process]::Start($config)
     try {
         $reply=Invoke-CoreRequest metrics
@@ -70,8 +75,9 @@ function Start-HatchContainer {
         if ($reply.core -cne $Container) {throw 'Unexpected start response'}
         return $reply.id
     }
-    $pipe=if ($env:HATCH_PIPE) { $env:HATCH_PIPE } else { 'wsl-inventory-v1' }
-    if ($pipe -notmatch '\A[a-zA-Z0-9-]{1,64}\z') { throw 'Invalid Hatch pipe name' }
+    $distro = Get-HatchDistribution
+    if ($env:HATCH_PIPE -and $env:HATCH_PIPE -cnotmatch '\A[a-zA-Z0-9-]{1,64}\z') { throw 'Invalid Hatch pipe name' }
+    $pipe=if ($env:HATCH_PIPE) { $env:HATCH_PIPE } elseif ($distro -eq 'Ubuntu') { 'wsl-inventory-v1' } else { "wsl-inventory-v1-$distro" }
     $stream=[IO.Pipes.NamedPipeClientStream]::new('.',$pipe,[IO.Pipes.PipeDirection]::InOut,[IO.Pipes.PipeOptions]::Asynchronous,[Security.Principal.TokenImpersonationLevel]::Anonymous)
     $deadline=[Threading.CancellationTokenSource]::new(40000)
     try {

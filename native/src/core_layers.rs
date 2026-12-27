@@ -3,9 +3,8 @@
 //! verified content and everything below it.
 use super::*;
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::BTreeSet,
     ffi::{CString, OsStr},
-    io::Write,
     os::unix::{
         ffi::OsStrExt,
         fs::{FileTypeExt, MetadataExt, chown},
@@ -15,6 +14,10 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
+
+#[path = "core_extract.rs"]
+mod extract;
+pub(crate) use extract::{flatten, unpack_context};
 
 pub const LAYERS: &str = "/var/lib/hatch/core/layers";
 /// The kernel accepts one page of mount options.
@@ -79,69 +82,14 @@ fn chain(diffs: &[&str]) -> Result<Vec<String>> {
     out.iter_mut().for_each(|id| id.truncate(32));
     Ok(out)
 }
-/// Extract one layer and verify its content against the image configuration.
-fn extract(blob: &Path, media: &str, diff: &str, stage: &Path) -> Result<()> {
-    let root = stage.join("fs");
-    fs::create_dir(&root)?;
-    let file = File::open(blob)?;
-    let mut unzip = None;
-    let mut input: Box<dyn Read> = if media.ends_with("gzip") {
-        let mut child = Command::new("/usr/bin/gzip")
-            .arg("-dc")
-            .stdin(file)
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let out = child.stdout.take().context("Missing output")?;
-        unzip = Some(child);
-        Box::new(out)
-    } else {
-        ensure!(media.ends_with("tar"), "Unsupported layer format {media}");
-        Box::new(file)
-    };
-    // GNU tar never follows links it extracted and rejects names with "..".
-    let mut tar = Command::new("/usr/bin/tar")
-        .args([
-            "-xvpf",
-            "-",
-            "--numeric-owner",
-            "--same-owner",
-            "--quoting-style=literal",
-            "--xattrs",
-            "--xattrs-include=security.capability",
-            "--xattrs-include=user.*",
-            "-C",
-        ])
-        .arg(&root)
-        .env("LC_ALL", "C")
-        .stdin(Stdio::piped())
-        .stdout(File::create(stage.join("list"))?)
-        .spawn()?;
-    let mut sum = Command::new("/usr/bin/sha256sum")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let copied = (|| -> std::io::Result<()> {
-        let mut outputs = (tar.stdin.take().unwrap(), sum.stdin.take().unwrap());
-        let mut buf = vec![0; 256 * 1024];
-        loop {
-            let n = input.read(&mut buf)?;
-            if n == 0 {
-                return Ok(());
-            }
-            outputs.0.write_all(&buf[..n])?;
-            outputs.1.write_all(&buf[..n])?;
-        }
-    })();
-    drop(input);
-    let unpacked = tar.wait()?;
-    let sum = sum.wait_with_output()?;
-    let unzipped = unzip.map(|mut c| c.wait()).transpose()?;
-    ensure!(unpacked.success(), "Layer extraction failed: {unpacked}");
-    copied?;
-    ensure!(unzipped.is_none_or(|s| s.success()), "Damaged layer");
-    if String::from_utf8(sum.stdout)?.split_whitespace().next() != Some(diff) {
-        return Err(Mismatch.into());
-    }
+/// A new top layer must still fit within the kernel's overlay mount options.
+pub(super) fn check_base(names: &[String], diffs: &[Value]) -> Result<()> {
+    ensure!(
+        !names.is_empty() && names.len() < DEPTH && diffs.len() == names.len(),
+        "Unsupported base depth"
+    );
+    let ids = diffs.iter().map(hash).collect::<Result<Vec<_>>>()?;
+    ensure!(names == chain(&ids)?, "Base layer IDs changed");
     Ok(())
 }
 fn cstring(path: &Path) -> Result<CString> {
@@ -202,7 +150,12 @@ fn inherit(dir: &Path, rel: &Path, below: &[PathBuf]) -> Result<()> {
     }
     Ok(())
 }
-fn convert(root: &Path, rel: &Path, listed: &HashSet<PathBuf>, below: &[PathBuf]) -> Result<()> {
+fn convert(
+    root: &Path,
+    rel: &Path,
+    listed: &extract::Directories,
+    below: &[PathBuf],
+) -> Result<()> {
     let dir = root.join(rel);
     let mut hidden = vec![];
     let mut opaque = false;
@@ -232,17 +185,6 @@ fn convert(root: &Path, rel: &Path, listed: &HashSet<PathBuf>, below: &[PathBuf]
     }
     Ok(())
 }
-fn listed(raw: &[u8]) -> HashSet<PathBuf> {
-    raw.split(|b| *b == b'\n')
-        .filter_map(|line| line.strip_suffix(b"/"))
-        .map(|line| {
-            Path::new(OsStr::from_bytes(line))
-                .components()
-                .filter(|c| matches!(c, std::path::Component::Normal(_)))
-                .collect()
-        })
-        .collect()
-}
 /// Unpack the missing layers of an image. The caller keeps `hold` alive.
 pub fn unpack(source: &Path, manifest: &Value, conf: &Value) -> Result<Vec<String>> {
     let layers = manifest["layers"].as_array().context("Missing layers")?;
@@ -266,20 +208,14 @@ pub fn unpack(source: &Path, manifest: &Value, conf: &Value) -> Result<Vec<Strin
     std::thread::scope(|scope| {
         let work = || -> Result<()> {
             while let Some(i) = missing.get(next.fetch_add(1, Ordering::Relaxed)) {
-                let blob = hash(&layers[*i]["digest"])?;
                 let stage = Stage::new(LAYERS)?;
-                let result = extract(
-                    &source.join("blobs/sha256").join(blob),
-                    layers[*i]["mediaType"].as_str().unwrap_or_default(),
-                    diffs[*i],
-                    &stage.0,
-                );
+                let result = extract::extract(source, &layers[*i], diffs[*i], &stage.0);
                 if result.is_err() {
                     // Do not begin further layers after a failure.
                     next.store(missing.len(), Ordering::Relaxed);
                 }
-                result?;
-                ready.lock().unwrap().insert(*i, stage);
+                let dirs = result?;
+                ready.lock().unwrap().insert(*i, (stage, dirs));
             }
             Ok(())
         };
@@ -296,15 +232,16 @@ pub fn unpack(source: &Path, manifest: &Value, conf: &Value) -> Result<Vec<Strin
             .collect::<Result<()>>()
     })?;
     // Bottom first, because a layer may inherit from those below it.
-    for (i, stage) in ready.into_inner().unwrap() {
+    for (i, (stage, list)) in ready.into_inner().unwrap() {
         let below = names[..i]
             .iter()
             .rev()
             .map(|n| base.join(n))
             .collect::<Vec<_>>();
         let root = stage.0.join("fs");
-        let list = listed(&fs::read(stage.0.join("list"))?);
+
         convert(&root, Path::new(""), &list, &below)?;
+        list.finish(&root)?;
         overlay::fix_root(&root)?;
         let dest = base.join(&names[i]);
         // Another import may have finished the same layer first.
@@ -354,13 +291,5 @@ mod tests {
         assert_ne!(one[1], b[..32]);
         assert!(one.iter().all(|n| valid(n)));
         assert!(!valid("../../etc"));
-    }
-    #[test]
-    fn directories_from_listing() {
-        let set = listed(b"./\n./etc/\nusr/bin/\nusr/bin/env\nodd\nname/\n");
-        for dir in ["", "etc", "usr/bin"] {
-            assert!(set.contains(Path::new(dir)), "{dir}");
-        }
-        assert!(!set.contains(Path::new("usr")) && !set.contains(Path::new("usr/bin/env")));
     }
 }

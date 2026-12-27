@@ -1,20 +1,119 @@
 //! A bridge lives in a dedicated namespace. The host routing table and
-//! firewall stay untouched. Only explicitly published TCP ports cross it.
+//! firewall stay untouched. Only explicitly published loopback ports cross it.
 use super::*;
 #[path = "core_egress.rs"]
 pub mod egress;
+#[path = "core_bridge_windows.rs"]
+pub mod windows;
 use std::{
-    net::{Ipv4Addr, TcpListener},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket},
     os::fd::AsRawFd,
 };
 
-pub fn port(raw: &str) -> Result<(u16, u16)> {
-    let raw = raw.strip_prefix("127.0.0.1:").unwrap_or(raw);
-    let raw = raw.strip_suffix("/tcp").unwrap_or(raw);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Port {
+    pub host: u16,
+    pub guest: u16,
+    udp: bool,
+    v6: bool,
+}
+impl Port {
+    pub fn key(self) -> (u16, bool, bool) {
+        (self.host, self.udp, self.v6)
+    }
+    fn ip(self) -> IpAddr {
+        if self.v6 {
+            Ipv6Addr::LOCALHOST.into()
+        } else {
+            Ipv4Addr::LOCALHOST.into()
+        }
+    }
+    pub fn metadata(self) -> Value {
+        json!([
+            self.host,
+            self.guest,
+            if self.udp { "udp" } else { "tcp" },
+            self.ip()
+        ])
+    }
+    fn stored(p: &Value) -> Result<Self> {
+        ensure!(
+            matches!(p.as_array().map(Vec::len), Some(2 | 4)),
+            "Invalid binding"
+        );
+        let host = serde_json::from_value::<u16>(p[0].clone())?;
+        let guest = serde_json::from_value::<u16>(p[1].clone())?;
+        ensure!(host > 0 && guest > 0, "Port zero is not supported");
+        let udp = match &p[2] {
+            Value::Null => false,
+            v if v == "tcp" => false,
+            v if v == "udp" => true,
+            _ => anyhow::bail!("Invalid protocol"),
+        };
+        let v6 = match &p[3] {
+            Value::Null => false,
+            v if v == "127.0.0.1" => false,
+            v if v == "::1" => true,
+            _ => anyhow::bail!("Invalid loopback address"),
+        };
+        Ok(Self {
+            host,
+            guest,
+            udp,
+            v6,
+        })
+    }
+}
+pub fn port(raw: &str) -> Result<Port> {
+    let (raw, protocol) = raw.split_once('/').unwrap_or((raw, "tcp"));
+    ensure!(matches!(protocol, "tcp" | "udp"), "Expected tcp or udp");
+    let v6 = raw.starts_with("[::1]:");
+    let raw = raw
+        .strip_prefix("[::1]:")
+        .or_else(|| raw.strip_prefix("127.0.0.1:"))
+        .unwrap_or(raw);
     let (host, guest) = raw.split_once(':').context("Expected HOST:CONTAINER")?;
-    let pair = (host.parse()?, guest.parse()?);
-    ensure!(pair.0 > 0 && pair.1 > 0, "Port zero is not supported");
-    Ok(pair)
+    ensure!(
+        [host, guest]
+            .iter()
+            .all(|p| p.bytes().all(|b| b.is_ascii_digit())),
+        "Only loopback port mappings are supported"
+    );
+    let (host, guest) = (host.parse()?, guest.parse()?);
+    ensure!(host > 0 && guest > 0, "Port zero is not supported");
+    Ok(Port {
+        host,
+        guest,
+        udp: protocol == "udp",
+        v6,
+    })
+}
+pub fn host_ip(p: &Value) -> &str {
+    p[3].as_str().unwrap_or("127.0.0.1")
+}
+pub fn display_ip(p: &Value) -> &str {
+    if host_ip(p) == "::1" {
+        "[::1]"
+    } else {
+        "127.0.0.1"
+    }
+}
+pub fn protocol(p: &Value) -> &str {
+    p[2].as_str().unwrap_or("tcp")
+}
+pub fn ipv6_of(meta: &Value, net: &str) -> Option<String> {
+    let link = if meta["NetworkMode"] == net {
+        meta
+    } else {
+        meta["Networks"]
+            .as_array()?
+            .iter()
+            .find(|v| v["Name"] == net)?
+    };
+    link["GlobalIPv6Address"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
 }
 fn endpoint(id: &str) -> String {
     format!("hatch-ep-{id}")
@@ -43,6 +142,7 @@ pub fn allocate(stage: &Path, nets: &[(&str, PathBuf)], id: &str) -> Result<Path
     let mut links = vec![];
     let mut subnets = vec![];
     let mut outgoing = false;
+    let mut egress6 = None;
     for (net, dir) in nets {
         let mut used = [false; 256];
         for other in references(NETWORK, net)? {
@@ -62,16 +162,31 @@ pub fn allocate(stage: &Path, nets: &[(&str, PathBuf)], id: &str) -> Result<Path
             "Networks share the subnet 10.89.{subnet}.0/24"
         );
         subnets.push(subnet);
-        links.push(
-            json!({"Name":net,"switch":net_id(dir)?,"address":format!("10.89.{subnet}.{slot}")}),
-        );
-        outgoing |= dir.join("egress").try_exists()?;
+        let outbound = dir.join("egress").try_exists()?;
+        let address6 = if dir.join("ipv6").try_exists()? {
+            let ip = ula(subnet, slot as u8).to_string();
+            fs::write(stage.join("ipv6"), "1")?;
+            if outbound && egress6.is_none() {
+                egress6 = Some(ip.clone());
+            }
+            Some(ip)
+        } else {
+            None
+        };
+        if outbound && dir.join("udp").try_exists()? {
+            fs::write(stage.join("udp"), "1")?;
+        }
+        links.push(json!({"Name":net,"switch":net_id(dir)?,"address":format!("10.89.{subnet}.{slot}"),"address6": address6}));
+        outgoing |= outbound;
     }
     let first = links.remove(0);
     write(
         &stage.join("bridge"),
-        &json!({"switch":first["switch"],"address":first["address"],"extra":links}),
+        &json!({"switch":first["switch"],"address":first["address"],"address6":first["address6"],"extra":links}),
     )?;
+    if let Some(ip) = egress6 {
+        fs::write(stage.join("egress6"), ip)?;
+    }
     if outgoing {
         fs::write(
             stage.join("egress"),
@@ -79,6 +194,9 @@ pub fn allocate(stage: &Path, nets: &[(&str, PathBuf)], id: &str) -> Result<Path
         )?;
     }
     Ok(net_path(&endpoint(id)))
+}
+pub fn ula(subnet: u8, slot: u8) -> Ipv6Addr {
+    Ipv6Addr::new(0xfd89, 0x6861, 0x7463, subnet.into(), 0, 0, 0, slot.into())
 }
 fn mac(addr: Ipv4Addr) -> String {
     let [a, b, c, d] = addr.octets();
@@ -152,7 +270,8 @@ fn links(dir: &Path, network: &Path) -> Result<Vec<Link>> {
     }
     Ok(out)
 }
-fn connect(ns: &str, id: &str, links: &[Link], egress: bool) -> Result<()> {
+fn connect(ns: &str, id: &str, links: &[Link], dir: &Path) -> Result<()> {
+    let egress = dir.join("egress").try_exists()?;
     let peer = format!("v{}", &id[..13]);
     let mut text = "link set lo up\n".to_owned();
     for (i, link) in links.iter().enumerate() {
@@ -165,9 +284,19 @@ fn connect(ns: &str, id: &str, links: &[Link], egress: bool) -> Result<()> {
             net_id(&link.network)?,
             link.address
         ));
+        if link.network.join("ipv6").try_exists()? {
+            let [_, _, subnet, slot] = link.address.octets();
+            text.push_str(&format!(
+                "addr add {}/64 dev eth{i} nodad\n",
+                ula(subnet, slot)
+            ));
+        }
     }
     if egress {
         text.push_str("route add default dev lo\n");
+        if dir.join("egress6").try_exists()? {
+            text.push_str("route add ::/0 dev lo\n");
+        }
     }
     batch(ns, &text)?;
     for link in links {
@@ -177,7 +306,7 @@ fn connect(ns: &str, id: &str, links: &[Link], egress: bool) -> Result<()> {
         )?;
     }
     if egress {
-        egress::redirect(ns)?;
+        egress::redirect(ns, dir)?;
     }
     Ok(())
 }
@@ -197,8 +326,7 @@ pub fn prepare(dir: &Path, network: &Path) -> Result<()> {
     let ns = endpoint(id);
     if !net_path(&ns).try_exists()? {
         add_namespace(&ns)?;
-        let egress = dir.join("egress").try_exists()?;
-        if let Err(e) = connect(&ns, id, &links, egress) {
+        if let Err(e) = connect(&ns, id, &links, dir) {
             let _ = ip(&["netns", "delete", &ns]);
             return Err(e);
         }
@@ -217,7 +345,7 @@ pub fn display(m: &Value) -> String {
         .as_array()
         .into_iter()
         .flatten()
-        .map(|p| format!("127.0.0.1:{}->{}/tcp", p[0], p[1]))
+        .map(|p| format!("{}:{}->{}/{}", display_ip(p), p[0], p[1], protocol(p)))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -235,17 +363,36 @@ pub fn publish(dir: &Path, id: &str) -> Result<Option<Proxy>> {
     if !dir.join("bridge").try_exists()? {
         return Ok(None);
     }
-    let ports: Vec<(u16, u16)> =
-        serde_json::from_value(read(&dir.join("meta"))?["Publish"].clone())?;
+    let meta = read(&dir.join("meta"))?;
+    let ports = meta["Publish"].as_array().context("Missing port list")?;
     if ports.is_empty() {
         return Ok(None);
     }
+    enum Bound {
+        Tcp(TcpListener, Option<windows::Published>),
+        Udp(UdpSocket),
+    }
     let mut sockets = Vec::new();
-    for (host, guest) in ports {
-        let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, host))
-            .with_context(|| format!("Cannot bind 127.0.0.1:{host}"))?;
-        socket.set_nonblocking(true)?;
-        sockets.push((socket, guest));
+    for data in ports {
+        let p = Port::stored(data)?;
+        let addr = SocketAddr::new(p.ip(), p.host);
+        let bound = if p.udp {
+            let socket =
+                UdpSocket::bind(addr).with_context(|| format!("Cannot bind {addr}/udp"))?;
+            socket.set_nonblocking(true)?;
+            Bound::Udp(socket)
+        } else {
+            let socket =
+                TcpListener::bind(addr).with_context(|| format!("Cannot bind {addr}/tcp"))?;
+            socket.set_nonblocking(true)?;
+            // Only advertise a port after acquiring its real loopback listener.
+            // Linux networking stays available if the Windows helper is absent.
+            let local = (!p.v6)
+                .then(|| windows::Published::bind(p.host).ok())
+                .flatten();
+            Bound::Tcp(socket, local)
+        };
+        sockets.push((bound, SocketAddr::new(p.ip(), p.guest)));
     }
     let file = File::open(net_path(&endpoint(id)))?;
     let (ready, rx) = std::sync::mpsc::sync_channel(1);
@@ -263,8 +410,17 @@ pub fn publish(dir: &Path, id: &str) -> Result<Option<Proxy>> {
                 .build()?;
             rt.block_on(async move {
                 for (socket, port) in sockets {
-                    let listener = tokio::net::TcpListener::from_std(socket)?;
-                    tokio::spawn(relay(listener, port));
+                    match socket {
+                        Bound::Tcp(listener, local) => {
+                            if let Some(local) = local {
+                                tokio::spawn(local.serve(port));
+                            }
+                            tokio::spawn(relay(tokio::net::TcpListener::from_std(listener)?, port))
+                        }
+                        Bound::Udp(udp) => {
+                            tokio::spawn(udp_relay(tokio::net::UdpSocket::from_std(udp)?, port))
+                        }
+                    };
                 }
                 let _ = ready.send(Ok(()));
                 let _ = shutdown.await;
@@ -280,21 +436,24 @@ pub fn publish(dir: &Path, id: &str) -> Result<Option<Proxy>> {
 }
 // Do not replay any payload. Retry only a refused TCP handshake while
 // the container's server is binding after start or restart.
-async fn dial(port: u16) -> std::io::Result<tokio::net::TcpStream> {
+async fn dial(port: SocketAddr) -> std::io::Result<tokio::net::TcpStream> {
     let start = Instant::now();
+    let mut retry_ms = 1;
     loop {
-        match tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await {
+        match tokio::net::TcpStream::connect(port).await {
             Err(e)
                 if e.kind() == std::io::ErrorKind::ConnectionRefused
                     && start.elapsed() < Duration::from_secs(2) =>
             {
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                // A newly launched listener is often only a few milliseconds away.
+                tokio::time::sleep(Duration::from_millis(retry_ms)).await;
+                retry_ms = (retry_ms * 2).min(25);
             }
             result => return result,
         }
     }
 }
-async fn relay(listener: tokio::net::TcpListener, port: u16) {
+async fn relay(listener: tokio::net::TcpListener, port: SocketAddr) {
     let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(128));
     loop {
         let Ok(permit) = slots.clone().acquire_owned().await else {
@@ -312,6 +471,57 @@ async fn relay(listener: tokio::net::TcpListener, port: u16) {
         });
     }
 }
+// One connected socket in the guest per host peer. Never send a reply to
+// anyone other than its originating loopback client. Polling is bounded by
+// the peer limit, and inactive reply sockets expire with the session.
+async fn udp_relay(socket: tokio::net::UdpSocket, guest: SocketAddr) {
+    use std::{collections::HashMap, sync::Arc};
+    use tokio::net::UdpSocket;
+    let socket = Arc::new(socket);
+    let mut clients: HashMap<SocketAddr, (Arc<UdpSocket>, Instant, tokio::task::JoinHandle<()>)> =
+        HashMap::new();
+    let mut sweep = tokio::time::interval(Duration::from_secs(2));
+    let mut buf = vec![0u8; 65536];
+    loop {
+        tokio::select! {
+            _=sweep.tick()=>{
+                clients.retain(|_,(_,last,task)|{
+                    if last.elapsed()>=Duration::from_secs(30) || task.is_finished(){task.abort();false}else{true}
+                });
+            },
+            message=socket.recv_from(&mut buf)=>{
+                let Ok((n,peer))=message else {tokio::time::sleep(Duration::from_millis(50)).await; continue};
+                if !peer.ip().is_loopback(){continue;}
+                let room=clients.len()<128;
+                let (upstream,last,_) = match clients.entry(peer){
+                    std::collections::hash_map::Entry::Occupied(entry)=>entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry)=>{
+                        if !room {continue;}
+                        let Ok(s)=UdpSocket::bind(SocketAddr::new(guest.ip(),0)).await else {continue;};
+                        if s.connect(guest).await.is_err() {continue;}
+                        let s=Arc::new(s);
+                        let incoming=s.clone();
+                        let response=socket.clone();
+                        let task=tokio::spawn(async move{
+                            let mut chunk=vec![0u8;65536];
+                            loop {
+                                match incoming.recv(&mut chunk).await {
+                                    Ok(n)=>{let _=response.send_to(&chunk[..n],peer).await;},
+                                    Err(e) if e.kind()==std::io::ErrorKind::ConnectionRefused=>continue,
+                                    Err(_)=>return,
+                                }
+                            }
+                        });
+                        entry.insert((s,Instant::now(),task))
+                    }
+                };
+                *last=Instant::now();
+                let _=upstream.send(&buf[..n]).await;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,9 +530,48 @@ mod tests {
         assert_eq!(mac(Ipv4Addr::new(10, 89, 0, 17)), "02:42:0a:59:00:11");
     }
     #[test]
+    fn protocol_and_host_are_independent() -> Result<()> {
+        let mut keys = std::collections::BTreeSet::new();
+        for raw in [
+            "8080:80",
+            "8080:80/udp",
+            "[::1]:8080:80",
+            "[::1]:8080:80/udp",
+        ] {
+            let p = port(raw)?;
+            assert!(keys.insert(p.key()));
+            assert_eq!(p, Port::stored(&p.metadata())?);
+        }
+        assert_eq!(Port::stored(&json!([8080, 80]))?, port("8080:80")?);
+        assert_eq!(
+            display(&json!({"Publish":[[80,40],[80,44,"udp","::1"]]})),
+            "127.0.0.1:80->40/tcp, [::1]:80->44/udp"
+        );
+        assert!(Port::stored(&json!([80, 40, "tcp", "0.0.0.0"])).is_err());
+        Ok(())
+    }
+    #[test]
+    fn ula_is_scoped_to_each_link() {
+        assert_eq!(ula(17, 42).to_string(), "fd89:6861:7463:11::2a");
+        let m = json!({"NetworkMode":"one","GlobalIPv6Address":"fd89:6861:7463::2","Networks":[{"Name":"two","GlobalIPv6Address":"fd89:6861:7463:1::3"}]});
+        assert_eq!(ipv6_of(&m, "one"), Some(ula(0, 2).to_string()));
+        assert_eq!(ipv6_of(&m, "two"), Some(ula(1, 3).to_string()));
+        assert_eq!(ipv6_of(&m, "three"), None);
+    }
+    #[test]
     fn local_only() {
-        assert_eq!(port("127.0.0.1:8080:80/tcp").unwrap(), (8080, 80));
-        for bad in ["0.0.0.0:8080:80", "80:0", "1:65536", "80:53/udp", "80"] {
+        assert_eq!(
+            port("127.0.0.1:8080:80/tcp").unwrap().key(),
+            (8080, false, false)
+        );
+        for bad in [
+            "0.0.0.0:8080:80",
+            "80:0",
+            "1:65536",
+            "80:53/sctp",
+            "[::]:80:53",
+            "80",
+        ] {
             assert!(port(bad).is_err())
         }
     }

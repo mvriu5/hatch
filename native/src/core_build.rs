@@ -1,40 +1,43 @@
-//! Export one local Dockerfile directly to an OCI layout using an isolated
-//! BuildKit worker. No shared daemon, image namespace or long-lived socket.
+//! Dockerfile and Hatchfile builds with the local OCI runtime.
+#[path = "core_build_native.rs"]
+pub(super) mod native;
+#[path = "core_build_network.rs"]
+mod network;
 use super::*;
-struct Worker(std::process::Child);
-impl Drop for Worker {
-    fn drop(&mut self) {
-        if !matches!(self.0.try_wait(), Ok(Some(_))) {
-            // SAFETY: this is our unreaped child, so its PID cannot be reused.
-            unsafe {
-                libc::kill(self.0.id() as i32, libc::SIGTERM);
-            }
-            for _ in 0..100 {
-                if matches!(self.0.try_wait(), Ok(Some(_))) {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            let _ = self.0.kill();
-        }
-        let _ = self.0.wait();
-    }
-}
-pub(crate) fn tool(name: &str) -> Result<Command> {
-    for path in [
-        "/usr/bin",
-        "/usr/local/bin",
-        "/opt/hatch/buildkit/bin",
-        "/opt/hatch/tools-2.4.4/bin",
-    ] {
-        let p = Path::new(path).join(name);
-        if p.is_file() {
-            return Ok(Command::new(p));
+use std::collections::BTreeMap;
+pub(crate) fn parse_secret(raw: &str) -> Result<(String, PathBuf)> {
+    let (mut id, mut src) = (None, None);
+    for field in raw.split(',') {
+        match field.split_once('=') {
+            Some(("type", "file")) => {}
+            Some(("id", v)) if id.is_none() => id = Some(v),
+            Some(("src" | "source", v)) if src.is_none() => src = Some(v),
+            _ => anyhow::bail!("Use --secret id=NAME,src=FILE"),
         }
     }
-    anyhow::bail!("Install BuildKit ({name} missing)")
+    let id = id.context("Secret ID required")?;
+    ensure!(
+        !id.is_empty()
+            && id.len() <= 128
+            && !matches!(id, "." | "..")
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+        "Invalid secret ID"
+    );
+    let file = compose::path_arg(src.unwrap_or(id))?
+        .canonicalize()
+        .context("Secret source unavailable")?;
+    ensure!(file.is_file(), "Expected a regular secret file");
+    Ok((id.into(), file))
 }
+
 pub struct Recipe {
+    pub no_cache: bool,
+    pub secrets: BTreeMap<String, PathBuf>,
+    pub pull: bool,
+    pub outbound: bool,
+    pub labels: Vec<(String, String)>,
     pub context: PathBuf,
     /// Relative to the context.
     pub dockerfile: Option<String>,
@@ -45,16 +48,44 @@ impl Recipe {
     pub fn parse(args: &[String]) -> Result<(String, Self)> {
         let mut tag = None;
         let mut recipe = Self {
+            no_cache: false,
+            secrets: BTreeMap::new(),
+            pull: false,
+            outbound: false,
+            labels: vec![],
             context: PathBuf::new(),
             dockerfile: None,
             args: vec![],
             target: None,
         };
-        let mut it = args.iter().peekable();
+        let mut words = Vec::new();
+        let mut options = true;
+        for word in args {
+            if word == "--" {
+                options = false
+            }
+            if options
+                && word.starts_with("--")
+                && let Some((flag, val)) = word.split_once('=')
+            {
+                words.extend([flag.to_string(), val.to_string()]);
+            } else {
+                words.push(word.clone());
+            }
+        }
+        let mut it = words.iter().peekable();
         while it.peek().is_some_and(|a| a.starts_with('-')) {
             let flag = it.next().unwrap();
             if flag == "--" {
                 break;
+            }
+            if flag == "--pull" {
+                recipe.pull = true;
+                continue;
+            }
+            if flag == "--no-cache" {
+                recipe.no_cache = true;
+                continue;
             }
             let value = it
                 .next()
@@ -62,6 +93,30 @@ impl Recipe {
             match flag.as_str() {
                 "-t" | "--tag" => tag = Some(value.clone()),
                 "-f" | "--file" => recipe.dockerfile = Some(value.clone()),
+                "--builder" => ensure!(
+                    matches!(value.as_str(), "native" | "auto"),
+                    "Hatch builds natively. Use --builder native or omit the option"
+                ),
+                "--network" => {
+                    recipe.outbound = match value.as_str() {
+                        "none" => false,
+                        "outbound" => true,
+                        _ => anyhow::bail!("Use --network none or outbound"),
+                    }
+                }
+                "--secret" => {
+                    let (id, path) = parse_secret(value)?;
+                    ensure!(
+                        recipe.secrets.insert(id, path).is_none(),
+                        "Duplicate secret ID"
+                    );
+                }
+                "--label" => {
+                    let (k, v) = value.split_once('=').unwrap_or((value, ""));
+                    ensure!(!k.is_empty(), "Missing label name");
+                    recipe.labels.push((k.into(), v.into()));
+                }
+                "--platform" => ensure!(value == "linux/amd64", "Only linux/amd64 is supported"),
                 "--target" => recipe.target = Some(value.clone()),
                 "--build-arg" => {
                     let (k, v) = value.split_once('=').context("Use --build-arg KEY=value")?;
@@ -87,77 +142,136 @@ pub fn build(image: &str, recipe: &Recipe) -> Result<()> {
     );
     let context = recipe.context.canonicalize()?;
     let file = context
-        .join(recipe.dockerfile.as_deref().unwrap_or("Dockerfile"))
+        .join(recipe.dockerfile.as_deref().unwrap_or_else(|| {
+            if !context.join("Dockerfile").exists() && context.join("Hatchfile").is_file() {
+                "Hatchfile"
+            } else {
+                "Dockerfile"
+            }
+        }))
         .canonicalize()
         .context("Expected a local Dockerfile")?;
     ensure!(file.is_file(), "Expected a local Dockerfile");
-    let folder = file.parent().context("Invalid Dockerfile")?;
-    let name = file
-        .file_name()
-        .and_then(|n| n.to_str())
-        .context("Invalid Dockerfile name")?;
+    if !recipe.secrets.is_empty() {
+        compose::context::Ignore::load(recipe)?;
+    }
+    let _lease = cache::build_lease()?;
     mkdir(Path::new(ROOT))?;
     mkdir(Path::new(LIVE))?;
     let tmp = Stage::new(ROOT)?;
-    let runtime = Stage::new(LIVE)?;
-    let (_cache, state) = cache::builds()?;
-    let socket = runtime.0.join("build.sock");
-    let address = format!("unix://{}", socket.display());
     let layout = tmp.0.join("layout");
-    let mut client = tool("buildctl")?;
-    let mut worker = Worker(
-        tool("buildkitd")?
-            .args(["--addr", &address, "--root"])
-            .arg(state)
-            .args([
-                "--containerd-worker=false",
-                "--oci-worker=true",
-                "--oci-worker-binary",
-                isolated::CRUN,
-                "--oci-worker-gc",
-                "--oci-worker-gc-keepstorage",
-                "2000,2000,10000",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .spawn()?,
-    );
-    for _ in 0..400 {
-        ensure!(worker.0.try_wait()?.is_none(), "BuildKit worker exited");
-        if socket.exists() {
-            break;
+    let plan = native::plan(&file, recipe)?;
+    plan.ensure_bases(recipe.pull)?;
+    // Only selected local dependencies participate. Never delay a container
+    // start or scan unrelated tags to upgrade an old store.
+    for base in plan.bases() {
+        let started = Instant::now();
+        match migrate_image::automatic(base) {
+            Ok(true) => eprintln!(
+                "Migrated {base} to OCI layers in {:.3} ms",
+                started.elapsed().as_secs_f64() * 1000.0
+            ),
+            Ok(false) => {}
+            Err(err) => eprintln!("Keeping existing image {base} for this build: {err:#}"),
         }
-        std::thread::sleep(Duration::from_millis(25));
     }
-    ensure!(socket.exists(), "BuildKit startup timed out");
-    let opts = recipe
-        .args
+    let key = if !recipe.outbound && recipe.secrets.is_empty() {
+        plan.cache_key(recipe, &tmp.0).ok().flatten()
+    } else {
+        None
+    };
+    if !recipe.no_cache
+        && !recipe.pull
+        && let Some(id) = &key
+        && cached(image, id).unwrap_or(false)
+    {
+        println!("{image} is up to date (native cache)");
+        return Ok(());
+    }
+    native::execute(&plan, recipe, &tmp.0, &layout)?;
+    if key.is_some() && key != plan.cache_key(recipe, &tmp.0).ok().flatten() {
+        anyhow::bail!("The build context or base image changed during the build. Retry the build")
+    }
+    publish(image, &layout)?;
+    // Keep the original OCI blobs available for push. The tag remains usable
+    // even if the optional download cache cannot retain the exported blobs.
+    if let Err(e) = remember(&layout) {
+        eprintln!("Build complete, cannot cache output for push: {e:#}");
+    } else if let Some(key) = key
+        && let Err(e) = record(image, &key, &layout)
+    {
+        eprintln!("Build complete, could not save native cache key: {e:#}");
+    }
+    Ok(())
+}
+
+fn record(tag: &str, key: &str, layout: &Path) -> Result<()> {
+    let index = read(&layout.join("index.json"))?;
+    let hash = image::digest(&index["manifests"][0])?;
+    let _guard = catalog()?;
+    let path = image::find(tag)?;
+    let data = read(&path.join("image"))?;
+    if data["manifest"] == hash {
+        write(
+            &path.join("native-build"),
+            &json!({"key":key,"manifest":hash}),
+        )?;
+    }
+    Ok(())
+}
+
+fn cached(tag: &str, key: &str) -> Result<bool> {
+    let path = image::find(tag)?;
+    let memo = read(&path.join("native-build"))?;
+    if memo["key"] != key {
+        return Ok(false);
+    }
+    let info = read(&path.join("image"))?;
+    let hash = info["manifest"].as_str().context("Missing manifest")?;
+    if !identity::full_id(hash) || memo["manifest"] != hash {
+        return Ok(false);
+    }
+    let (_lock, dir) = cache::layers()?;
+    let blobs = dir.join("sha256");
+    let manifest = read(&blobs.join(hash))?;
+    for d in manifest["layers"]
+        .as_array()
+        .context("Invalid manifest")?
         .iter()
-        .map(|(k, v)| format!("build-arg:{k}={v}"))
-        .chain(recipe.target.iter().map(|t| format!("target={t}")))
-        .flat_map(|o| ["--opt".to_owned(), o]);
-    if registry::dir().join("config.json").is_file() {
-        client.env("DOCKER_CONFIG", registry::dir());
+        .chain([&manifest["config"]])
+    {
+        if !blobs.join(image::digest(d)?).is_file() {
+            return Ok(false);
+        }
     }
-    client.current_dir(context).args([
-        "--addr",
-        &address,
-        "build",
-        "--frontend",
-        "dockerfile.v0",
-        "--local",
-        "context=.",
-        "--local",
-        &format!("dockerfile={}", folder.display()),
-        "--opt",
-        &format!("filename={name}"),
-        "--opt",
-        "platform=linux/amd64",
-        "--output",
-        &format!("type=oci,tar=false,dest={},name={image}", layout.display()),
-    ]);
-    check(client.args(opts))?;
-    drop(worker);
+    Ok(true)
+}
+
+fn remember(layout: &Path) -> Result<()> {
+    let (lock, path) = cache::layers()?;
+    let dir = path.join("sha256");
+    mkdir(&dir)?;
+    let mut used = Vec::new();
+    for item in fs::read_dir(layout.join("blobs/sha256"))? {
+        let item = item?;
+        let hash = item
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("Bad blob name"))?;
+        ensure!(
+            identity::full_id(&hash) && item.file_type()?.is_file(),
+            "Invalid output blob"
+        );
+        match fs::hard_link(item.path(), dir.join(&hash)) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            result => result?,
+        }
+        used.push(hash);
+    }
+    cache::used(lock, &used)
+}
+
+fn publish(image: &str, layout: &Path) -> Result<()> {
     let index = read(&layout.join("index.json"))?;
     let entries = index["manifests"]
         .as_array()
@@ -171,7 +285,8 @@ pub fn build(image: &str, recipe: &Recipe) -> Result<()> {
             .context("Invalid build digest")?;
         let manifest = read(&layout.join("blobs/sha256").join(hash))?;
         let id = &manifest["config"]["digest"];
-        if id.is_string() && read(&old.join("image"))?["info"][0]["Id"] == *id {
+        let previous = read(&old.join("image"))?;
+        if id.is_string() && previous["info"][0]["Id"] == *id && previous["manifest"] == hash {
             println!("{image} is up to date");
             return Ok(());
         }

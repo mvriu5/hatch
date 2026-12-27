@@ -6,11 +6,11 @@ $pipe = 'npipe:////./pipe/hatch-ubuntu'
 $name = 'hatch-check-' + [guid]::NewGuid().ToString('N')
 $image = 'nginx:1.31.10-alpine-otel'
 $context = docker context show
-$server = Start-Process -FilePath $engine -ArgumentList serve -PassThru -WindowStyle Hidden
+$server = Start-Process -FilePath $engine -ArgumentList @('docker','serve') -PassThru -WindowStyle Hidden
 $created = $false
 try {
     for ($i=0; $i -lt 100; $i++) {
-        if ($server.HasExited) { throw 'Server exited. Stop any existing hatch serve before testing.' }
+        if ($server.HasExited) { throw 'Server exited. Stop any existing hatch docker serve before testing.' }
         if ([System.IO.Directory]::GetFiles('\\.\pipe\') -contains '\\.\pipe\hatch-ubuntu') { break }
         Start-Sleep -Milliseconds 250
     }
@@ -23,9 +23,9 @@ try {
         $desktop = docker --context desktop-linux info --format '{{.ID}}'
         if ($LASTEXITCODE -or $desktop -eq $id) { throw 'Desktop comparison failed' }
     }
-    & $engine status
+    & $engine docker managed status
     if ($LASTEXITCODE) { throw 'Status failed' }
-    $result = & $engine run $name $image sleep 120
+    $result = & $engine docker managed run $name $image sleep 120
     $code = $LASTEXITCODE
     $created = [bool]($result -match '^created [0-9a-f]{64}$')
     $result
@@ -46,16 +46,16 @@ try {
     if (!$exec.WaitForExit(10000)) { $exec.Kill(); throw 'Exec timeout' }
     if ($exec.ExitCode) { throw 'Exec failed' }
     'Exec completed'
-    & $engine stop $name
+    & $engine docker managed stop $name
     if ($LASTEXITCODE) { throw 'Stop failed' }
-    & $engine start $name
+    & $engine docker managed start $name
     if ($LASTEXITCODE) { throw 'Restart failed' }
-    & $engine ps
+    & $engine docker managed ps
     if ($LASTEXITCODE) { throw 'List failed' }
 } finally {
     if ($created) {
-        & $engine stop $name
-        & $engine rm $name
+        & $engine docker managed stop $name
+        & $engine docker managed rm $name
         if ($LASTEXITCODE) { Write-Warning "Check $name manually" }
     }
     if (!$server.HasExited) { $server.Kill(); $server.WaitForExit() }

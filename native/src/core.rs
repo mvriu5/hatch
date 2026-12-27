@@ -8,6 +8,10 @@ use std::{
     process::Stdio,
     time::{Duration, Instant},
 };
+#[path = "core_api.rs"]
+mod api;
+#[path = "core_api_io.rs"]
+mod api_io;
 #[path = "core_build.rs"]
 pub(crate) mod builder;
 #[path = "core_cache.rs"]
@@ -26,8 +30,11 @@ pub mod init;
 mod layers;
 #[path = "core_logs.rs"]
 mod logs;
+#[cfg(feature = "legacy-migration")]
 #[path = "core_migrate.rs"]
 mod migrate;
+#[path = "core_migrate_image.rs"]
+mod migrate_image;
 #[path = "core_once.rs"]
 mod once;
 #[path = "core_overlay.rs"]
@@ -36,15 +43,19 @@ mod overlay;
 mod policy;
 #[path = "core_process.rs"]
 mod process;
+#[path = "core_ready.rs"]
+mod ready;
 #[path = "core_registry.rs"]
 mod registry;
 #[path = "core_resources.rs"]
 mod resources;
 #[path = "core_sync.rs"]
 mod sync;
+#[path = "core_system.rs"]
+mod system;
 pub use cli::{dispatch, run};
 const ROOT: &str = "/var/lib/hatch/core";
-const BASE: &str = "/var/lib/hatch/core/containers";
+pub(crate) const BASE: &str = "/var/lib/hatch/core/containers";
 const IMAGES: &str = "/var/lib/hatch/core/images";
 const LIVE: &str = "/run/hatch-core";
 pub fn dev_create(reference: &str, args: &[String]) -> Result<String> {
@@ -163,6 +174,12 @@ fn write(file: &Path, data: &Value) -> Result<()> {
     }
     Ok(())
 }
+/// Never trust a cached mapping across deletes and renames.
+pub(crate) fn matches_name(id: &str, key: &str) -> bool {
+    identity::full_id(id)
+        && identity::routable_name(key)
+        && read(&Path::new(BASE).join(id).join("meta")).is_ok_and(|meta| meta["name"] == key)
+}
 pub fn resolve(key: &str) -> Result<Option<String>> {
     if identity::full_id(key) {
         return Ok(Path::new(BASE).join(key).is_dir().then(|| key.to_owned()));
@@ -179,8 +196,11 @@ pub fn resolve(key: &str) -> Result<Option<String>> {
         }
         return Ok(None);
     }
-    for (dir, meta) in entries(BASE, "meta")? {
-        if meta["name"] == key {
+    // Stop on the first exact match instead of materializing every record.
+    for dir in dirs(BASE)? {
+        if let Some(meta) = present(&dir, read(&dir.join("meta")))?
+            && meta["name"] == key
+        {
             return Ok(Some(
                 dir.file_name().unwrap().to_string_lossy().into_owned(),
             ));
@@ -291,16 +311,14 @@ pub fn monitor(id: &str, token: &str) -> Result<()> {
             .arg(id);
         overlay::attach(&mut run, &dir)?;
         let meta = read(&dir.join("meta"))?;
-        // The write end stays open here, so the process never reads an end of file.
-        let _input = if meta["StdinOpen"] == true {
-            let (reader, writer) = std::io::pipe()?;
-            run.stdin(reader);
-            Some(writer)
-        } else {
-            None
-        };
-        logs::watch(&dir, meta["LogMax"].as_u64().unwrap_or(logs::LIMIT));
-        let outcome = policy::supervise(&mut run, &dir, id, token);
+        let input = api_io::input(&mut run, &dir, token, &meta)?;
+        let output = api_io::record(&mut run, &dir, &meta)?;
+        let outcome = policy::supervise(&mut run, &dir, id, token, &meta);
+        drop(run);
+        drop(input);
+        if let Some(output) = output {
+            output.finish();
+        }
         if let Some(outgoing) = outgoing {
             outgoing.stop()
         }
@@ -321,6 +339,12 @@ pub fn monitor(id: &str, token: &str) -> Result<()> {
         None
     };
     if read(&dir.join("state"))?["Token"] == token {
+        if dir.join("api-logs").is_file() {
+            let _ = write(
+                &dir.join("api-exit"),
+                &json!({"Token":token,"StatusCode":code}),
+            );
+        }
         write(
             &dir.join("state"),
             &json!({"Status":"exited","Running":false,"Pid":0,"ExitCode":code,"Restarting":retry.is_some(),"Boot":start["Boot"],"StartedAt":start["StartedAt"],"FinishedAt":logger::timestamp()?,"Token":token}),
@@ -330,6 +354,31 @@ pub fn monitor(id: &str, token: &str) -> Result<()> {
     result?;
     if let Some(n) = retry {
         policy::restart(&dir, id, token, n, begin.elapsed())?;
+    } else if dir.join("auto-remove").exists() && pidfile.exists() {
+        // Never remove a newer generation of a restarted container.
+        let Ok(guard) = File::open(&dir) else {
+            return Ok(());
+        };
+        guard.lock()?;
+        if read(&dir.join("state")).is_ok_and(|s| s["Token"] == token && s["Status"] == "exited") {
+            let exit = Path::new(LIVE).join(format!("{id}.exit"));
+            write(&exit, &json!({"StatusCode":code,"Token":token}))?;
+            change_locked("rm-volumes", id, None, guard)?;
+            if let Ok(entries) = fs::read_dir(LIVE) {
+                for e in entries.flatten() {
+                    if e.file_name()
+                        .to_str()
+                        .and_then(|s| s.strip_suffix(".exit"))
+                        .is_some_and(identity::full_id)
+                        && e.metadata()
+                            .and_then(|m| m.modified())
+                            .is_ok_and(|t| t.elapsed().is_ok_and(|d| d.as_secs() > 3600))
+                    {
+                        let _ = fs::remove_file(e.path());
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -339,6 +388,7 @@ pub(crate) fn policy_start(id: &str, pid: u32) -> bool {
             .is_ok_and(|s| s["Pid"] == pid && s["PolicyStart"] == true)
 }
 fn start(id: &str, dir: &Path, policy: bool) -> Result<()> {
+    let started = Instant::now();
     ensure!(
         isolated::crun_available(),
         "Core requires the pinned crun runtime on a supported host"
@@ -390,7 +440,10 @@ fn start(id: &str, dir: &Path, policy: bool) -> Result<()> {
     let mut monitor = Command::new("/proc/self/exe");
     if !dir.join("network").try_exists()? {
         device_cache::attach(&mut monitor);
+    } else {
+        device_cache::attach_networked(&mut monitor);
     }
+    let prepared = started.elapsed();
     let mut child = monitor
         .args(["core-monitor", id, &token])
         .current_dir(dir)
@@ -399,40 +452,26 @@ fn start(id: &str, dir: &Path, policy: bool) -> Result<()> {
         .stderr(log)
         .process_group(0)
         .spawn()?;
-    let begin = Instant::now();
-    // crun publishes the PID near the end of setup. Do not accept an empty
-    // file or pay a full millisecond tick after the init process is ready.
-    let pid = loop {
-        if let Ok(raw) = fs::read_to_string(&pidfile)
-            && let Ok(n) = raw.trim().parse::<u32>()
-            && n > 1
-        {
-            break Some(n);
-        }
-        let elapsed = begin.elapsed();
-        if elapsed >= Duration::from_secs(5)
-            || (elapsed >= Duration::from_millis(10)
-                && (failed.exists() || child.try_wait()?.is_some()))
-        {
-            break None;
-        }
-        // Back off during namespace and mount setup. Keep polling tight only
-        // near the expected handoff and avoid a busy loop under contention.
-        let micros = match elapsed.as_millis() {
-            0..=12 => 1500,
-            13..=50 => 150,
-            _ => 1000,
-        };
-        std::thread::sleep(Duration::from_micros(micros));
-    };
+    let spawned = started.elapsed();
+    let pid = ready::wait(&pidfile, &failed, &mut child);
+    let published = started.elapsed();
     std::thread::spawn(move || {
         let _ = child.wait();
     });
-    let pid = pid.with_context(|| format!("Core launch failed. See hatch core logs {id}"))?;
+    let pid = pid?.with_context(|| format!("Core launch failed. See hatch core logs {id}"))?;
     write(
         &dir.join("state"),
         &json!({"Status":"running","Running":true,"Pid":pid,"StartedAt":time,"Token":token,"ExitCode":0,"PolicyStart":policy,"HasHealth":health,"Boot":boot}),
     )?;
+    if std::env::var_os("HATCH_TRACE_START").is_some() {
+        eprintln!(
+            "start_us prepare={} spawn={} monitor_and_crun={} commit={}",
+            prepared.as_micros(),
+            (spawned - prepared).as_micros(),
+            (published - spawned).as_micros(),
+            (started.elapsed() - published).as_micros()
+        );
+    }
     Ok(())
 }
 /// How long a container may take to react to its stop signal.
@@ -495,7 +534,11 @@ pub fn mutate(op: &str, id: &str) -> Result<()> {
 fn change(op: &str, id: &str, limit: Option<Duration>) -> Result<()> {
     ensure!(identity::full_id(id), "Invalid Core id");
     let dir = Path::new(BASE).join(id);
-    let _lock = lock(&dir)?;
+    let guard = lock(&dir)?;
+    change_locked(op, id, limit, guard)
+}
+fn change_locked(op: &str, id: &str, limit: Option<Duration>, _guard: File) -> Result<()> {
+    let dir = Path::new(BASE).join(id);
     if matches!(op, "start" | "wake" | "restart") {
         for file in ["manual-stop", "restarts"] {
             let p = dir.join(file);
@@ -525,14 +568,14 @@ fn change(op: &str, id: &str, limit: Option<Duration>) -> Result<()> {
             st["Paused"] = json!(pause);
             write(&dir.join("state"), &st)?;
         }
-        "rm" | "force-rm" => {
+        "rm" | "force-rm" | "rm-volumes" | "force-rm-volumes" => {
             ensure!(
                 !dirs(BASE)?
                     .iter()
                     .any(|p| read(&p.join("meta")).is_ok_and(|m| m["NetworkOwner"] == id)),
                 "Network namespace still shared"
             );
-            if op == "force-rm" && state(&dir)?["Running"] == true {
+            if op.starts_with("force-rm") && state(&dir)?["Running"] == true {
                 stop(id, &dir, true, limit)?;
             }
             ensure!(state(&dir)?["Running"] != true, "Stop the container first");
@@ -546,10 +589,40 @@ fn change(op: &str, id: &str, limit: Option<Duration>) -> Result<()> {
                 fs::remove_file(pidfile)?;
             }
             resources::bridge::detach(&dir, id)?;
+            let owned = if op.ends_with("-volumes") {
+                resources::mounts(&read(&dir.join("meta"))?)
+                    .iter()
+                    .filter_map(|m| m["Name"].as_str().map(str::to_owned))
+                    .collect::<Vec<_>>()
+            } else {
+                vec![]
+            };
             let trash = Path::new(BASE).join(format!(".removed-{id}"));
             let image = fs::read_to_string(dir.join("lower")).ok();
             fs::rename(&dir, &trash)?;
             fs::remove_dir_all(trash)?;
+            if !owned.is_empty() {
+                let _guard = catalog()?;
+                for name in owned {
+                    if !name.strip_prefix("anon-").is_some_and(identity::full_id) {
+                        continue;
+                    }
+                    let volume = Path::new(ROOT).join("volumes").join(&name);
+                    if fs::read_to_string(volume.join("anonymous-owner"))
+                        .is_ok_and(|owner| owner == id)
+                        && !entries(BASE, "meta")?.iter().any(|(_, meta)| {
+                            resources::mounts(meta).iter().any(|m| m["Name"] == name)
+                        })
+                    {
+                        let retired = Stage(
+                            Path::new(ROOT)
+                                .join("volumes")
+                                .join(format!(".removed-{}", random_id()?)),
+                        );
+                        fs::rename(&volume, &retired.0)?;
+                    }
+                }
+            }
             if let Some(image) = image {
                 overlay::collect(&image)?;
             }

@@ -246,7 +246,7 @@ The medians differ by 0.5 to 2.8 ms, which is within the spread of each build. T
 
 ## Development
 
-Run the Core checks as Ubuntu root with `bash scripts/core-checks.sh`. They need the images `busybox:1.37`, `nginx:1.31.10-alpine-otel` and `docker.io/library/postgres:16-alpine` in Core, plus BuildKit. Each check runs in its own temporary catalog, so existing containers stay untouched. Set `HATCH_BIN` to test a worker before installing it. `core-upgrade.sh` compares against an earlier worker in `OLD_BIN`.
+Run the Core checks as Ubuntu root with `bash scripts/core-checks.sh`. They need the images `busybox:1.37`, `nginx:1.31.10-alpine-otel` and `docker.io/library/postgres:16-alpine` in Core. Each check runs in its own temporary catalog, so existing containers stay untouched. Set `HATCH_BIN` to test a worker before installing it. `core-upgrade.sh` compares against an earlier worker in `OLD_BIN`.
 
 ~~~powershell
 cargo fmt --check

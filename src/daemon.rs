@@ -7,13 +7,38 @@ use tokio::sync::{Mutex, Semaphore};
 /// pipe keeps the same user-only access rules under every name.
 static NAME: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     let name = std::env::var("HATCH_PIPE").unwrap_or_default();
-    let valid = (1..=64).contains(&name.len())
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-    format!(
-        r"\\.\pipe\{}",
-        if valid { &name } else { "wsl-inventory-v1" }
-    )
+    let suffix = pipe_suffix(&name, &DISTRO);
+    format!(r"\\.\pipe\{suffix}")
 });
+
+fn pipe_suffix(name: &str, distro: &str) -> String {
+    if valid_pipe(name) {
+        name.to_owned()
+    } else if distro.eq_ignore_ascii_case("Ubuntu") {
+        "wsl-inventory-v1".into()
+    } else {
+        format!("wsl-inventory-v1-{distro}")
+    }
+}
+fn valid_pipe(name: &str) -> bool {
+    (1..=64).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+/// A custom worker must never mutate containers via the installed daemon.
+pub fn shared_worker() -> bool {
+    !std::env::var_os("HATCH_LINUX").is_some_and(|v| !v.is_empty())
+        || std::env::var("HATCH_PIPE").is_ok_and(|s| valid_pipe(&s))
+}
+pub fn running_count() -> Result<Option<usize>> {
+    if !shared_worker() {
+        return Ok(None);
+    }
+    let Some(reply) = sync_request("core-running", &[])? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        reply["ids"].as_array().context("Missing Core IDs")?.len(),
+    ))
+}
 const LIMIT: usize = 16 * 1024 * 1024;
 
 // Coalesce bursts from concurrent UI readers. Never retain errors or large frames.
@@ -46,14 +71,8 @@ struct Session {
 }
 impl Session {
     async fn open() -> Result<Self> {
-        let mode =
-            if crate::standalone() || std::env::args().nth(2).as_deref() == Some("--core-only") {
-                "core-session"
-            } else {
-                "session"
-            };
         let mut child = linux()
-            .args(["--cd", "/", "--exec", &LINUX, mode])
+            .args(["--cd", "/", "--exec", &LINUX, "core-session"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .kill_on_drop(true)
@@ -195,10 +214,27 @@ pub async fn ask(cmd: &str) -> Result<Value> {
     exchange(connect()?, cmd).await
 }
 pub async fn client(args: &[String]) -> Result<()> {
-    let cmd = args.join(" ");
+    let cmd = match args {
+        [a] if a == "inventory" => "native".into(),
+        [a] if a == "running" => "core-running".into(),
+        [a, key] if a == "start" && (identity::full_id(key) || identity::routable_name(key)) => {
+            format!("core-start {key}")
+        }
+        _ => {
+            let raw = args.join(" ");
+            ensure!(
+                !matches!(
+                    raw.split_whitespace().next(),
+                    Some("start" | "inventory" | "running")
+                ),
+                "Invalid client arguments"
+            );
+            raw
+        }
+    };
     ensure!(!cmd.contains(['\r', '\n']), "Invalid command");
     let response = exchange(connect()?, &cmd).await?;
-    if cmd == "running" {
+    if cmd == "core-running" {
         for key in response["ids"].as_array().context("Missing IDs")? {
             println!("{}", key.as_str().context("Missing ID")?);
         }
@@ -252,11 +288,6 @@ pub fn exec(args: &[String]) -> Result<Option<i64>> {
     let Some(kind) = quick::kind(args) else {
         return Ok(None);
     };
-    let set = |name| std::env::var_os(name).is_some_and(|v| !v.is_empty());
-    // A test worker must not be mixed up with the installed service.
-    if set("HATCH_LINUX") && !set("HATCH_PIPE") {
-        return Ok(None);
-    }
     // Compose files can use variables that only a direct call passes on.
     let shared = std::env::var("WSLENV").unwrap_or_default();
     if args.iter().any(|a| a == "compose")
@@ -281,7 +312,7 @@ pub fn exec(args: &[String]) -> Result<Option<i64>> {
     let ready = matches!(sync_request("features", &[]), Ok(Some(f))
         if f["exec"] == true
             && f["windowsPid"].is_u64()
-            && (f["coreOnly"] == true) == crate::standalone());
+            && f["coreOnly"] == true);
     if !ready {
         return Ok(None);
     }
@@ -394,6 +425,13 @@ async fn exchange(mut stream: Pipe, cmd: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn alternate_distros_use_separate_pipes() {
+        assert_eq!(pipe_suffix("", "Ubuntu"), "wsl-inventory-v1");
+        assert_eq!(pipe_suffix("", "Hatch"), "wsl-inventory-v1-Hatch");
+        assert_eq!(pipe_suffix("test-pipe", "Hatch"), "test-pipe");
+        assert!(!valid_pipe("a/b"));
+    }
     #[test]
     fn split_and_large_replies() {
         use std::io::Read;

@@ -6,7 +6,7 @@ $h=Resolve-Path "$PSScriptRoot/../target/release/hatch.exe"
 $key="hatch"+[guid]::NewGuid().ToString('N')
 $tmp=New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) $key)
 $image='nginx:1.31.10-alpine-otel'
-$server=Start-Process -FilePath $h -ArgumentList serve -WindowStyle Hidden -PassThru
+$server=Start-Process -FilePath $h -ArgumentList @('docker','serve') -WindowStyle Hidden -PassThru
 $old=@{}
 foreach($k in 'DOCKER_HOST','DOCKER_CONTEXT','DOCKER_CONFIG','NODE_PATH','TESTCONTAINERS_RYUK_DISABLED'){
  $old[$k]=[Environment]::GetEnvironmentVariable($k)

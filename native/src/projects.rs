@@ -84,35 +84,11 @@ pub fn run(a: &[String]) -> Result<()> {
         return check(Command::new("/proc/self/exe").arg("compose").args(a));
     }
     match args.as_slice() {
-        ["builder", "start"] => check(
-            Command::new("/usr/bin/systemd-run")
-                .env("PATH", BINPATH)
-                .args([
-                    "--unit=hatch-buildkit",
-                    "--collect",
-                    "--property=RuntimeDirectory=hatch-buildkit",
-                    "--property=RuntimeDirectoryMode=0700",
-                    &format!("--setenv=PATH={BINPATH}"),
-                    core::builder::tool("buildkitd")?
-                        .get_program()
-                        .to_str()
-                        .context("Invalid tool path")?,
-                    "--root=/var/lib/hatch/buildkit-oci",
-                    &format!("--addr={BUILDKIT}"),
-                    "--containerd-worker=false",
-                    "--oci-worker=true",
-                    "--oci-worker-binary",
-                    isolated::CRUN,
-                    "--oci-worker-snapshotter=native",
-                ]),
-        ),
-        ["builder", action @ ("status" | "stop")] => {
-            check(Command::new("/usr/bin/systemctl").args([
-                *action,
-                "hatch-buildkit.service",
-                "--no-pager",
-            ]))
+        ["builder", "status" | "start" | "stop"] => {
+            println!("Hatch native builder runs on demand. No service is needed.");
+            Ok(())
         }
+        ["builder", "prune"] => core::run(&["cache".into(), "prune-builds".into()]),
         ["snapshots"] => {
             for entry in fs::read_dir(STORE)? {
                 let e = entry?;

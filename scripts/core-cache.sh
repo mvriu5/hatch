@@ -1,20 +1,22 @@
 #!/bin/bash
-# Repeated builds reuse BuildKit's state. Run through core-isolated.sh.
+# Run with scripts/core-isolated.sh busybox:1.37 -- bash scripts/core-cache.sh
 set -euo pipefail
-h=${HATCH_BIN:-/opt/hatch/hatch-core-linux}
-if ! mountpoint -q /var/lib/hatch;then echo 'Run through core-isolated.sh' >&2;exit 1;fi
-# A local base image avoids registry access.
-d=$(mktemp -d);trap 'rm -rf "$d"' EXIT
+h=$(realpath "${HATCH_BIN:-/opt/hatch/hatch-core-linux}")
+# cache prune must never run against the user's catalog.
+mountpoint -q /var/lib/hatch
+[[ $(findmnt -n -o FSROOT -T /var/lib/hatch) == */hatch-isolated.* ]]
+[[ $(readlink /proc/self/ns/mnt) != "$(readlink /proc/1/ns/mnt)" ]]
+d=$(mktemp -d)
+trap 'rm -rf -- "$d"' EXIT
 cd "$d"
-cp -a /var/lib/hatch/core/images/*/rootfs base
 cat >dev.Dockerfile <<'DOCKER'
-FROM scratch AS tools
-COPY base /
+FROM busybox:1.37 AS tools
 ARG WHAT=none
-RUN date +%N >/stamp; echo $WHAT >/what
-FROM tools AS app
 COPY note /note
-CMD ["cat","/what","/note"]
+RUN --mount=type=cache,id=probe,target=/hatch-cache --network=none if [ ! -f /hatch-cache/first ]; then cp /note /hatch-cache/first; fi; echo "$WHAT" >/what
+RUN --mount=type=cache,id=probe,target=/hatch-cache --network=none cat /hatch-cache/first >/stamp
+FROM tools AS app
+CMD ["sh","-c","test ! -e /hatch-cache/first && cat /what /note /stamp"]
 DOCKER
 echo a >note
 cat >compose.yaml <<'YAML'
@@ -25,28 +27,30 @@ services:
     restart: "no"
 YAML
 key=core-cached-app-1
-up(){ "$h" core compose up -d "$@" 2>&1; }
+up(){ "$h" core compose up -d "$@"; }
 id(){ "$h" core inspect --format '{{.Id}}' "$key"; }
-stamp(){ "$h" core run --rm --entrypoint=/bin/cat cached-app:latest /stamp; }
+expect(){
+    test "$("$h" core wait "$key")" = 0
+    test "$("$h" core logs "$key" | tr '\n' ' ')" = "special $1 $2 "
+}
 now(){ cut -d' ' -f1 /proc/uptime; }
-t0=$(now);up >/dev/null;t1=$(now)
-first=$(id);mark=$(stamp)
-test "$("$h" core wait "$key")" = 0
-"$h" core logs "$key" | tr '\n' ' ' | grep -q 'special a'
-# Nothing changed: same image, same container.
-up --build | grep -q 'up to date'
-test "$(id)" = "$first"
+t0=$(now); up; t1=$(now)
+first=$(id)
+expect a a
+# A changed input triggers a rebuild. The mounted data survives between
+# commands and builds, but is absent from the exported container filesystem.
 echo b >note
-t2=$(now);up --build >/dev/null;t3=$(now)
+t2=$(now); up; t3=$(now)
 test "$(id)" != "$first"
-# The RUN step came from the cache and the old image is gone.
-test "$(stamp)" = "$mark"
-test "$("$h" core wait "$key")" = 0
-"$h" core logs "$key" | grep -qx b
-test "$("$h" core images | wc -l)" = 2
-test "$(ls /var/lib/hatch/core/images | wc -l)" = 2
+expect b a
 "$h" core compose down
-"$h" core cache | grep -q buildkit
-"$h" core cache prune
-test ! -e /var/lib/hatch/core/cache/buildkit
-awk "BEGIN{printf \"Build cache OK, first %.1f s, rebuild %.1f s\n\",$t1-$t0,$t3-$t2}"
+"$h" core cache | grep -q '"mounts"'
+test -d /var/lib/hatch/core/cache/mounts
+test "$("$h" core cache prune-builds)" -gt 0
+test -d /var/lib/hatch/core/cache/layers
+test ! -e /var/lib/hatch/core/cache/mounts
+# A fresh cache must no longer contain the first build's data.
+up --build
+expect b b
+"$h" core compose down
+awk "BEGIN{printf \"Native cache mounts OK, first %.1f s, rebuild %.1f s\\n\",$t1-$t0,$t3-$t2}"

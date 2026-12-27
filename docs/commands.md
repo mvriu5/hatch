@@ -6,7 +6,7 @@ See [Hatch Core](core.md) for independent OCI loading, isolated execution and th
 
 | Command | Action |
 | --- | --- |
-| `hatch core build -t demo:v1 .` | Build a local Dockerfile with a temporary BuildKit OCI worker. |
+| `hatch core build -t demo:v1 .` | Build a Linux amd64 image with Hatch Core. |
 | `hatch core run -d --name core-demo demo:v1` | Create and start a detached container from the local catalog. |
 | `hatch core run --rm busybox:1.37 echo ready` | Run a disposable job with networking disabled. |
 | `hatch core login ghcr.io -u USER --password-stdin` | Log in to a [private registry](core.md#private-registries). `logout` removes the login. |
@@ -36,7 +36,7 @@ The native and Core commands share a single runtime. Use `hatch core compose up 
 | `hatch backup VOLUME SNAPSHOT` | Archive a local Hatch volume. Stop writers first for a consistent copy. |
 | `hatch snapshots`, `hatch restore SNAPSHOT NEW_VOLUME` | List archives or restore to a new volume. |
 | `hatch clone VOLUME NEW_VOLUME` | Copy data into a separate local volume. |
-| `hatch builder start`, `hatch build -t TAG .` | Start a transient BuildKit service and build a Dockerfile. Use `hatch builder stop` when finished. |
+| `hatch builder status`, `hatch builder prune` | Report on-demand operation or clear native build mount caches. No daemon is required. |
 | `hatch compose up -d` | Start a Core project. |
 | `hatch fork PROJECT` | Start the current Compose file under another project name. Explicit volume names, bind mounts and fixed ports may still overlap. |
 | `hatch sleep PROJECT`, `hatch wake PROJECT` | Stop or start that Compose project. `sleep plan` and `sleep enable` add an [automatic policy](gateway.md#sleep-and-wake). |
@@ -71,43 +71,15 @@ console.table((await query("native")).items)
 
 Use `await startNative(key)` from the same module to start a stopped container by full ID or unambiguous name without launching a CLI. The promise resolves after the worker replies. A name without a reservation may require the full ID. On timeout or disconnect inspect the current state before retrying. The SDK never replays a write.
 
-## Docker compatibility
+## Core shortcuts
 
-The Docker commands below use **Ubuntu Docker**. The task, watch and daemon commands use Hatch Core. They need a working Docker service in Ubuntu, the Linux Docker CLI and permission to use its Unix socket. `hatch client inventory` returns the compatibility inventory. Use `hatch client native` for Diffy's inventory.
-
-### Compatibility commands
-
-Run these with `hatch.exe` on your PATH or use the PowerShell variable from the quick start.
-
-| Command | Purpose |
-| --- | --- |
-| `hatch status` | Check the Ubuntu engine and report connection time. |
-| `hatch daemon` | Run the Core worker and connect to Ubuntu Docker on demand. |
-| `hatch client inventory` | Return a JSON inventory of all Ubuntu Docker containers. |
-| `hatch client running` | List Ubuntu Docker IDs in the default session and Core IDs in a restricted session. |
-| `hatch client start ID` | Start a Hatch-managed container by its full 64-character ID. |
-| `hatch client shutdown` | Stop the background process. |
-| `hatch tasks` / `hatch running` | Query the Hatch service for task details or running IDs. |
-| `hatch watch` | Refresh task details every two seconds until Ctrl+C. |
-| `hatch ps` | List Hatch-managed containers, including stopped ones. |
-| `hatch run NAME IMAGE [COMMAND ...]` | Create and start a restricted test container from a local image. |
-| `hatch start NAME` / `hatch stop NAME` / `hatch rm NAME` | Manage a container created by Hatch. Stop it before removal. |
-
-### Try a disposable container
-
-~~~powershell
-wsl -d Ubuntu --exec /usr/bin/docker -H unix:///var/run/docker.sock pull alpine:3.22
-& $hatch run hatch-demo alpine:3.22 sleep 60
-& $hatch ps
-& $hatch stop hatch-demo
-& $hatch rm hatch-demo
-~~~
-
-Hatch preserves the image entrypoint. The test container has no network, a read-only root filesystem, no Linux capabilities, and no new privileges. Volumes declared by the image can persist after removal. Management commands recognize the Hatch label and the original preview label. Labels are an ownership convention, not an access control mechanism.
+Use `hatch ps -a`, `hatch run -d --name web IMAGE`, and `hatch stop web` for Core. Use `hatch serve` for the [native API](api.md). The [storage commands](storage.md) include a safe prune preview.
 
 ### Optional Windows Docker CLI bridge
 
-Run `hatch serve` in a separate terminal. With a Windows Docker CLI installed, use an explicit endpoint for each command.
+Build with `-DockerCompat`. For containers created by the old Docker-backed preview use `hatch docker managed ps` and `hatch docker managed stop NAME`.
+
+Run `hatch docker serve` in a separate terminal. With a Windows Docker CLI installed, use an explicit endpoint for each command.
 
 ~~~powershell
 $pipe = 'npipe:////./pipe/hatch-ubuntu'

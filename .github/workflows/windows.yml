@@ -1,5 +1,5 @@
 name: Hatch
-on: [push, pull_request]
+on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
 jobs:
@@ -8,13 +8,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: node scripts/chart.mjs --check
+      - run: ./scripts/test-distro.ps1
+      - run: ./scripts/test-compact.ps1
       - run: rustup component add rustfmt clippy
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      - run: cargo clippy --locked --all-features --all-targets -- -D warnings
+      - run: cargo test --locked --all-features
       - run: cargo build --release --locked
   linux:
-    runs-on: ubuntu-latest
+    # Manual runs on main use a disposable WSL2 Ubuntu Linux runner labeled
+    # hatch-wsl, with passwordless sudo. Never run pull requests on this host.
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'hatch-wsl' || 'ubuntu-latest' }}
     defaults:
       run:
         working-directory: native
@@ -24,4 +30,34 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      - run: cargo clippy --locked --all-features --all-targets -- -D warnings
+      - run: cargo test --locked --all-features
       - run: cargo build --release --locked
+      - run: cargo check --locked --features legacy-migration
+      - run: cargo check --locked --features docker-compat
+      - name: Exercise the default worker without Docker or a registry
+        working-directory: .
+        timeout-minutes: 6
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y busybox-static iproute2 strace
+          sudo bash scripts/install-tools.sh --core-only
+          sudo install -d /var/lib/hatch
+          mode=()
+          if [[ $(cat /sys/module/apparmor/parameters/enabled 2>/dev/null) != N ]]; then
+            if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main ]]; then
+              echo "Full Hatch runtime checks require a supported WSL2 runner" >&2
+              exit 1
+            fi
+            echo "::notice::Host lacks Hatch runtime support. Testing the offline catalog. Run this workflow manually on main for the lifecycle test."
+            mode=(--catalog)
+          fi
+          trace=$(mktemp)
+          sudo env HATCH_BIN="$PWD/native/target/release/hatch-linux" \
+            strace -f -s 512 -e trace=execve,execveat,connect -o "$trace" \
+            bash scripts/core-isolated.sh -- bash scripts/core-independent.sh "${mode[@]}"
+          # Also catch probes which fail silently and then fall back to Core.
+          if grep -E 'execve(at)?\([^"]*"([^"]*/)?(docker(-compose)?|dockerd|nerdctl|containerd|buildkitd|buildctl|skopeo|umoci)"|connect\(.*(docker|containerd|buildkitd)\.sock' "$trace"; then
+            echo "Unexpected external backend access" >&2
+            exit 1
+          fi

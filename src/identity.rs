@@ -1,5 +1,8 @@
+#[cfg(feature = "docker-compat")]
 use anyhow::{Result, ensure};
+#[cfg(feature = "docker-compat")]
 use serde_json::Value;
+#[cfg(feature = "docker-compat")]
 pub fn id(v: &Value) -> Result<String> {
     let key = v["Id"].as_str().unwrap_or_default();
     ensure!(full_id(key), "Invalid container ID");

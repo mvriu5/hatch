@@ -10,7 +10,7 @@ Run Linux containers on Windows with Docker Desktop closed. A small Windows CLI 
 
 Already running the original Hatch containerd backend? Use the [side-by-side instructions](#upgrade-an-existing-hatch-installation) before installing. The new worker does not read containerd records.
 
-Use Windows x64, PowerShell 7.3 or newer, Git, Rust stable with the MSVC toolchain and an Ubuntu x64 distribution named `Ubuntu` on WSL 2. Ubuntu needs curl, iproute2 and working package indexes. The [installer](scripts/build.ps1) installs the worker, crun, Skopeo and umoci. It leaves Docker installations in place.
+Use Windows x64, PowerShell 7.3 or newer, Git, Rust stable with the MSVC toolchain and an Ubuntu x64 distribution named `Ubuntu` on WSL 2. Ubuntu needs curl, iproute2 and working package indexes. The [installer](scripts/build.ps1) installs the worker and crun. See [dedicated WSL instances](docs/distribution.md) for a separate installation.
 
 ~~~powershell
 git clone https://github.com/mvriu5/hatch.git
@@ -24,19 +24,15 @@ $hatch = (Resolve-Path .\target\release\hatch.exe).Path
 
 **Trust boundary** — Native operations run as root inside Ubuntu. Use trusted images, Compose files and build contexts. Containers share the Linux kernel. New containers default to read-only roots and dropped capabilities. Use `--writable` for a writable container root, `--cap-add` for [images that start as root](docs/core.md#images-that-start-as-root) and named volumes for persistent data. Imported containers retain their original OCI permissions.
 
-## Choose a runtime
+## Core by default
 
-| Command | Inventory | Services required in Ubuntu |
-| --- | --- | --- |
-| `hatch core ps -a` | Core containers | Hatch worker |
-| `hatch native ps -a` | Same Core catalog through the native CLI used by desktop clients | Hatch worker |
-| `hatch ps` | Ubuntu Docker | Docker Engine |
+`hatch ps`, `hatch core ps` and `hatch native ps` use the same Core catalog. Start a service with `hatch run -d --name web IMAGE`. Existing Docker containers remain separate. Check the catalog before updating scripts that stop or delete containers. The old positional `run NAME IMAGE` syntax is rejected.
 
-The stores are separate. Installing Hatch does not move containers or change your Docker context. For Docker API clients, use `hatch serve` with Ubuntu Docker. Use `hatch docker compose up -d` for projects that need the full Docker Compose feature set. See [Docker clients and integration tests](docs/compatibility.md).
+Use [the local API](docs/api.md) via `hatch serve` or its [Windows pipe](docs/windows-api.md), [inspect disk usage](docs/storage.md) with `hatch system df`, or [configure image sources](docs/registry.md). The optional `-DockerCompat` build enables [the Docker bridge](docs/compatibility.md) via `hatch docker serve`. Only this explicit bridge targets Ubuntu Docker. The legacy import command requires `-LegacyMigration`.
 
 ## Develop with Core
 
-Start with the [Compose example](docs/core.md#compose-in-rust). Core starts independent services in parallel, waits for healthy dependencies or completed jobs, resolves service names and publishes TCP ports on loopback. After an edit, `up -d` only recreates changed services. Variables, `.env`, profiles, override files, separate networks, bind mounts and build arguments work as in Docker Compose. `compose watch` [syncs edits](docs/core.md#sync-edits-into-containers) into running containers. Services can restart after an exit and resume after a WSL restart. Outbound IPv4 TCP and DNS are opt-in. Local Dockerfile builds require [BuildKit](docs/core.md#local-builds).
+See the [Compose support matrix](docs/compose-matrix.md). Start with the [Compose example](docs/core.md#compose-in-rust). Core starts independent services in parallel, waits for healthy dependencies or completed jobs, resolves service names and publishes [TCP and UDP ports](docs/networking.md) on IPv4 and IPv6 loopback. After an edit, `up -d` only recreates changed services. Variables, `.env`, profiles, override files, separate networks, bind mounts and build arguments work as in Docker Compose. `compose watch` [syncs edits](docs/core.md#sync-edits-into-containers) into running containers. Services can restart after an exit and resume after a WSL restart. Outbound traffic is opt-in. The [native builder](docs/native-build.md) supports multi-stage Dockerfiles and Hatchfiles. All builds run through Hatch Core. See [supported instructions and limits](docs/native-build.md).
 
 ~~~powershell
 & $hatch core compose up -d
@@ -67,6 +63,32 @@ $hatch = (Resolve-Path .\target\release\hatch.exe).Path
 For one-off checks in another shell, run `.\scripts\preview.ps1 native ps -a`. The wrapper sets both overrides only for that invocation. Both versions share the Core catalog. Old volumes stay in their original location. See [migration and rollback](docs/migration.md) for a safe offline copy and service cutover.
 
 ## Windows benchmarks
+
+### Hatch Core and Docker Desktop · December 27, 2026
+
+Hatch Core 0.4.0 served the first valid Nginx response in **38.1 ms** and completed a repeat build without cache in **428.6 ms**. The first build took longer because Hatch automatically converted the legacy image to an OCI layer.
+
+| Operation | Pairs | Hatch median | Docker Desktop median | Hatch time |
+| --- | ---: | ---: | ---: | ---: |
+| First build including migration | 5 | 1,352.5 ms | 1,084.7 ms | 24.7% longer |
+| Subsequent build without cache | 10 | **428.6 ms** | 1,082.8 ms | 60.4% shorter |
+| Create container | 30 | **5.0 ms** | 65.5 ms | 92.4% shorter |
+| Start existing container | 30 | **11.7 ms** | 137.4 ms | 91.5% shorter |
+| Create and start | 30 | **16.6 ms** | 202.0 ms | 91.8% shorter |
+| Start to first valid HTTP response | 15 | **38.1 ms** | 200.5 ms | 81.0% shorter |
+| Inspect | 30 | **1.7 ms** | 3.2 ms | 46.5% shorter |
+| Kill acknowledgement | 30 | **28.8 ms** | 49.1 ms | 41.4% shorter |
+| Remove | 30 | **1.5 ms** | 38.0 ms | 96.1% shorter |
+
+Both engines were running on the same Windows host with the same local Linux amd64 Nginx image. The Windows client used named pipes for container operations. The HTTP test timed a separate Nginx container from the start request through a verified response on a published loopback port.
+
+The build test used the Docker CLI with `--no-cache`, a small `COPY` and a `RUN cp` step. Docker Desktop used Engine 29.6.1 and BuildKit. Hatch used its native builder. [Automatic migration](docs/native-build.md#automatic-upgrade-of-local-images) took **888.7 ms** at the median, already included in the first build. Results apply to this workload.
+
+[Method, p95 and reproduction](docs/desktop-round5.md) · [455 raw measurements](docs/desktop-round5.csv) · [Previous comparison](docs/desktop-round4.md)
+
+### Earlier Windows CLI benchmarks · December 22, 2026
+
+The following chart includes Windows CLI startup time. See also [worker performance](docs/core-comparison.md) and the [startup benchmark](docs/startup.md).
 
 ![Windows container starts, running ID queries, service memory and kill latency for Hatch, Docker Desktop and Docker in WSL 2](docs/images/benchmarks.svg)
 

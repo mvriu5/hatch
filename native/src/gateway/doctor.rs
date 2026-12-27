@@ -5,7 +5,7 @@ use super::{
     runtime::Native,
     tls,
 };
-use crate::{BUILDKIT, isolated::CRUN};
+use crate::isolated::CRUN;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -145,20 +145,6 @@ async fn inspect(paths: &Paths) -> Report {
         },
         "Check /var/lib/hatch/core ownership and disk space.",
     );
-    let build = Path::new(BUILDKIT.trim_start_matches("unix://"));
-    r.test(
-        "HATCH-B001",
-        "buildkit",
-        build.exists(),
-        "info",
-        if build.exists() {
-            "BuildKit is running"
-        } else {
-            "BuildKit is stopped"
-        },
-        "Start it only for builds with hatch builder start.",
-    );
-
     match free("/var/lib") {
         Some(b) => {
             let gib = b >> 30;
@@ -371,7 +357,9 @@ async fn inspect(paths: &Paths) -> Report {
             }
         }
     }
+    #[cfg(feature = "docker-compat")]
     let docker = Path::new("/var/run/docker.sock").exists();
+    #[cfg(feature = "docker-compat")]
     r.add(
         "HATCH-O001",
         "docker",

@@ -1,12 +1,14 @@
 #!/bin/bash
-# WSL root, BusyBox 1.37 in Core, BuildKit tools and crun installed.
+# WSL root, BusyBox 1.37 in Core, crun installed. No external builder needed.
 set -euo pipefail
 h=${HATCH_BIN:-/opt/hatch/hatch-core-linux}
-if [[ ${1:-} != inside ]]; then
-    exec unshare --mount --propagation private bash "$0" inside "$(readlink /proc/self/ns/mnt)"
+if [[ ${1:-} != --inside && $(findmnt -n -o FSROOT -T /var/lib/hatch) != */hatch-isolated.* ]]; then
+    exec bash "$(dirname "$0")/core-isolated.sh" busybox:1.37 -- bash "$0" --inside
 fi
-test "$(readlink /proc/self/ns/mnt)" != "$2"
-d=$(mktemp -d)
+mountpoint -q /var/lib/hatch
+[[ $(findmnt -n -o FSROOT -T /var/lib/hatch) == */hatch-isolated.* ]]
+[[ $(readlink /proc/self/ns/mnt) != "$(readlink /proc/1/ns/mnt)" ]]
+[[ $(findmnt -n -o PROPAGATION -T /run) == private ]]
 name=core-check-$(head -c 12 /proc/sys/kernel/random/uuid)
 tag=$name:local
 if [[ -d /run/containerd ]];then mount -t tmpfs tmpfs /run/containerd;fi
@@ -15,6 +17,18 @@ if [[ -e /opt/hatch/tools-2.4.4/bin/nerdctl ]];then
 fi
 test ! -x /opt/hatch/tools-2.4.4/bin/nerdctl
 test ! -S /run/containerd/containerd.sock
+# Only alter visibility in the private mount namespace above.
+for dir in /usr/bin /usr/local/bin /opt/hatch/buildkit/bin /opt/hatch/tools-2.4.4/bin; do
+    for exe in buildctl buildkitd docker; do
+        if [[ -x $dir/$exe ]]; then mount --bind /dev/null "$dir/$exe"; fi
+        test ! -x "$dir/$exe"
+    done
+done
+for socket in /run/docker.sock /run/hatch-buildkit/buildkitd.sock; do
+    if [[ -S $socket ]]; then mount --bind /dev/null "$socket"; fi
+    test ! -S "$socket"
+done
+d=$(mktemp -d)
 cleanup(){
     if [[ -n ${watcher:-} ]];then
         kill "$watcher" 2>/dev/null || true
@@ -25,7 +39,7 @@ cleanup(){
     if [[ -n ${id:-} ]]; then "$h" core rm -f "$id" || true;fi
     for v in "$name" "$name-copy";do "$h" core volume rm "$v" || true;done
     if [[ -n ${built:-} ]];then "$h" core rmi "$tag";fi
-    rm -f "$d/Dockerfile" "$d/hello"
+    rm -f "$d/Dockerfile" "$d/hello" "$d/watch.log"
     rmdir "$d"
 }
 trap cleanup EXIT
@@ -56,12 +70,12 @@ services:
     init: true
     develop: {watch: [{action: rebuild, path: ./stamp}]}
 YAML
-"$h" core compose -f "$d/w/compose.yaml" watch >"$d/w/log" 2>&1 &
+"$h" core compose -f "$d/w/compose.yaml" watch >"$d/watch.log" 2>&1 &
 watcher=$!
 stamp(){ "$h" core exec "core-$name-app-1" cat /stamp 2>/dev/null || true; }
-for _ in $(seq 300);do if grep -q Watching "$d/w/log";then break;fi;sleep 0.1;done
+for _ in $(seq 300);do if grep -q Watching "$d/watch.log";then break;fi;sleep 0.1;done
 test "$(stamp)" = first
 echo second >"$d/w/stamp"
 for _ in $(seq 300);do if [[ $(stamp) == second ]];then break;fi;sleep 0.1;done
-if [[ $(stamp) != second ]];then cat "$d/w/log";exit 1;fi
+if [[ $(stamp) != second ]];then cat "$d/watch.log";exit 1;fi
 echo "Standalone detached run, clone and local OCI build OK"

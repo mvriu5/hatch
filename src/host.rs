@@ -1,6 +1,6 @@
 //! Windows side of the gateway: diagnostics and the user's certificate store.
 //! Nothing here changes system settings without an explicit --yes.
-use super::{LINUX, daemon, linux};
+use super::{DISTRO, core_worker, daemon};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{process::Stdio, time::Duration};
@@ -12,9 +12,7 @@ use tokio::{
 };
 
 async fn worker(args: &[&str]) -> Result<(bool, String)> {
-    let run = linux()
-        .args(["--exec"])
-        .arg(LINUX.as_str())
+    let run = core_worker()
         .args(args)
         .stdin(Stdio::null())
         .stderr(Stdio::inherit())
@@ -92,17 +90,20 @@ async fn checks() -> Result<Vec<Value>> {
         ),
     });
     let list = wsl(&["--list", "--verbose"]).await.unwrap_or_default();
-    let (severity, message) = match distribution(&list, "Ubuntu") {
-        Some(2) => ("ok", "Ubuntu uses WSL 2".to_owned()),
-        Some(v) => ("error", format!("Ubuntu uses WSL {v}")),
-        None => ("error", "The distribution Ubuntu is missing".into()),
+    let (severity, message) = match distribution(&list, &DISTRO) {
+        Some(2) => ("ok", format!("{} uses WSL 2", DISTRO.as_str())),
+        Some(v) => ("error", format!("{} uses WSL {v}", DISTRO.as_str())),
+        None => (
+            "error",
+            format!("The distribution {} is missing", DISTRO.as_str()),
+        ),
     };
     out.push(check(
         "HATCH-W002",
         "wsl",
         severity,
         message,
-        "Install it with wsl --install Ubuntu, or convert it with wsl --set-version Ubuntu 2.",
+        "Select an installed WSL 2 distribution with HATCH_DISTRO or install Ubuntu.",
     ));
     let daemon = daemon::ask("ping").await;
     out.push(match daemon {
@@ -121,17 +122,6 @@ async fn checks() -> Result<Vec<Value>> {
             "Commands still work through WSL. Start hatch daemon for faster requests.",
         ),
     });
-    let desktop = std::path::Path::new(r"\\.\pipe\dockerDesktopLinuxEngine").exists();
-    out.push(check(
-        "HATCH-W004",
-        "docker",
-        "ok",
-        format!(
-            "Docker Desktop is {} (optional)",
-            if desktop { "running" } else { "not running" }
-        ),
-        "",
-    ));
     Ok(out)
 }
 fn summarize(checks: Vec<Value>) -> Value {

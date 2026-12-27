@@ -8,13 +8,13 @@ hatch network endpoints
 hatch compose start-parallel demo web worker
 ```
 
-- `follow` emits the initial inventory, then newline-delimited JSON snapshots when the Core inventory changes. It polls at 350 ms with a two-second inventory cache. Local writes invalidate the worker cache. Linux caches inventory for up to two seconds and native tasks for up to 100 ms. A Windows reader can reuse the last reply for an additional 10 ms between writes. Use a fresh inspect for decisions that require the current state.
+- `follow` emits the initial inventory, then newline-delimited JSON snapshots when the Core inventory changes. It watches the catalog via inotify and periodically reconciles it. Local writes invalidate the worker cache. Linux caches inventory for up to two seconds and native tasks for up to 100 ms. A Windows reader can reuse the last reply for an additional 10 ms between writes. Use a fresh inspect for decisions that require the current state.
 - `network endpoints` reads TCP listeners from Linux network namespaces and checks task identity against Core twice. It excludes host networking. A listener may be bound to loopback or shared by containers in one namespace. This command does not publish ports.
 - `start-parallel` starts existing, independent services by exact project and service labels. It validates the selection first, skips running containers, and starts up to four at once through the Core worker. It does not parse dependencies or wait for readiness. Use ordinary Compose for builds, ordered starts, migrations and health checks. On failure, inspect already started services before retrying.
 
 ## Docker clients on Windows
 
-Ubuntu Docker must be running. Install the Windows Docker CLI and the Compose and Buildx plugins. Start `hatch serve` in another terminal. Its local user-only named pipe grants full access to the Ubuntu Docker daemon. Keep it open only for trusted local clients.
+Build with `scripts/build.ps1 -DockerCompat`. Ubuntu Docker must be running. Install the Windows Docker CLI and the Compose and Buildx plugins. Start `hatch docker serve` in another terminal. Its local user-only named pipe grants full access to the Ubuntu Docker daemon. Keep it open only for trusted local clients.
 
 ```powershell
 hatch docker info
@@ -39,7 +39,7 @@ Docker API requests go to Ubuntu Docker. These clients do not manage Hatch Nativ
 
 ## Copy selected data into Native
 
-Run PowerShell 7.4 or newer at the repo root after building the release CLI. Start the source engine for the copy. The default source is the Docker Desktop Linux context. Use `-FromBridge` for Ubuntu Docker with `hatch serve` running.
+Run PowerShell 7.4 or newer at the repo root after building the release CLI. Start the source engine for the copy. The default source is the Docker Desktop Linux context. Use `-FromBridge` for Ubuntu Docker with `hatch docker serve` running.
 
 ```powershell
 ./scripts/migrate.ps1

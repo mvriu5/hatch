@@ -235,6 +235,7 @@ fn merge(base: Yaml, over: Yaml, path: &[&str]) -> Yaml {
         ["services", _, field] => *field,
         ["services", _, "healthcheck", "test"] => "test",
         ["services", _, "build", "args"] => "args",
+        ["services", _, "build", "labels"] => "labels",
         _ => "",
     };
     if matches!(field, "command" | "entrypoint" | "test") {
@@ -418,6 +419,9 @@ fn slug(path: &str) -> String {
         .collect()
 }
 pub struct Service {
+    pub replicas: Option<usize>,
+    pub fixed: bool,
+    pub ephemeral: Vec<usize>,
     /// Container options before the image.
     pub options: Vec<String>,
     pub command: Vec<String>,
@@ -427,6 +431,8 @@ pub struct Service {
     pub build: Option<builder::Recipe>,
     /// Destinations that already have a mount.
     pub mounted: BTreeSet<String>,
+    pub file_mounts: Vec<PathBuf>,
+    pub isolated: bool,
     pub watch: Vec<sync::Rule>,
 }
 impl Service {
@@ -441,6 +447,9 @@ impl Service {
     }
 }
 pub struct Plan {
+    pub secret_sources: BTreeSet<PathBuf>,
+    pub ipv6: BTreeSet<String>,
+    pub udp: BTreeSet<String>,
     pub name: String,
     pub services: BTreeMap<String, Service>,
     /// Defined services that no active profile selects.
@@ -471,12 +480,28 @@ impl Plan {
         Ok(out)
     }
 }
-fn build(v: &Yaml, folder: &Path, env: &Env) -> Result<Option<builder::Recipe>> {
+fn build(v: &Yaml, cx: &Scope) -> Result<Option<builder::Recipe>> {
+    let folder = cx.folder;
+    let env = cx.env;
     if missing(v) {
         return Ok(None);
     }
     let context = if v.as_hash().is_some() {
-        only(v, &["context", "dockerfile", "args", "target"])?;
+        only(
+            v,
+            &[
+                "context",
+                "dockerfile",
+                "args",
+                "target",
+                "no_cache",
+                "pull",
+                "labels",
+                "secrets",
+                "platforms",
+                "network",
+            ],
+        )?;
         if missing(&v["context"]) {
             ".".into()
         } else {
@@ -507,7 +532,68 @@ fn build(v: &Yaml, folder: &Path, env: &Env) -> Result<Option<builder::Recipe>> 
     } else {
         (None, None, vec![])
     };
+    ensure!(
+        matches!(
+            text(&v["x-hatch-builder"])?.as_deref(),
+            None | Some("native" | "auto")
+        ),
+        "Only the native builder is available"
+    );
+    let outbound = match text(&v["network"])?.as_deref() {
+        None | Some("none") => false,
+        Some("outbound") => true,
+        _ => anyhow::bail!("Use build.network: none or outbound"),
+    };
+    if !missing(&v["platforms"]) {
+        ensure!(
+            list(&v["platforms"])? == ["linux/amd64"],
+            "Only linux/amd64 is available"
+        );
+    }
+    let mut secrets = BTreeMap::new();
+    if !missing(&v["secrets"]) {
+        for grant in v["secrets"]
+            .as_vec()
+            .context("Expected a list of build secret grants")?
+        {
+            let (source, id) = if grant.as_hash().is_some() {
+                only(grant, &["source", "target"])?;
+                let source = string(&grant["source"])?;
+                let id = text(&grant["target"])?.unwrap_or_else(|| source.clone());
+                (source, id)
+            } else {
+                let source = string(grant)?;
+                (source.clone(), source)
+            };
+            ensure!(
+                !id.is_empty()
+                    && id.len() <= 128
+                    && !matches!(id.as_str(), "." | "..")
+                    && id
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)),
+                "Invalid build secret ID"
+            );
+            let path = cx
+                .files
+                .get(&("secrets", source.clone()))
+                .with_context(|| format!("Unknown build secret {source}"))?;
+            ensure!(
+                secrets.insert(id.clone(), path.clone()).is_none(),
+                "Duplicate build secret ID {id}"
+            );
+        }
+    }
+    let labels = pairs(&v["labels"])?
+        .into_iter()
+        .map(|(name, value)| (name, value.unwrap_or_default()))
+        .collect();
     Ok(Some(builder::Recipe {
+        outbound,
+        no_cache: flag(&v["no_cache"], "no_cache")?.unwrap_or(false),
+        pull: flag(&v["pull"], "pull")?.unwrap_or(false),
+        secrets,
+        labels,
         context: folder.join(compose::path_arg(&context)?),
         dockerfile,
         args,
@@ -593,14 +679,19 @@ fn port(y: &Yaml) -> Result<String> {
     only(y, &["target", "published", "host_ip", "protocol", "mode"])?;
     let mut raw = format!("{}:{}", string(&y["published"])?, string(&y["target"])?);
     if !missing(&y["host_ip"]) {
-        raw = format!("{}:{raw}", string(&y["host_ip"])?);
+        let host = string(&y["host_ip"])?;
+        raw = format!("{}:{raw}", if host == "::1" { "[::1]" } else { &host });
     }
     if !missing(&y["protocol"]) {
         raw = format!("{raw}/{}", string(&y["protocol"])?);
     }
     Ok(raw)
 }
-const SERVICE: [&str; 31] = [
+const SERVICE: [&str; 35] = [
+    "scale",
+    "secrets",
+    "configs",
+    "deploy",
     "image",
     "container_name",
     "build",
@@ -696,6 +787,100 @@ fn watches(y: &Yaml, folder: &Path) -> Result<Vec<sync::Rule>> {
         })
         .collect()
 }
+// Keep each included model's original folder for build contexts, watch rules,
+// env files, local binds and file grants. Unlike -f overrides, includes must
+// not silently change an existing resource.
+type Origins = BTreeMap<(&'static str, String), PathBuf>;
+fn includes(
+    root: &mut Yaml,
+    folder: &Path,
+    env: &Env,
+    seen: &mut BTreeSet<PathBuf>,
+    origins: &mut Origins,
+) -> Result<()> {
+    let Yaml::Hash(map) = root else {
+        anyhow::bail!("Expected a Compose mapping")
+    };
+    let Some(items) = map.remove(&text("include")) else {
+        return Ok(());
+    };
+    for entry in items.as_vec().context("Expected include list")? {
+        let raw = if entry.as_hash().is_some() {
+            only(entry, &["path"])?;
+            string(&entry["path"])?
+        } else {
+            string(entry)?
+        };
+        ensure!(
+            !raw.contains("://"),
+            "Only local Compose includes are supported"
+        );
+        let file = folder
+            .join(compose::path_arg(&raw)?)
+            .canonicalize()
+            .with_context(|| format!("Include {raw}"))?;
+        ensure!(
+            seen.len() < 32 && seen.insert(file.clone()),
+            "Cyclic or repeated include, or more than 32 files"
+        );
+        let meta = file.metadata()?;
+        ensure!(
+            meta.is_file() && meta.len() <= 1024 * 1024,
+            "Expected local Compose file up to 1 MiB"
+        );
+        let dir = file.parent().context("Missing include folder")?;
+        let mut local = Env::new();
+        let dotenv_file = dir.join(".env");
+        if dotenv_file.is_file() {
+            for (k, v) in dotenv(&fs::read_to_string(dotenv_file)?)? {
+                if let Some(v) = v {
+                    local.insert(k, v);
+                }
+            }
+        }
+        local.extend(env.clone());
+        let docs = YamlLoader::load_from_str(&fs::read_to_string(&file)?)?;
+        ensure!(docs.len() == 1, "Expected one document in include");
+        let mut child = resolve(&docs[0], &local)?;
+        includes(&mut child, dir, &local, seen, origins)?;
+        only(
+            &child,
+            &[
+                "name", "version", "services", "volumes", "networks", "secrets", "configs",
+            ],
+        )?;
+        ensure!(
+            missing(&child["x-hatch"]),
+            "Set x-hatch on the parent Compose file"
+        );
+        for field in ["services", "volumes", "networks", "secrets", "configs"] {
+            if missing(&child[field]) {
+                continue;
+            }
+            if !map.contains_key(&text(field)) {
+                map.insert(text(field), Yaml::Hash(Hash::new()));
+            }
+            let Some(Yaml::Hash(dest)) = map.get_mut(&text(field)) else {
+                anyhow::bail!("Expected {field} mapping")
+            };
+            for (key, value) in child[field]
+                .as_hash()
+                .context("Expected included resource map")?
+            {
+                let name = string(key)?;
+                ensure!(
+                    !dest.contains_key(key),
+                    "Conflicting {field} definition {name} in {raw}"
+                );
+                origins
+                    .entry((field, name))
+                    .or_insert_with(|| dir.to_owned());
+                dest.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    Ok(())
+}
 pub fn plan(
     files: &[String],
     project: Option<&str>,
@@ -709,10 +894,14 @@ pub fn plan(
         ensure!(docs.len() == 1, "Expected one Compose document");
         root = merge(root, resolve(&docs[0], env)?, &[]);
     }
+    let mut origins = Origins::new();
+    includes(&mut root, folder, env, &mut BTreeSet::new(), &mut origins)?;
     let root = &root;
     only(
         root,
-        &["name", "version", "services", "volumes", "networks"],
+        &[
+            "name", "version", "services", "volumes", "networks", "secrets", "configs",
+        ],
     )?;
     // Docker Compose ignores this key, so one file can serve both.
     let compatible = match &root["x-hatch"] {
@@ -731,6 +920,8 @@ pub fn plan(
     let name = project.or(root["name"].as_str()).unwrap_or(&fallback);
     key(name)?;
     let mut drivers = BTreeMap::from([("default".to_owned(), "bridge".to_owned())]);
+    let mut ipv6 = BTreeSet::new();
+    let mut udp = BTreeSet::new();
     if !missing(&root["networks"]) {
         for (net, config) in root["networks"]
             .as_hash()
@@ -740,13 +931,20 @@ pub fn plan(
             key(&net)?;
             let mut driver = "bridge";
             if !missing(config) {
-                only(config, &["internal", "driver"])?;
+                only(config, &["internal", "driver", "enable_ipv6"])?;
                 ensure!(
                     missing(&config["driver"]) || config["driver"].as_str() == Some("bridge"),
                     "Only bridge networks are supported"
                 );
                 if flag(&config["internal"], "internal")? == Some(false) {
                     driver = "outbound"
+                }
+                if flag(&config["enable_ipv6"], "enable_ipv6")?.unwrap_or(false) {
+                    ipv6.insert(net.clone());
+                }
+                if flag(&config["x-hatch-udp"], "x-hatch-udp")?.unwrap_or(false) {
+                    ensure!(driver == "outbound", "UDP egress requires internal: false");
+                    udp.insert(net.clone());
                 }
             }
             drivers.insert(net, driver.into());
@@ -769,6 +967,38 @@ pub fn plan(
         .iter()
         .map(|v| format!("core-{name}-{v}"))
         .collect::<BTreeSet<_>>();
+    let mut files = BTreeMap::new();
+    for field in ["secrets", "configs"] {
+        if missing(&root[field]) {
+            continue;
+        }
+        for (k, spec) in root[field].as_hash().context("Expected a file map")? {
+            let id = string(k)?;
+            ensure!(
+                !id.is_empty()
+                    && id.len() <= 255
+                    && id != "."
+                    && id != ".."
+                    && id
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)),
+                "Invalid {field} name"
+            );
+            only(spec, &["file"])?;
+            let raw =
+                string(&spec["file"]).with_context(|| format!("Expected file for {field} {id}"))?;
+            ensure!(!raw.is_empty(), "Empty source for {field} {id}");
+            let origin = origins
+                .get(&(field, id.clone()))
+                .map_or(folder, PathBuf::as_path);
+            let path = origin.join(compose::path_arg(&raw)?);
+            ensure!(
+                !path.to_str().context("Non-UTF8 path")?.contains(':'),
+                "Invalid file path"
+            );
+            files.insert((field, id), path);
+        }
+    }
     let mut services = BTreeMap::new();
     let mut inactive = BTreeSet::new();
     let mut ports = BTreeSet::new();
@@ -789,10 +1019,13 @@ pub fn plan(
             &Scope {
                 project: name,
                 name: &svc,
-                folder,
+                folder: origins
+                    .get(&("services", svc.clone()))
+                    .map_or(folder, PathBuf::as_path),
                 env,
                 compatible,
                 declared: &declared,
+                files: &files,
                 drivers: &drivers,
             },
             &mut volumes,
@@ -823,6 +1056,12 @@ pub fn plan(
         ensure!(order.len() > before, "Unknown service or dependency cycle");
     }
     Ok(Plan {
+        secret_sources: files
+            .into_iter()
+            .filter_map(|((kind, _), path)| (kind == "secrets").then_some(path))
+            .collect(),
+        ipv6,
+        udp,
         name: name.to_owned(),
         services,
         inactive,
@@ -838,18 +1077,19 @@ struct Scope<'a> {
     env: &'a Env,
     compatible: bool,
     declared: &'a BTreeSet<String>,
+    files: &'a BTreeMap<(&'static str, String), PathBuf>,
     drivers: &'a BTreeMap<String, String>,
 }
 fn service(
     v: &Yaml,
     cx: &Scope,
     volumes: &mut BTreeSet<String>,
-    ports: &mut BTreeSet<u16>,
+    ports: &mut BTreeSet<(u16, bool, bool)>,
     networks: &mut BTreeMap<String, String>,
 ) -> Result<Service> {
     let (name, svc) = (cx.project, cx.name);
     only(v, &SERVICE)?;
-    let build = build(&v["build"], cx.folder, cx.env)?;
+    let build = build(&v["build"], cx)?;
     let image = if missing(&v["image"]) && build.is_some() {
         format!("{name}-{svc}:latest")
     } else {
@@ -947,6 +1187,46 @@ fn service(
             args.extend([option.into(), string(&v[k])?])
         }
     }
+    if !missing(&v["deploy"]) {
+        only(&v["deploy"], &["resources", "replicas"])?;
+    }
+    let mut replicas = None;
+    for value in [&v["scale"], &v["deploy"]["replicas"]] {
+        if !missing(value) {
+            let n = string(value)?
+                .parse::<usize>()
+                .context("Invalid replica count")?;
+            ensure!(
+                n <= 128 && replicas.is_none_or(|r| r == n),
+                "Invalid or inconsistent replica counts"
+            );
+            replicas = Some(n);
+        }
+    }
+    if !missing(&v["deploy"]["resources"]) {
+        let deploy = &v["deploy"];
+
+        let resources = &deploy["resources"];
+        only(resources, &["limits"])?;
+        let limits = &resources["limits"];
+        only(limits, &["cpus", "memory"])?;
+        for (key, short, flag) in [
+            ("cpus", "cpus", "--cpus"),
+            ("memory", "mem_limit", "--memory"),
+        ] {
+            if !missing(&limits[key]) {
+                let value = string(&limits[key])?;
+                if missing(&v[short]) {
+                    args.extend([flag.into(), value]);
+                } else {
+                    ensure!(
+                        string(&v[short])? == value,
+                        "Conflicting limits for {short}"
+                    );
+                }
+            }
+        }
+    }
     let drops = list(&v["cap_drop"])?;
     if cx.compatible && !drops.iter().any(|c| c == "ALL") {
         args.extend(["--cap-add".into(), "DEFAULT".into()]);
@@ -969,15 +1249,22 @@ fn service(
     if !missing(&v["ports"]) {
         for p in v["ports"].as_vec().context("Expected list form")? {
             let p = port(p)?;
-            let (host, _) = resources::bridge::port(&p)?;
+            let host = resources::bridge::port(&p)?.key();
             ensure!(ports.insert(host), "Duplicate host port");
             args.extend(["-p".into(), p]);
         }
     }
     let mut mounted = BTreeSet::new();
+    let mut ephemeral = vec![];
     if !missing(&v["volumes"]) {
         for m in v["volumes"].as_vec().context("Expected list form")? {
             let (arg, dest) = mount(m, name, svc, cx.folder, volumes, cx.declared)?;
+            if (m.as_hash().is_some() && missing(&m["source"]))
+                || m.as_str()
+                    .is_some_and(|s| s.starts_with('/') && !s.contains(':'))
+            {
+                ephemeral.push(args.len() + 1);
+            }
             mounted.insert(dest);
             args.extend(["-v".into(), arg]);
         }
@@ -985,6 +1272,58 @@ fn service(
     for t in one_or_more(&v["tmpfs"])? {
         mounted.insert(t.split(':').next().unwrap_or("").to_owned());
         args.extend(["--tmpfs".into(), t]);
+    }
+    let mut file_mounts = vec![];
+    for field in ["secrets", "configs"] {
+        if missing(&v[field]) {
+            continue;
+        }
+        for item in v[field]
+            .as_vec()
+            .context("Expected a list of file grants")?
+        {
+            let (source, target) = if item.as_hash().is_some() {
+                only(item, &["source", "target"])?;
+                let target = if missing(&item["target"]) {
+                    None
+                } else {
+                    Some(string(&item["target"])?)
+                };
+                (string(&item["source"])?, target)
+            } else {
+                (string(item)?, None)
+            };
+            let file = cx
+                .files
+                .get(&(field, source.clone()))
+                .with_context(|| format!("Unknown {field} source {source}"))?;
+            let base = if field == "secrets" {
+                "/run/secrets/"
+            } else {
+                "/"
+            };
+            let target = target.unwrap_or(source);
+            let dest = if target.starts_with('/') {
+                target
+            } else {
+                format!("{base}{target}")
+            };
+            ensure!(
+                dest[1..]
+                    .split('/')
+                    .all(|part| !matches!(part, "" | "." | "..")
+                        && part
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))),
+                "Invalid {field} target"
+            );
+            ensure!(
+                mounted.insert(dest.clone()),
+                "Duplicate mount target {dest}"
+            );
+            file_mounts.push(file.clone());
+            args.extend(["-v".into(), format!("{}:{dest}:ro", file.display())]);
+        }
     }
     let mut vars = Env::new();
     if !missing(&v["env_file"]) {
@@ -1054,6 +1393,9 @@ fn service(
         list(&v["depends_on"])?
     };
     Ok(Service {
+        replicas,
+        fixed: !missing(&v["container_name"]) || v["ports"].as_vec().is_some_and(|p| !p.is_empty()),
+        ephemeral,
         options: args,
         command: command(&v["command"])?,
         deps,
@@ -1061,6 +1403,8 @@ fn service(
         image,
         build,
         mounted,
+        file_mounts,
+        isolated: v["network_mode"].as_str() == Some("none"),
         watch: watches(&v["develop"], cx.folder)?,
     })
 }
@@ -1084,12 +1428,87 @@ mod tests {
         s.options.windows(2).any(|w| w == pair)
     }
     #[test]
+    fn included_files_keep_their_directory() -> Result<()> {
+        let tmp = Stage::new("/tmp")?;
+        let sub = tmp.0.join("common");
+        fs::create_dir(&sub)?;
+        fs::write(
+            sub.join("compose.yaml"),
+            "services: {db: {build: ./image, configs: [settings]}}\nconfigs: {settings: {file: ./settings}}",
+        )?;
+        let load = |root: &str| plan(&[root.to_owned()], Some("demo"), &tmp.0, &Env::new(), &[]);
+        let p =
+            load("include: [common/compose.yaml]\nservices: {web: {image: a, depends_on: [db]}}")?;
+        assert_eq!(p.order, ["db", "web"]);
+        assert_eq!(
+            p.services["db"].build.as_ref().unwrap().context,
+            sub.join("image")
+        );
+        assert_eq!(p.services["db"].file_mounts, [sub.join("settings")]);
+        assert!(load("include: [common/compose.yaml]\nservices: {db: {image: b}}").is_err());
+        fs::write(sub.join("compose.yaml"), "include: [compose.yaml]")?;
+        assert!(load("include: [common/compose.yaml]").is_err());
+        Ok(())
+    }
+    #[test]
+    fn port_families_and_protocols() -> Result<()> {
+        let p = parse(
+            "services: {web: {image: a, ports: ['8080:80/tcp','8080:80/udp', {target: 80, published: 8080, host_ip: '::1'}]}}\nnetworks: {default: {internal: false, enable_ipv6: true, x-hatch-udp: true}}",
+        )?;
+        assert!(p.ipv6.contains("default") && p.udp.contains("default"));
+        assert!(has(&p.services["web"], ["-p", "[::1]:8080:80"]));
+        assert!(parse("services: {a: {image: a, ports: ['8080:80/udp','8080:81/udp']}}").is_err());
+        Ok(())
+    }
+    #[test]
+    fn file_grants_and_limits() {
+        let p = parse("secrets: {token: {file: token.txt}}\nconfigs: {conf: {file: settings.ini}}\nservices:\n  app:\n    image: a\n    secrets: [token]\n    configs: [{source: conf, target: /etc/demo.ini}]\n    deploy: {resources: {limits: {memory: 128m, cpus: 0.5}}}").unwrap();
+        let s = &p.services["app"];
+        assert!(has(s, ["-v", "/tmp/demo/token.txt:/run/secrets/token:ro"]));
+        assert!(has(s, ["-v", "/tmp/demo/settings.ini:/etc/demo.ini:ro"]));
+        assert!(has(s, ["--memory", "128m"]) && has(s, ["--cpus", "0.5"]));
+        assert!(parse("services: {app: {image: a, secrets: [missing]}}").is_err());
+        assert!(parse("configs: {x: {file: settings}}\nservices: {app: {image: a, configs: [{source: x, target: '../bad'}]}}").is_err());
+        assert!(
+            parse("services: {app: {image: a, cpus: 1, deploy: {resources: {limits: {cpus: 2}}}}}")
+                .is_err()
+        );
+    }
+    #[test]
     fn ordered() {
         let p = parse("services:\n  api: {image: busybox, depends_on: [db]}\n  db: {image: busybox}\n  worker: {image: busybox}").unwrap();
         assert_eq!(p.order, ["db", "worker", "api"]);
         let picked = p.select(&["api".into()]).unwrap();
         assert_eq!(picked.into_iter().collect::<Vec<_>>(), ["api", "db"]);
         assert!(p.select(&["nope".into()]).is_err());
+    }
+    #[test]
+    fn native_build_grants_are_separate_from_runtime() -> Result<()> {
+        let p = parse(
+            "secrets: {cred: {file: ./token}}\nservices:\n  api:\n    build:\n      context: ./src\n      labels: {revision: r3}\n      pull: true\n      no_cache: true\n      network: none\n      platforms: [linux/amd64]\n      secrets: [{source: cred, target: registry}]",
+        )?;
+        let service = &p.services["api"];
+        let recipe = service.build.as_ref().unwrap();
+        assert_eq!(recipe.secrets["registry"], Path::new("/tmp/demo/token"));
+        assert_eq!(recipe.labels, vec![("revision".into(), "r3".into())]);
+        assert!(recipe.pull && recipe.no_cache);
+        assert!(service.file_mounts.is_empty());
+        assert!(!service.options.iter().any(|arg| arg.contains("token")));
+        for build in [
+            "{secrets: [cred,cred]}",
+            "{secrets: [{source: cred, target: ../token}]}",
+            "{secrets: [{source: cred, uid: 42}]}",
+            "{platforms: [linux/arm64]}",
+            "{x-hatch-builder: other}",
+        ] {
+            assert!(
+                parse(&format!(
+                    "secrets: {{cred: {{file: token}}}}\nservices: {{api: {{build: {build}}}}}"
+                ))
+                .is_err()
+            );
+        }
+        Ok(())
     }
     #[test]
     fn compose_build() {

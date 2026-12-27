@@ -104,11 +104,10 @@ pub fn supervise(
     dir: &Path,
     id: &str,
     token: &str,
+    m: &Value,
 ) -> std::io::Result<ExitStatus> {
     let mut child = cmd.spawn()?;
-    let Ok(m) = read(&dir.join("meta")) else {
-        return child.wait();
-    };
+    logs::watch(dir, m["LogMax"].as_u64().unwrap_or(logs::LIMIT));
     let h = &m["Healthcheck"];
     if h.is_null() || h["Test"][0] == "NONE" || validate("no", h).is_err() {
         return child.wait();

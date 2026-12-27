@@ -22,13 +22,29 @@ pub fn layers() -> Result<(File, PathBuf)> {
     mkdir(&path)?;
     Ok((lock, path))
 }
-/// BuildKit allows a single daemon per state directory.
-pub fn builds() -> Result<(File, PathBuf)> {
+/// A build may already hold the catalog lock. Never wait behind a prune here.
+pub fn try_layers() -> Result<(File, PathBuf)> {
+    let lock = guard("layers.lock")?;
+    lock.try_lock_shared()?;
+    Ok((lock, dir().join("layers/sha256")))
+}
+/// Builds can overlap. Mount cache eviction requires exclusive ownership.
+pub fn build_lease() -> Result<File> {
     let lock = guard("build.lock")?;
-    lock.lock()?;
-    let path = dir().join("buildkit");
-    mkdir(&path)?;
-    Ok((lock, path))
+    lock.lock_shared()?;
+    Ok(lock)
+}
+pub fn prune_builds() -> Result<u64> {
+    let lock = guard("build.lock")?;
+    lock.try_lock().context("Build in progress")?;
+    let path = dir().join("mounts");
+    if !path.try_exists()? {
+        return Ok(0);
+    }
+    ensure!(fs::symlink_metadata(&path)?.is_dir(), "Invalid build cache");
+    let bytes = system::allocated(std::slice::from_ref(&path))?;
+    fs::remove_dir_all(path)?;
+    Ok(bytes)
 }
 fn excess(mut files: Vec<(std::time::SystemTime, u64, PathBuf)>, limit: u64) -> Vec<PathBuf> {
     files.sort();
@@ -80,7 +96,7 @@ pub fn used(lock: File, blobs: &[String]) -> Result<()> {
 pub fn run(args: &[String]) -> Result<()> {
     match args {
         [] => {
-            for name in ["layers", "buildkit"] {
+            for name in ["layers", "mounts"] {
                 let path = dir().join(name);
                 let mut size = 0;
                 if path.is_dir() {
@@ -97,12 +113,12 @@ pub fn run(args: &[String]) -> Result<()> {
                 println!("{}", json!({"Cache":name,"Bytes":size}));
             }
         }
+        [op] if op == "prune-builds" => println!("{}", prune_builds()?),
         [op] if op == "prune" => {
+            prune_builds()?;
             let lock = guard("layers.lock")?;
             lock.lock()?;
             trim(0)?;
-            let (_build, path) = builds()?;
-            fs::remove_dir_all(path)?;
         }
         _ => anyhow::bail!("Expected cache or cache prune"),
     }

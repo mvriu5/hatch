@@ -4,6 +4,7 @@ set -euo pipefail
 export HATCH_BIN=${HATCH_BIN:-/opt/hatch/hatch-core-linux}
 python3 - <<'PY'
 import json, os, statistics, subprocess, time
+from pathlib import Path
 h = os.environ["HATCH_BIN"]
 def cli(*args):
     return subprocess.check_output([h, "core", *args], text=True).strip()
@@ -34,6 +35,38 @@ try:
             with open(group+"/memory.max") as f:
                 assert int(f.read()) == 64*1024*1024
             request("core-kill")
+        # An endpoint created *after* session init must still be visible to
+        # the monitor. A failed cache clone must not weaken device policy.
+        if os.environ.get("HATCH_TEST_BRIDGE"):
+            net="core-session-"+key[:12]
+            cli("network","create","--driver","bridge",net)
+            first=key
+            try:
+                key=cli("create","--network",net,"busybox:1.37","sleep","90")
+                try:
+                    devices=[]
+                    for _ in range(3):
+                        request("core-start")
+                        main_pid=json.loads(cli("inspect",key))[0]["State"]["Pid"]
+                        assert Path(f"/proc/{main_pid}/ns/net").stat().st_ino != Path("/proc/self/ns/net").stat().st_ino
+                        for task in Path(f"/proc/{proc.pid}/task").glob("*/children"):
+                            try:
+                                for child in task.read_text().split():
+                                    base=Path("/proc")/child
+                                    if key.encode() in (base/"cmdline").read_bytes().split(b"\0"):
+                                        entries=(base/"mountinfo").read_text().splitlines()
+                                        print("Monitor",child,[line for line in entries if " /sys/fs/bpf " in line])
+                                        devices.extend(line.split()[2] for line in entries if " /sys/fs/bpf " in line and " - bpf " in line)
+                            except FileNotFoundError:
+                                continue
+                        request("core-kill")
+                    print("Bridge monitor bpffs devices",devices)
+                    assert len(devices)==3 and len(set(devices))==1
+                finally:
+                    cli("rm","-f",key)
+            finally:
+                key=first
+                cli("network","rm",net)
         proc.stdin.close()
         assert proc.wait(timeout=5) == 0
         print("First start", timings[0], "warm median", statistics.median(timings[1:]), "ms")

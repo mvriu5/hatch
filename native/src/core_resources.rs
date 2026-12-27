@@ -78,7 +78,7 @@ fn references(kind: &str, name: &str) -> Result<Vec<String>> {
     }
     Ok(refs)
 }
-fn names(kind: &str) -> Result<Vec<String>> {
+pub(super) fn names(kind: &str) -> Result<Vec<String>> {
     let mut out = vec![];
     if base(kind).try_exists()? {
         for entry in fs::read_dir(base(kind))? {
@@ -92,12 +92,20 @@ fn names(kind: &str) -> Result<Vec<String>> {
     out.sort();
     Ok(out)
 }
-fn info(kind: &str, name: &str) -> Result<Value> {
+pub(super) fn info(kind: &str, name: &str) -> Result<Value> {
     let dir = resource(kind, name)?;
     ensure!(dir.is_dir(), "Unknown Core {kind} {name}");
     let refs = references(kind, name)?;
     Ok(if kind == NETWORK {
-        json!({"Name":name,"Id":net_id(&dir)?,"Driver":if dir.join("bridge").exists(){"bridge"}else{"hatch-loopback"},"Internal":!dir.join("egress").exists(),"Containers":refs})
+        let mut pools = vec![];
+        if dir.join("bridge").exists() {
+            let subnet = bridge::subnet(&dir)?;
+            pools.push(json!({"Subnet":format!("10.89.{subnet}.0/24")}));
+            if dir.join("ipv6").exists() {
+                pools.push(json!({"Subnet":format!("{}/64",bridge::ula(subnet,0))}));
+            }
+        }
+        json!({"Name":name,"EnableIPv6":dir.join("ipv6").exists(),"OutboundUDP":dir.join("udp").exists(),"IPAM":{"Config":pools},"Id":net_id(&dir)?,"Driver":if dir.join("bridge").exists(){"bridge"}else{"hatch-loopback"},"Internal":!dir.join("egress").exists(),"Containers":refs})
     } else {
         let usage = Command::new("/usr/bin/du")
             .args(["--summarize", "--one-file-system", "--block-size=1", "--"])
@@ -120,22 +128,49 @@ pub fn run(kind: &str, args: &[String]) -> Result<()> {
     let _lock = catalog()?;
     mkdir(&base(kind))?;
     match args {
-        [op, flag, driver, rest @ .., name]
-            if kind == NETWORK
-                && (rest.is_empty() || rest.len() == 2 && rest[0] == "--subnet")
-                && op == "create"
-                && matches!(flag.as_str(), "--driver" | "-d")
-                && matches!(driver.as_str(), "bridge" | "outbound") =>
-        {
+        [op, options @ .., name] if kind == NETWORK && op == "create" && !options.is_empty() => {
+            let mut driver = None;
+            let mut subnet = None;
+            let mut ipv6 = false;
+            let mut udp = false;
+            let mut it = options.iter();
+            while let Some(flag) = it.next() {
+                match flag.as_str() {
+                    "-d" | "--driver" if driver.is_none() => {
+                        driver = Some(it.next().context("Missing driver")?.as_str())
+                    }
+                    "--subnet" if subnet.is_none() => {
+                        subnet = Some(it.next().context("Missing subnet")?.as_str())
+                    }
+                    "--ipv6" if !ipv6 => ipv6 = true,
+                    "--udp" if !udp => udp = true,
+                    _ => anyhow::bail!("Unsupported or duplicate network option {flag}"),
+                }
+            }
+            let driver = driver.unwrap_or("bridge");
+            ensure!(
+                matches!(driver, "bridge" | "outbound"),
+                "Expected bridge or outbound"
+            );
+            ensure!(
+                !udp || driver == "outbound",
+                "Use --driver outbound for UDP egress"
+            );
             let dest = resource(kind, name)?;
             ensure!(!dest.try_exists()?, "Resource already exists");
             let stage = Stage::new(base(kind).to_str().unwrap())?;
             fs::write(stage.0.join("id"), random_id()?)?;
             fs::write(stage.0.join("bridge"), "1")?;
-            if driver == "outbound" {
-                fs::write(stage.0.join("egress"), "1")?;
+            for (enabled, key) in [
+                (driver == "outbound", "egress"),
+                (ipv6, "ipv6"),
+                (udp, "udp"),
+            ] {
+                if enabled {
+                    fs::write(stage.0.join(key), "1")?;
+                }
             }
-            if let [_, subnet] = rest {
+            if let Some(subnet) = subnet {
                 let n = subnet
                     .strip_prefix("10.89.")
                     .and_then(|s| s.strip_suffix(".0/24"))

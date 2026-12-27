@@ -3,6 +3,9 @@ target/
 *.pdb
 *.log
 *.csv
+!docs/core-comparison.csv
+!docs/startup.csv
+!docs/desktop-round5.csv
 .env
 .env.*
 .vscode/

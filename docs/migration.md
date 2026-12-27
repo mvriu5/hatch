@@ -7,7 +7,7 @@ Core owns one local catalog under `/var/lib/hatch/core`. Both `hatch native` and
 Keep the previous Windows executable, its WSL worker, and the tools referenced by old containers in place. In a fresh PowerShell window run the following from the new checkout.
 
 ~~~powershell
-.\scripts\build.ps1 -InstallUbuntu -SideBySide
+.\scripts\build.ps1 -InstallUbuntu -LegacyMigration -SideBySide
 $env:HATCH_LINUX = '/opt/hatch/hatch-core-linux'
 $env:HATCH_PIPE = 'hatch-core-preview'
 $h = (Resolve-Path .\target\release\hatch.exe).Path

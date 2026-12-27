@@ -4,7 +4,7 @@ Fresh installations use Hatch Core, a Rust backend for isolated workloads with r
 
 ## Standalone installation
 
-On Windows x64 with Ubuntu amd64 in WSL 2, use the Rust MSVC toolchain, Git, PowerShell 7.3+, curl, iproute2 and Ubuntu package indexes. Run these commands in the repository. The default installer sets up the Rust worker, crun, umoci and Skopeo without downloading nerdctl, CNI or the containerd shim. Use the [side-by-side installer](migration.md) if an existing installation still owns containerd workloads.
+On Windows x64 with Ubuntu amd64 in WSL 2, use the Rust MSVC toolchain, Git, PowerShell 7.3+, curl, iproute2 and Ubuntu package indexes. Run these commands in the repository. The default installer sets up the Rust worker and crun without downloading nerdctl, CNI or the containerd shim. Use the [side-by-side installer](migration.md) if an existing installation still owns containerd workloads.
 
 ```powershell
 rustup target add x86_64-unknown-linux-musl
@@ -14,9 +14,9 @@ $h = (Resolve-Path .\target\release\hatch.exe).Path
 & $h core images
 ```
 
-Short image names resolve against Docker Hub. Use a fully qualified reference for other registries and [log in](#private-registries) for private ones. The pull uses Skopeo with verified HTTPS and Linux amd64 selection. It stores the converted OCI layout in a private temporary directory and imports the unpacked image under the supplied name. The recorded digest describes the OCI copy. Registry manifest conversion can change that digest. Use trusted images. Only the pull step needs registry access.
+Short image names use Docker Hub by default. See [registry configuration](registry.md) for native HTTPS transfers, private registry credentials and overrides.
 
-Use `hatch daemon --core-only` to disable Docker operations on the inventory pipe. Both daemon modes serve the Core inventory. The explicit Docker CLI bridge is separate.
+The Windows daemon serves Core by default. The `--core-only` flag is accepted for existing launchers. The explicit Docker CLI bridge is separate.
 
 The standalone CLI supports detached `run -d` and synchronous, network-disabled `run --rm` jobs. Diffy can use these for file listings and TAR transfers. Only a single regular Windows archive file under `/mnt` can be staged at `/archive.tar`. Export requires an empty file. Core supports `backup VOLUME SNAPSHOT`, `clone VOLUME NEW_VOLUME` and `restore SNAPSHOT NEW_VOLUME`. Stop writers before copying. Use trusted local snapshots.
 
@@ -30,7 +30,7 @@ hatch core pull ghcr.io/USER/app:1
 hatch core logout ghcr.io
 ```
 
-Without `--password-stdin`, Hatch asks for the password. Passwords on the command line are rejected. Omit the registry for Docker Hub. Pulls, builds and Compose use the login. It is stored unencrypted in `/var/lib/hatch/core/auth/config.json`, readable by Ubuntu root only. Use a token with read access.
+Interactive login requires the optional Skopeo tools. Passwords on the command line are rejected. Omit the registry for Docker Hub. Pulls, builds and Compose use the login. It is stored unencrypted in `/var/lib/hatch/core/auth/config.json`, readable by Ubuntu root only. Use a token with read access.
 
 ### Stopping containers
 
@@ -49,7 +49,7 @@ hatch core run -d --writable --cap-add DEFAULT nginx:1.31.10-alpine-otel
 
 ## Local builds
 
-Install `buildkitd` and `buildctl` under `/usr/bin`, `/usr/local/bin` or `/opt/hatch/buildkit/bin`. The optional `-WithBuildKit` installer flag downloads pinned BuildKit tools.
+Use `hatch build -t demo:v1 .` for [Dockerfiles and Hatchfiles](native-build.md). Hatch Core executes all builds locally. RUN defaults to an isolated network. Explicit `--network outbound` enables the filtered relay.
 
 ```powershell
 hatch core build -t demo:v1 .
@@ -58,21 +58,15 @@ hatch core logs core-demo
 hatch core rm -f core-demo
 ```
 
-Use a local directory containing a Dockerfile. `-f FILE`, `--build-arg KEY=value` and `--target STAGE` are supported. Hatch starts a temporary BuildKit OCI worker with crun, exports Linux amd64 to an OCI layout and imports the result directly. The worker stops after the build. Its cache stays in `/var/lib/hatch/core/cache` so that the next build only repeats changed steps. BuildKit limits it to about 10 GB. Building an existing tag moves the tag. Containers keep the image they were created from. One build runs at a time. BuildKit may use host networking during builds. Only use trusted build contexts and Dockerfiles. Runtime network policy applies to the resulting containers.
+Use `-f FILE`, `--build-arg KEY=value`, `--secret id=NAME,src=FILE`, `--label KEY=value` and `--target STAGE` for local builds. The final stage exports an OCI layout. Moving a tag does not replace the images used by existing containers. Only build trusted files and contexts. Mount caches persist until `hatch builder prune`. Old external builder data is left untouched.
 
-Compose accepts `build: ./directory` or a mapping with `context`, `dockerfile`, `args` and `target`. It builds missing images and rebuilds when these settings change. Run `up -d --build` after editing source files. An unchanged result keeps the running container.
+Compose accepts `build: ./directory` or a mapping with `context`, `dockerfile`, `args` and `target`. It builds missing images and rebuilds when these settings change. The context index detects source edits. Use `up -d --build` to force a build. An unchanged result keeps the running container.
 
 Pulled layers are cached as well, up to 5 GB. `hatch core cache` prints both sizes and `hatch core cache prune` deletes them.
 
 ## Adding Core to an existing installation
 
-Use the [development build](performance.md#development) on Ubuntu amd64 in WSL 2 with the Hatch worker, Windows service and pinned crun installed. The image unpacker is only needed when adding an image. Hatch can use an existing `/usr/bin/umoci`. Otherwise run the following from the repository in PowerShell to extract Ubuntu's package into `/opt/hatch`.
-
-```powershell
-wsl -d Ubuntu -u root --exec sh scripts/install-core.sh
-```
-
-Use `wsl -d Ubuntu -u root --exec sh scripts/install-registry.sh` to add anonymous registry pulls to an existing installation.
+Use the [development build](performance.md#development) on Ubuntu amd64 in WSL 2 with the Hatch worker, Windows service and pinned crun installed. Image pulls and layer extraction are built into the worker. Optional compatibility tools are listed in the [installation guide](distribution.md).
 
 Only use trusted local images and layouts. The worker runs as root. Digest checking does not authenticate the image publisher. The following example assumes an OCI layout with a matching tag in its index. Supply the absolute path inside Ubuntu.
 
@@ -188,7 +182,7 @@ services:
     healthcheck: {test: pg_isready -U postgres}
 ```
 
-Core supports `restart`, `healthcheck` with `CMD` or `CMD-SHELL`, and `depends_on` with `service_started`, `service_healthy` or `service_completed_successfully`. Dependency waits time out after 180 seconds. Until the first regular interval has passed, Core probes more often to notice a healthy service early. Failed early probes do not count. Secrets and configs require Docker Compose. Project names must be unique. Keep the file available for lifecycle commands.
+Core supports `restart`, `healthcheck` with `CMD` or `CMD-SHELL`, and `depends_on` with `service_started`, `service_healthy` or `service_completed_successfully`. Dependency waits time out after 180 seconds. Until the first regular interval has passed, Core probes more often to notice a healthy service early. Failed early probes do not count. Core supports file-backed secrets and configs. See the [Compose matrix](compose-matrix.md) for the limits. Project names must be unique. Keep the file available for lifecycle commands.
 
 ### Separate networks
 
@@ -221,7 +215,7 @@ services:
 
 ## Outbound traffic
 
-The default Core bridge stays private. To opt into outbound traffic, set `networks.default.internal` to `false` as above or use `hatch core network create --driver outbound core-net`. Ubuntu must provide iproute2 and iptables. Hatch sets a route and TCP redirect rules inside the container network namespace only. The Rust relay supports public IPv4 TCP and forwards UDP DNS to the WSL resolver. It excludes private and link-local TCP destinations outside the project bridge. IPv6 transport and general outbound UDP are unsupported. The relay reserves loopback TCP port 15001 and DNS at 127.0.0.11.
+The default Core bridge stays private. To opt into outbound traffic, set `networks.default.internal` to `false` as above or use `hatch core network create --driver outbound core-net`. Ubuntu must provide iproute2 and iptables. Hatch sets a route and TCP redirect rules inside the container network namespace only. The Rust relay supports public IPv4 TCP and forwards UDP DNS to the WSL resolver. It excludes private and link-local TCP destinations outside the project bridge. Enable IPv6 and UDP separately as described in [bridge networking](networking.md). The relay reserves loopback TCP port 15001 and DNS at 127.0.0.11.
 
 Run `HATCH_TEST_INTERNET=1 bash scripts/core-compose.sh` as Ubuntu root with BusyBox 1.37 loaded. The test hides the containerd socket and compatibility tools in a private mount namespace. Omit the variable for an offline check.
 
@@ -272,8 +266,8 @@ Use distinct names across backends. Diffy can list mount associations through th
 - Images share identical layers on disk. A pull only unpacks layers that are missing. Hatch checks every layer against the digest in the image and deletes it with the last image or container that uses it. Images from older versions stay unpacked separately until you pull or build them again. Older workers cannot use images in the new format. Images with unusual layers, or more than 100, are still unpacked as a whole.
 - Core keeps images and container copies in `/var/lib/hatch/core` and runtime state in `/run/hatch-core`. A container only stores its changes above the shared image. The overlay mount exists in the private mount namespace of the container and ends with it. Filesystems without overlay support fall back to a full copy. Containers created by older versions keep their copy. Removing an image with `hatch core rmi IMAGE` preserves existing containers. Its files are deleted with the last of them.
 - Logs rotate at 10 MiB and keep one older part. Change this with `--log-max-size SIZE`. Follow a log with `hatch core logs -f [--tail N] NAME`.
-- Diffy uses the shared Hatch inventory. Core supports basic lifecycle actions and a subset of inspect templates and statistics. Core does not expose a Docker Engine socket.
+- Diffy uses the shared Hatch inventory. Core supports basic lifecycle actions and a subset of inspect templates and statistics. The [private Core API](api.md) includes a subset of Docker routes.
 - Use `--restart no|always|unless-stopped|on-failure[:N]` and `--health-cmd`, `--health-interval`, `--health-timeout` and `--health-retries` for supervised services. Duration flags take integer ms, s or m. Manual stops cancel automatic restart. After a WSL restart, the worker resumes containers with `always` or `unless-stopped` that were running before. This happens when the Hatch daemon or a private session starts. Containers last started by an older version have to be started once first. Test with `bash scripts/core-policy.sh`.
-- Use Docker Compose for advanced Compose options and general UDP. Existing containers stay on their original backend. Installing Core does not migrate data or stop any shared services.
+- Check [the Compose matrix](compose-matrix.md) for feature limits. Existing containers stay on their original backend. Installing Core does not migrate data or stop any shared services.
 
 Run `wsl -d Ubuntu -u root --exec bash scripts/core-smoke.sh` with the example image loaded to check lifecycle operations with the containerd socket hidden in a private mount namespace.
