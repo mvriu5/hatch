@@ -1,5 +1,7 @@
 # Performance
 
+See [Rust release profiles and local PGO](compiler-profiles.md) for the Windows CLI and musl worker build comparison, isolated workloads and training commands.
+
 ## Reproduce the chart
 
 The comparison covers Core and three Docker clients. Both the native CLI and SDK now use Core. See [443ea3f](https://github.com/mvriu5/hatch/tree/443ea3f) for the previous five-backend comparison.
