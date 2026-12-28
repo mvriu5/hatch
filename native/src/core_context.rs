@@ -209,7 +209,42 @@ fn frame(sum: &mut Sha256, data: &[u8]) {
     sum.update(data);
 }
 pub(crate) fn fingerprint(recipe: &builder::Recipe, cache: &Path) -> Result<String> {
+    Ok(scan(recipe, cache, true)?.digest)
+}
+
+/// Paths identify files in the local index, never in the portable build key.
+/// The project watcher still distinguishes different configured directories.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Scan {
+    pub digest: String,
+    pub ignore: Option<String>,
+    entries: BTreeMap<PathBuf, [u8; 32]>,
+}
+impl Scan {
+    pub fn inputs(&self, paths: &[String]) -> String {
+        let mut sum = Sha256::new();
+        for path in paths {
+            // Dynamic expressions and patterns conservatively depend on
+            // the entire filtered context, including newly matching files.
+            if path.contains(['$', '*', '?', '[', '\\']) || path.split('/').any(|p| p == "..") {
+                return self.digest.clone();
+            }
+            let prefix = Path::new(path.trim_start_matches('/'));
+            let prefix = prefix.strip_prefix(".").unwrap_or(prefix);
+            for (name, hash) in self.entries.range(prefix.to_owned()..) {
+                if !name.starts_with(prefix) {
+                    break;
+                }
+                frame(&mut sum, hash);
+            }
+        }
+        format!("{:x}", sum.finalize())
+    }
+}
+pub(crate) fn scan(recipe: &builder::Recipe, cache: &Path, project: bool) -> Result<Scan> {
     let ignore = Ignore::load(recipe)?;
+    let mut files = BTreeMap::new();
+    let mut links = BTreeMap::new();
     let previous: Index = fs::read(cache)
         .ok()
         .and_then(|s| serde_json::from_slice(&s).ok())
@@ -219,7 +254,7 @@ pub(crate) fn fingerprint(recipe: &builder::Recipe, cache: &Path) -> Result<Stri
     frame(
         &mut sum,
         &serde_json::to_vec(&(
-            &recipe.context,
+            project.then_some(&recipe.context),
             &recipe.dockerfile,
             &recipe.args,
             &recipe.target,
@@ -231,6 +266,7 @@ pub(crate) fn fingerprint(recipe: &builder::Recipe, cache: &Path) -> Result<Stri
         ))?,
     );
     // Always track recipe and active ignore policy, even when excluded from COPY.
+    let mut policy = None;
     for path in [&ignore.recipe, &ignore.file] {
         if path == &ignore.file && !path.try_exists()? {
             continue;
@@ -240,10 +276,11 @@ pub(crate) fn fingerprint(recipe: &builder::Recipe, cache: &Path) -> Result<Stri
             .with_context(|| format!("Missing build input {}", path.display()))?;
         let m = real.metadata()?;
         ensure!(m.is_file(), "Expected regular build input");
-        frame(
-            &mut sum,
-            digest(&real, &m, &previous, &mut index)?.as_bytes(),
-        );
+        let hash = digest(&real, &m, &previous, &mut index)?;
+        frame(&mut sum, hash.as_bytes());
+        if path == &ignore.file {
+            policy = Some(hash);
+        }
     }
     let mut pending = vec![recipe.context.clone()];
     while let Some(folder) = pending.pop() {
@@ -264,28 +301,72 @@ pub(crate) fn fingerprint(recipe: &builder::Recipe, cache: &Path) -> Result<Stri
             if excluded {
                 continue;
             }
-            frame(&mut sum, relative.as_os_str().as_bytes());
+            let mut item = Sha256::new();
+            frame(&mut item, relative.as_os_str().as_bytes());
             for n in [m.mode(), m.uid(), m.gid()] {
-                sum.update(n.to_be_bytes());
+                item.update(n.to_be_bytes());
             }
             if m.is_symlink() {
-                frame(&mut sum, fs::read_link(&path)?.as_os_str().as_bytes());
+                frame(&mut item, fs::read_link(&path)?.as_os_str().as_bytes());
             } else if m.is_file() {
+                // COPY preserves hard links. Bind their topology without
+                // incorporating host inode numbers into a portable key.
+                let first = links
+                    .entry((m.dev(), m.ino()))
+                    .or_insert_with(|| relative.to_owned());
+                frame(&mut item, first.as_os_str().as_bytes());
                 frame(
-                    &mut sum,
+                    &mut item,
                     digest(&path, &m, &previous, &mut index)?.as_bytes(),
                 );
+            }
+            let hash: [u8; 32] = item.finalize().into();
+            frame(&mut sum, &hash);
+            if !project {
+                files.insert(relative.to_owned(), hash);
             }
         }
     }
     if index != previous {
         write(cache, &serde_json::to_value(&index)?)?;
     }
-    Ok(format!("{:x}", sum.finalize()))
+    Ok(Scan {
+        digest: format!("{:x}", sum.finalize()),
+        entries: files,
+        ignore: policy,
+    })
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn copy_keys_follow_filtered_subtrees_and_hard_link_topology() -> Result<()> {
+        let tmp = Stage::new("/tmp")?;
+        let root = tmp.0.join("ctx");
+        fs::create_dir_all(root.join("src"))?;
+        fs::write(root.join("Dockerfile"), "FROM scratch\nCOPY src /src")?;
+        fs::write(root.join(".dockerignore"), "src/ignored")?;
+        fs::write(root.join("src/one"), b"a")?;
+        fs::write(root.join("src/two"), b"a")?;
+        let (_, recipe) =
+            builder::Recipe::parse(&["-t".into(), "demo".into(), root.to_str().unwrap().into()])?;
+        let current = || scan(&recipe, &tmp.0.join("index"), false);
+        let key = |scan: &Scan| scan.inputs(&["./src/".into()]);
+        let a = current()?;
+        fs::write(root.join("src/ignored"), "hidden")?;
+        fs::write(root.join("src-other"), "unrelated")?;
+        let b = current()?;
+        assert_eq!(key(&a), key(&b));
+        assert_ne!(a.inputs(&[".".into()]), b.inputs(&[".".into()]));
+        fs::remove_file(root.join("src/two"))?;
+        fs::hard_link(root.join("src/one"), root.join("src/two"))?;
+        let c = current()?;
+        assert_ne!(key(&b), key(&c));
+        fs::write(root.join("src/one"), "b")?;
+        assert_ne!(key(&c), key(&current()?));
+        Ok(())
+    }
+
     #[test]
     fn secrets_do_not_enter_copy_or_project_indexes() -> Result<()> {
         let tmp = Stage::new("/tmp")?;

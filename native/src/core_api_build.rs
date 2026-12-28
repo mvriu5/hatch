@@ -354,7 +354,11 @@ fn execute(
             "Additional tag already exists: {tag}"
         );
     }
-    builder::build(&build.tag, &build.recipe)?;
+    let metrics = builder::build(&build.tag, &build.recipe)?;
+    if !build.quiet {
+        let line = json!({"stream":format!("Build cache {}\n",json!(metrics))});
+        let _ = tx.blocking_send(Bytes::from(format!("{line}\n")));
+    }
     for tag in &build.aliases {
         catalog_api::tag(&build.tag, tag)?;
     }
@@ -453,6 +457,25 @@ mod tests {
         assert_eq!(fs::metadata(f)?.mode() & 0o7777, 0o755);
         let b = Stage::new("/tmp")?;
         assert!(unpack(&archive(tar::EntryType::Regular, true)?, &b.0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn upload_keys_ignore_staging_directory_but_bind_content_and_options() -> Result<()> {
+        let temp = Stage::new("/tmp")?;
+        let key = |uri: &str, data: &[u8]| -> Result<String> {
+            let mut build = parse(&uri.parse()?)?;
+            let context = Stage::new("/tmp")?;
+            unpack(&archive(tar::EntryType::Regular, false)?, &context.0)?;
+            fs::write(context.0.join("Dockerfile"), "FROM scratch\nCOPY sub /sub")?;
+            fs::write(context.0.join("sub/file"), data)?;
+            build.recipe.context = context.0.clone();
+            Ok(compose::context::scan(&build.recipe, &temp.0.join("index"), false)?.digest)
+        };
+        let a = key("/build?t=a", b"one")?;
+        assert_eq!(a, key("/build?t=a", b"one")?);
+        assert_ne!(a, key("/build?t=a", b"two")?);
+        assert_ne!(a, key("/build?t=a&target=other", b"one")?);
         Ok(())
     }
 

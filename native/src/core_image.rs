@@ -12,7 +12,10 @@ fn lookup(image: &str) -> Result<Option<PathBuf>> {
     let config = registry::Config::load()?;
     let full = config.resolve(image);
     let mut same = None;
-    for (dir, data) in entries(IMAGES, "image")? {
+    for dir in dirs(IMAGES)? {
+        let Some(data) = present(&dir, read(&dir.join("image")))? else {
+            continue;
+        };
         let name = data["ref"].clone();
         if name == image {
             return Ok(Some(dir));
@@ -23,6 +26,42 @@ fn lookup(image: &str) -> Result<Option<PathBuf>> {
     }
     Ok(same)
 }
+/// Keep the directory inode alive across unlocked work. A migration can
+/// exchange a directory without changing either its path or public ID.
+pub(super) struct Snapshot {
+    pub path: PathBuf,
+    handle: File,
+    pub data: Value,
+}
+impl Snapshot {
+    pub fn capture(name: &str) -> Result<Self> {
+        Self::open(find(name)?)
+    }
+    pub fn open(path: PathBuf) -> Result<Self> {
+        Ok(Self {
+            handle: File::open(&path)?,
+            data: read(&path.join("image"))?,
+            path,
+        })
+    }
+    pub fn validate_path(&self, path: &Path) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let old = self.handle.metadata()?;
+        let current = fs::symlink_metadata(path)?;
+        ensure!(
+            path == self.path
+                && current.dev() == old.dev()
+                && current.ino() == old.ino()
+                && read(&path.join("image"))? == self.data,
+            "Image changed during operation. Retry"
+        );
+        Ok(())
+    }
+    pub fn validate(&self, name: &str) -> Result<()> {
+        self.validate_path(&find(name)?)
+    }
+}
+
 pub(super) fn digest(d: &Value) -> Result<&str> {
     d["digest"]
         .as_str()
@@ -48,7 +87,8 @@ fn metadata_blob(dir: &Path, hash: &str) -> Result<Value> {
     );
     Ok(serde_json::from_slice(&bytes)?)
 }
-/// The caller holds the catalog lock. Pin the base in the private build layout
+/// The caller holds a layer lease and revalidates the image before commit.
+/// Pin the base in the private build layout
 /// before releasing the cache lease, so concurrent pruning cannot break export.
 pub(super) fn base_blobs(image: &Path, dest: &Path) -> Result<(Vec<Value>, Vec<Value>)> {
     let (_lease, cache) = cache::try_layers()?;
@@ -127,6 +167,27 @@ fn retain_layout(source: &Path, desc: &Value, manifest: &Value) -> Result<()> {
     let used = copy_layout(source, desc, manifest, &cache)?;
     cache::used(lock, &used)
 }
+/// Hash the exact bytes being persisted, without rereading the destination.
+pub(super) fn stream_blob(mut source: impl Read, dest: &mut File) -> Result<(String, u64)> {
+    use std::io::Write;
+    let mut sha = Sha256::new();
+    let mut buffer = vec![0; 128 * 1024];
+    let mut size = 0;
+    loop {
+        let n = match source.read(&mut buffer) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if n == 0 {
+            break;
+        }
+        dest.write_all(&buffer[..n])?;
+        sha.update(&buffer[..n]);
+        size += n as u64;
+    }
+    Ok((format!("{:x}", sha.finalize()), size))
+}
+
 fn copy_layout(source: &Path, desc: &Value, manifest: &Value, cache: &Path) -> Result<Vec<String>> {
     let dir = cache.join("sha256");
     mkdir(&dir)?;
@@ -157,8 +218,8 @@ fn copy_layout(source: &Path, desc: &Value, manifest: &Value, cache: &Path) -> R
                 .create_new(true)
                 .mode(0o600)
                 .open(&path)?;
-            std::io::copy(&mut input.take(size), &mut output)?;
-            distribution::verified(&path, id, size)?;
+            let (actual, len) = stream_blob(input.take(size), &mut output)?;
+            ensure!(len == size && actual == id, "Blob digest mismatch");
         }
     }
     for entry in fs::read_dir(&stage.0)? {
@@ -318,12 +379,15 @@ fn unused(image: &str) -> Result<()> {
 }
 /// Remove a tag. Containers keep their layer until the last one is gone.
 pub fn untag(image: &str) -> Result<()> {
-    let _guard = catalog()?;
-    release(&find(image)?)
+    let guard = catalog()?;
+    let retired = release(&find(image)?)?;
+    drop(guard);
+    drop(retired);
+    Ok(())
 }
 /// Move a tag to another image. Existing containers keep the previous one.
 pub fn retag(from: &str, to: &str) -> Result<()> {
-    let _guard = catalog()?;
+    let guard = catalog()?;
     let path = find(from)?;
     let old = lookup(to)?;
     if old.as_ref() == Some(&path) {
@@ -344,20 +408,21 @@ pub fn retag(from: &str, to: &str) -> Result<()> {
     // metadata write cannot take down the old image. Container creation takes
     // this same catalog lock, so only fully resolved versions are selectable.
     write(&file, &data)?;
-    if let Some(old) = old
-        && let Err(err) = release(&old)
-    {
-        if old.try_exists()? {
-            write(&file, &source).context("Could not roll back tag replacement")?;
-            return Err(err);
+    if let Some(old) = old {
+        match release(&old) {
+            Ok(retired) => {
+                drop(guard);
+                drop(retired);
+            }
+            Err(err) => {
+                write(&file, &source).context("Could not roll back tag replacement")?;
+                return Err(err);
+            }
         }
-        // The old directory was retired. Collection can retry on the next
-        // removal without undoing an already committed tag change.
-        eprintln!("Layer cleanup deferred: {err:#}");
     }
     Ok(())
 }
-fn release(path: &Path) -> Result<()> {
+fn release(path: &Path) -> Result<Vec<Stage>> {
     let id = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -365,11 +430,16 @@ fn release(path: &Path) -> Result<()> {
     if overlay::users(id)? {
         let mut data = read(&path.join("image"))?;
         data["ref"] = Value::Null;
-        return write(&path.join("image"), &data);
+        write(&path.join("image"), &data)?;
+        return Ok(vec![]);
     }
     let trash = Stage(Path::new(IMAGES).join(format!(".removed-{}", random_id()?)));
     fs::rename(path, &trash.0)?;
-    layers::collect()
+    let mut retired = vec![trash];
+    if let Err(e) = layers::collect(&mut retired) {
+        eprintln!("Layer cleanup deferred: {e:#}");
+    }
+    Ok(retired)
 }
 /// The process an image starts, resolved against its files.
 fn configured(root: &Path, cfg: &Value) -> Result<Value> {
@@ -464,10 +534,9 @@ pub(super) fn convert_flat(source: &Path, staged: &Path) -> Result<()> {
     let conf = blob(&layout, &manifest["config"])?;
     let names = layers::unpack(&layout, &manifest, &conf)?;
     overlay::view(&names, &tmp.0, |_| Ok(()))?;
-    let (lease, blobs) = cache::try_layers()?;
-    let cache = blobs.parent().context("Missing cache path")?;
-    let used = copy_layout(&layout, desc, &manifest, cache)?;
-    cache::used(lease, &used)?;
+    // Generated under a private Stage, unlike a mutable local import.
+    // Move the verified bytes into the cache without another copy or hash.
+    builder::remember(&layout)?;
     for file in ["image", "spec"] {
         let src = source.join(file);
         let dst = staged.join(file);
@@ -488,20 +557,34 @@ pub(super) fn convert_flat(source: &Path, staged: &Path) -> Result<()> {
 }
 
 pub fn import(image: &str, layout: Option<(&str, &str)>) -> Result<()> {
-    import_layout(image, layout, false)
+    import_layout(image, layout, false, None)
 }
 pub fn import_local(image: &str, path: &str, tag: &str) -> Result<()> {
-    import_layout(image, Some((path, tag)), true)
+    import_layout(image, Some((path, tag)), true, None)
 }
-fn import_layout(image: &str, layout: Option<(&str, &str)>, retain: bool) -> Result<()> {
+pub(super) fn publish_build(
+    image: &str,
+    path: &str,
+    validate: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    import_layout(image, Some((path, "core")), false, Some(validate))
+}
+fn import_layout(
+    image: &str,
+    layout: Option<(&str, &str)>,
+    retain: bool,
+    replace: Option<&dyn Fn() -> Result<()>>,
+) -> Result<()> {
     ensure!(isolated::crun_available(), "Unsupported host for Core");
     ensure!(
         !image.is_empty() && !image.starts_with('-') && !image.contains(char::is_whitespace),
         "Invalid local image name"
     );
     // Unpack without the catalog lock so other images and containers can proceed.
-    drop(catalog()?);
-    unused(image)?;
+    drop(catalog_dir()?);
+    if replace.is_none() {
+        unused(image)?;
+    }
     let temp = Stage::new(ROOT)?;
     let (path, tag) = layout.context("Expected OCI layout and tag")?;
     let source = fs::canonicalize(path)?;
@@ -540,8 +623,6 @@ fn import_layout(image: &str, layout: Option<(&str, &str)>, retain: bool) -> Res
     spec["process"] = json!({"args":p["args"],"env":p["env"],"user":p["user"],"cwd":p["cwd"],"capabilities":{},"noNewPrivileges":true});
     validate(&spec)?;
     let info = json!([{"Id":manifest["config"]["digest"],"RepoDigests":[format!("{image}@sha256:{}",digest(root)?)],"Os":"linux","Architecture":"amd64","Config":cfg}]);
-    let _lock = catalog()?;
-    unused(image)?;
     let stage = Stage::new(IMAGES)?;
     if let Some(names) = names {
         write(&stage.0.join("layers"), &json!(names))?;
@@ -553,9 +634,31 @@ fn import_layout(image: &str, layout: Option<(&str, &str)>, retain: bool) -> Res
         &stage.0.join("image"),
         &json!({"ref":image,"info":info,"manifest":digest(&desc)?}),
     )?;
-    stage.commit(IMAGES, &random_id()?)?;
+    let id = random_id()?;
+    let lock = catalog()?;
+    let old = if let Some(validate) = replace {
+        validate()?;
+        lookup(image)?
+    } else {
+        unused(image)?;
+        None
+    };
+    stage.commit(IMAGES, &id)?;
     drop(hold);
-    drop(_lock);
+    let retired = if let Some(old) = old {
+        match release(&old) {
+            Ok(retired) => retired,
+            Err(e) => {
+                fs::rename(Path::new(IMAGES).join(id), &stage.0)
+                    .context("Cannot roll back build")?;
+                return Err(e);
+            }
+        }
+    } else {
+        vec![]
+    };
+    drop(lock);
+    drop(retired);
     if retain && let Err(e) = retain_layout(&source, &desc, &manifest) {
         eprintln!("Image imported without reusable OCI cache: {e:#}");
     }
@@ -600,7 +703,6 @@ pub fn create_detailed(
     project: Option<(&str, &str, &Path)>,
     docker: &Value,
 ) -> Result<String> {
-    let _lock = catalog()?;
     let mut it = args.iter().peekable();
     let mut name = None;
     let mut memory = None;
@@ -761,7 +863,11 @@ pub fn create_detailed(
         "Network none and repeated networks cannot be combined"
     );
     let image = it.next().context("Expected imported image")?;
-    let src = find(image)?;
+    let guard = catalog_read()?;
+    let snapshot = Snapshot::capture(image)?;
+    let src = &snapshot.path;
+    let mut spec = read(&src.join("spec"))?;
+    drop(guard);
     let id = random_id()?;
     let default_name = format!("core-{}", &id[..12]);
     let name = name.unwrap_or(&default_name);
@@ -769,10 +875,8 @@ pub fn create_detailed(
         identity::routable_name(name),
         "Use a name starting with core-"
     );
-    ensure!(resolve(name)?.is_none(), "Name in use");
-    let mut spec = read(&src.join("spec"))?;
     validate(&spec)?;
-    let metadata = read(&src.join("image"))?;
+    let metadata = &snapshot.data;
     let config = &metadata["info"][0]["Config"];
     if let Some(values) = config["Labels"].as_object() {
         for (key, val) in values {
@@ -803,6 +907,21 @@ pub fn create_detailed(
         "AutoRemove cannot use a restart policy"
     );
     policy::validate(restart, &health)?;
+    let stage = Stage::new(BASE)?;
+    // Overlay probing, the flat fallback and user lookup can involve slow I/O.
+    // The stage stays invisible until the image and name have been rechecked.
+    overlay::create(&stage.0, src)?;
+    if let Some(raw) = user {
+        let (id, home) = overlay::with(&stage.0, || process::user(&stage.0.join("rootfs"), raw))?;
+        spec["process"]["user"] = id;
+        if let Some(home) = home {
+            let vars = spec["process"]["env"]
+                .as_array_mut()
+                .context("Missing environment")?;
+            vars.retain(|v| !v.as_str().is_some_and(|v| v.starts_with("HOME=")));
+            vars.push(json!(format!("HOME={home}")));
+        }
+    }
     let mut anonymous = vec![];
     let mut mappings = vec![];
     let mut destinations = std::collections::BTreeSet::new();
@@ -822,36 +941,14 @@ pub fn create_detailed(
         }
         ensure!(!docker.is_null(), "Supply a named volume for {path}");
         ensure!(
-            path.starts_with('/') && !path.contains(':') && anonymous.len() < 64,
+            path.starts_with('/') && !path.contains(':') && mappings.len() < 64,
             "Invalid anonymous volume"
         );
-        let name = format!("anon-{}", random_id()?);
-        let base = Path::new(ROOT).join("volumes");
-        mkdir(&base)?;
-        let volume = base.join(&name);
-        fs::DirBuilder::new().mode(0o700).create(&volume)?;
-        anonymous.push(Stage(volume.clone()));
-        fs::create_dir(volume.join("data"))?;
-        fs::write(volume.join("anonymous-owner"), &id)?;
-        mappings.push(format!("{name}:{path}"));
+        mappings.push((format!("anon-{}", random_id()?), path));
     }
-    volumes.extend(mappings.iter().map(String::as_str));
     caps.apply(&mut spec)?;
     if let Some(dir) = workdir {
         spec["process"]["cwd"] = json!(dir);
-    }
-    let stage = Stage::new(BASE)?;
-    overlay::create(&stage.0, &src)?;
-    if let Some(raw) = user {
-        let (id, home) = overlay::with(&stage.0, || process::user(&stage.0.join("rootfs"), raw))?;
-        spec["process"]["user"] = id;
-        if let Some(home) = home {
-            let vars = spec["process"]["env"]
-                .as_array_mut()
-                .context("Missing environment")?;
-            vars.retain(|v| !v.as_str().is_some_and(|v| v.starts_with("HOME=")));
-            vars.push(json!(format!("HOME={home}")));
-        }
     }
     if let Some(mut args) = entrypoint {
         args.extend(it.cloned());
@@ -920,6 +1017,21 @@ pub fn create_detailed(
         )?;
     }
     spec["linux"]["cgroupsPath"] = json!(format!("/hatch-core/{id}"));
+    let _lock = catalog()?;
+    snapshot.validate(image)?;
+    ensure!(resolve(name)?.is_none(), "Name in use");
+    let mut anonymous_mounts = Vec::new();
+    for (name, path) in mappings {
+        let base = Path::new(ROOT).join("volumes");
+        mkdir(&base)?;
+        let volume = base.join(&name);
+        fs::DirBuilder::new().mode(0o700).create(&volume)?;
+        anonymous.push(Stage(volume.clone()));
+        fs::create_dir(volume.join("data"))?;
+        fs::write(volume.join("anonymous-owner"), &id)?;
+        anonymous_mounts.push(format!("{name}:{path}"));
+    }
+    volumes.extend(anonymous_mounts.iter().map(String::as_str));
     if !docker.is_null() && networks.contains(&"core-api-default") {
         let base = Path::new(ROOT).join("networks");
         let net = base.join("core-api-default");
@@ -977,6 +1089,27 @@ pub fn create_detailed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reject_retagged_or_exchanged_snapshot_even_with_same_id() -> Result<()> {
+        let root = Stage::new("/tmp")?;
+        let dir = root.0.join("image-dir");
+        fs::create_dir(&dir)?;
+        let data = json!({"ref":"example","info":[{"Id":"same"}]});
+        write(&dir.join("image"), &data)?;
+        let snapshot = Snapshot::open(dir.clone())?;
+        snapshot.validate_path(&dir)?;
+        write(
+            &dir.join("image"),
+            &json!({"ref":"different","info":[{"Id":"same"}]}),
+        )?;
+        assert!(snapshot.validate_path(&dir).is_err());
+        fs::rename(&dir, root.0.join("old"))?;
+        fs::create_dir(&dir)?;
+        write(&dir.join("image"), &data)?;
+        assert!(snapshot.validate_path(&dir).is_err());
+        Ok(())
+    }
+
     #[test]
     fn local_base_is_independent_verified_and_pinned() -> Result<()> {
         let temp = Stage::new("/tmp")?;

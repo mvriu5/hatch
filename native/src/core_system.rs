@@ -149,6 +149,7 @@ fn df() -> Result<()> {
         "volumes",
         "cache/layers",
         "cache/mounts",
+        "cache/steps",
     ] {
         let path = Path::new(ROOT).join(name);
         let size = if directory(&path)? {
@@ -306,16 +307,19 @@ fn prune(opts: Options) -> Result<()> {
         (vec![], None)
     };
     let bytes = allocated(&layers)? + allocated(&files)?;
+    let mut retired = Vec::new();
     if opts.apply {
         for dir in &layers {
             let trash = base.join(format!(".tmp-{}", random_id()?));
             fs::rename(dir, &trash)?;
-            fs::remove_dir_all(trash)?;
+            retired.push(Stage(trash));
         }
         for file in &files {
             fs::remove_file(file)?;
         }
     }
+    drop(guard);
+    drop(retired);
     println!(
         "{}",
         json!({"DryRun":!opts.apply,"Layers":layers,"Downloads":files,

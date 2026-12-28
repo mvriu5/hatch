@@ -67,7 +67,6 @@ pub fn dev_create(reference: &str, args: &[String]) -> Result<String> {
 }
 pub fn restore_volume(name: &str, archive: &Path) -> Result<()> {
     ensure!(identity::routable_name(name), "Use a Core volume name");
-    let _guard = catalog()?;
     let base = Path::new(ROOT).join("volumes");
     mkdir(&base)?;
     let dest = base.join(name);
@@ -82,6 +81,8 @@ pub fn restore_volume(name: &str, archive: &Path) -> Result<()> {
             .arg("-xf")
             .arg(archive),
     )?;
+    let _guard = catalog()?;
+    ensure!(!dest.try_exists()?, "Volume already exists");
     fs::rename(&tmp.0, dest)?;
     println!("{name}");
     Ok(())
@@ -96,11 +97,19 @@ fn mkdir(path: &Path) -> Result<()> {
         .create(path)?;
     Ok(())
 }
-fn catalog() -> Result<File> {
+fn catalog_dir() -> Result<File> {
     for path in [ROOT, BASE, IMAGES] {
         mkdir(Path::new(path))?;
     }
-    let f = File::open(ROOT)?;
+    Ok(File::open(ROOT)?)
+}
+fn catalog_read() -> Result<File> {
+    let f = catalog_dir()?;
+    f.lock_shared()?;
+    Ok(f)
+}
+fn catalog() -> Result<File> {
+    let f = catalog_dir()?;
     f.lock()?;
     Ok(f)
 }

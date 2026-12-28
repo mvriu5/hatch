@@ -1,7 +1,9 @@
 //! Native multi-stage frontend. Plan every instruction before doing any
 //! work. A failed RUN is never replayed with another backend.
 use super::*;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+#[path = "core_build_steps.rs"]
+mod steps;
 use std::{collections::BTreeMap, path::Component};
 #[path = "core_build_copy.rs"]
 mod copy;
@@ -10,11 +12,12 @@ mod launch;
 #[path = "core_build_syntax.rs"]
 mod syntax;
 type Vars = BTreeMap<String, String>;
+#[derive(Serialize)]
 pub(super) struct Plan {
     stages: Vec<BuildStage>,
     globals: Vars,
 }
-#[derive(Clone)]
+#[derive(Clone, Serialize)]
 struct BuildStage {
     base: String,
     parent: Option<usize>,
@@ -67,40 +70,59 @@ impl Plan {
         }
         Ok(())
     }
-    pub(super) fn cache_key(&self, recipe: &Recipe, tmp: &Path) -> Result<Option<String>> {
-        if tmp.starts_with(recipe.context.canonicalize()?) {
+    pub(super) fn cache_inputs(
+        &self,
+        recipe: &Recipe,
+        tmp: &Path,
+        bases: &Bases,
+    ) -> Result<Option<CacheInputs>> {
+        let dynamic = self
+            .stages
+            .iter()
+            .filter(|s| s.needed)
+            .flat_map(|s| &s.steps)
+            .any(|s| match s {
+                Step::Trigger(_) => true,
+                Step::Run(_, flags, _) => flags.iter().any(|f| f.starts_with("--mount=")),
+                _ => false,
+            });
+        if recipe.outbound
+            || !recipe.secrets.is_empty()
+            || dynamic
+            || tmp.starts_with(recipe.context.canonicalize()?)
+        {
             return Ok(None);
         }
-        // Only reuse a tag with identical source bytes, recipe, target and immutable base identities.
-        let mut bases = vec![];
-        let mounted=self.stages.iter().filter(|s|s.needed).flat_map(|s|&s.steps).any(|s|{
-            matches!(s,Step::Run(_,flags,_) if flags.iter().any(|f|f.starts_with("--mount=")))
-        });
-        if !recipe.secrets.is_empty() || mounted {
-            return Ok(None);
-        }
-        for name in self.bases() {
-            let base = image::find(name)?;
-            let data = read(&base.join("image"))?;
-            if data["info"][0]["Config"]["OnBuild"].is_array() {
+        let mut ids = vec![];
+        for (name, base) in bases {
+            let info = &base.data["info"][0];
+            if !info["Config"]["OnBuild"].is_null() || !info["Id"].is_string() {
                 return Ok(None);
             }
-            let Some(id) = data["info"][0]["Id"].as_str() else {
-                return Ok(None);
+            let migrated = base.path.join("migrated-oci");
+            let local = if migrated.try_exists()? {
+                read(&migrated)?
+            } else {
+                Value::Null
             };
-            bases.push((name, id.to_owned()));
+            ids.push((name, &info["Id"], &base.data["manifest"], local));
         }
-        let fingerprint = compose::context::fingerprint(recipe, &tmp.join("context-index"))?;
-        Ok(Some(compose::sha(&serde_json::to_vec(&(
-            "native-v4",
-            recipe.outbound,
-            &recipe.labels,
-            fingerprint,
-            bases,
-        ))?)?))
+        let scan = compose::context::scan(recipe, &tmp.join("context-index"), false)?;
+        let seed = compose::sha(&serde_json::to_vec(&(
+            "native-v5",
+            "linux/amd64",
+            ids,
+            &recipe.args,
+            &scan.ignore,
+            &recipe.target,
+            &recipe.dockerfile,
+            &self.globals,
+        ))?)?;
+        let key = compose::sha(&serde_json::to_vec(&(&seed, &scan.digest, self))?)?;
+        Ok(Some(CacheInputs { key, seed, scan }))
     }
 }
-#[derive(Clone)]
+#[derive(Clone, Serialize)]
 struct Transfer {
     op: String,
     flags: Vec<String>,
@@ -110,7 +132,7 @@ struct Transfer {
     paths: Vec<String>,
     to: String,
 }
-#[derive(Clone)]
+#[derive(Clone, Serialize)]
 enum Step {
     Workdir(String),
     Copy(Transfer),
@@ -557,14 +579,14 @@ fn relative(cwd: &str, text: &str) -> Result<PathBuf> {
     let path = Path::new(cwd).join(text);
     Ok(path.strip_prefix("/")?.to_owned())
 }
-fn prepare(base: &str, tmp: &Path, root: &Path) -> Result<Value> {
+fn prepare(base: &str, tmp: &Path, root: &Path, bases: &Bases) -> Result<Value> {
     if base == "scratch" {
         fs::create_dir(root)?;
         return Ok(json!({}));
     }
-    let _guard = catalog()?;
-    let dir = image::find(base)?;
-    let cfg = base_config(&dir)?;
+    let _hold = layers::hold()?;
+    let dir = &bases.get(base).context("Missing base snapshot")?.path;
+    let cfg = base_config(dir)?;
     let clone = |source: &Path| {
         check(
             Command::new("/usr/bin/cp")
@@ -573,7 +595,7 @@ fn prepare(base: &str, tmp: &Path, root: &Path) -> Result<Value> {
                 .arg(root),
         )
     };
-    if let Some(names) = layers::of(&dir)? {
+    if let Some(names) = layers::of(dir)? {
         overlay::view(&names, tmp, clone)?;
     } else {
         clone(&dir.join("rootfs"))?;
@@ -621,7 +643,18 @@ fn triggers(cfg: &mut Value, recipe: &Recipe) -> Result<Vec<Step>> {
     }
     Ok(out)
 }
-pub(super) fn execute(plan: &Plan, recipe: &Recipe, tmp: &Path, layout: &Path) -> Result<()> {
+#[cfg(test)]
+fn execute(plan: &Plan, recipe: &Recipe, tmp: &Path, layout: &Path) -> Result<()> {
+    execute_cached(plan, recipe, tmp, layout, &Bases::new(), None)
+}
+pub(super) fn execute_cached(
+    plan: &Plan,
+    recipe: &Recipe,
+    tmp: &Path,
+    layout: &Path,
+    bases: &Bases,
+    cache: Option<&StepCache>,
+) -> Result<()> {
     let source = recipe.context.canonicalize()?;
     ensure!(
         !tmp.starts_with(&source),
@@ -665,6 +698,8 @@ pub(super) fn execute(plan: &Plan, recipe: &Recipe, tmp: &Path, layout: &Path) -
                 globals: &plan.globals,
                 ignore: &ignore,
                 built: &built,
+                bases,
+                cache,
             };
             let out = execute_stage(
                 plan.stages[n].clone(),
@@ -703,6 +738,7 @@ pub(super) fn execute(plan: &Plan, recipe: &Recipe, tmp: &Path, layout: &Path) -
     anyhow::bail!("Missing target stage")
 }
 struct Output {
+    checkpoint: Option<String>,
     root: PathBuf,
     cfg: Value,
     args: Vars,
@@ -713,6 +749,8 @@ struct Inputs<'a> {
     globals: &'a Vars,
     ignore: &'a compose::context::Ignore,
     built: &'a BTreeMap<usize, Output>,
+    bases: &'a Bases,
+    cache: Option<&'a StepCache>,
 }
 fn execute_stage(
     plan: BuildStage,
@@ -726,32 +764,43 @@ fn execute_stage(
         && plan.parent.is_none()
         && plan.base != "scratch"
     {
-        let guard = catalog()?;
-        let dir = image::find(&plan.base)?;
-        if layers::of(&dir)?.is_some_and(|v| v.len() < 100) {
-            let cfg = base_config(&dir)?;
+        let _hold = layers::hold()?;
+        let dir = &cx
+            .bases
+            .get(&plan.base)
+            .context("Missing base snapshot")?
+            .path;
+        if layers::of(dir)?.is_some_and(|v| v.len() < 100) {
+            let cfg = base_config(dir)?;
             // The tag can be retired while RUN executes. Keep its read-only
             // layers alive and pin the exact OCI blobs before releasing it.
-            let _hold = layers::hold()?;
-            overlay::prepare(tmp, &dir)?;
+            overlay::prepare(tmp, dir)?;
             let pinned = Stage::new(tmp.to_str().context("Invalid scratch path")?)?;
             let blobs = pinned.0.join("blobs/sha256");
             mkdir(&blobs)?;
-            let base = image::base_blobs(&dir, &blobs).ok();
-            return overlay::with(tmp, move || {
-                drop(guard);
-                let mut out = run_steps(plan, tmp, &cx, cfg, Vars::new())?;
-                let upper = tmp.join("upper");
-                let (source, ancestry) = match base {
-                    Some(base) if plain_upper(&upper)? => {
-                        mkdir(&layout.join("blobs"))?;
-                        fs::rename(&blobs, layout.join("blobs/sha256"))?;
-                        (&upper, base)
-                    }
-                    _ => (&out.root, Default::default()),
-                };
-                export(source, layout, &mut out.cfg, cx.recipe, ancestry)?;
-                Ok(out)
+            // The mounted tree uses already verified unpacked layers. Check
+            // the independent export blobs concurrently, joining before export.
+            return std::thread::scope(|scope| {
+                let verify = scope.spawn(|| image::base_blobs(dir, &blobs));
+                let checkpoints = steps::Checkpoints::open(&plan, &cx, tmp, true)?;
+                overlay::with(tmp, || {
+                    let mut out = run_steps(plan, tmp, &cx, cfg, Vars::new(), checkpoints)?;
+                    let base = verify
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("Base verification thread failed"))?
+                        .ok();
+                    let upper = tmp.join("upper");
+                    let (source, ancestry) = match base {
+                        Some(base) if plain_upper(&upper)? => {
+                            mkdir(&layout.join("blobs"))?;
+                            fs::rename(&blobs, layout.join("blobs/sha256"))?;
+                            (&upper, base)
+                        }
+                        _ => (&out.root, Default::default()),
+                    };
+                    export(source, layout, &mut out.cfg, cx.recipe, ancestry)?;
+                    Ok(out)
+                })
             });
         }
     }
@@ -768,9 +817,10 @@ fn execute_stage(
         args = base.args.clone();
         base.cfg.clone()
     } else {
-        prepare(&plan.base, tmp, &root)?
+        prepare(&plan.base, tmp, &root, cx.bases)?
     };
-    let mut out = run_steps(plan, tmp, &cx, cfg, args)?;
+    let checkpoints = steps::Checkpoints::open(&plan, &cx, tmp, false)?;
+    let mut out = run_steps(plan, tmp, &cx, cfg, args, checkpoints)?;
     if let Some(layout) = layout {
         export(
             &out.root,
@@ -788,6 +838,7 @@ fn run_steps(
     cx: &Inputs<'_>,
     mut cfg: Value,
     mut args: Vars,
+    mut checkpoints: steps::Checkpoints,
 ) -> Result<Output> {
     let root = tmp.join("rootfs");
     let mut cwd = cfg["WorkingDir"]
@@ -810,8 +861,14 @@ fn run_steps(
     env.entry("PATH".into())
         .or_insert_with(|| "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
     let mut cmd_set = false;
-    for step in triggers(&mut cfg, cx.recipe)?.into_iter().chain(plan.steps) {
+    for (index, step) in triggers(&mut cfg, cx.recipe)?
+        .into_iter()
+        .chain(plan.steps)
+        .enumerate()
+    {
+        let restored = index < checkpoints.resume;
         match step {
+            Step::Copy(_) | Step::Run(..) if restored => continue,
             Step::Trigger(raw) => {
                 if cfg["OnBuild"].is_null() {
                     cfg["OnBuild"] = json!([]);
@@ -827,7 +884,9 @@ fn run_steps(
                     path.starts_with('/') && path != "/",
                     "Absolute volume path required"
                 );
-                checked(&root, &relative("/", &path)?)?;
+                if !restored {
+                    checked(&root, &relative("/", &path)?)?;
+                }
                 cfg["Volumes"][path] = json!({});
             }
             Step::Port(value) => {
@@ -885,7 +944,9 @@ fn run_steps(
             }
             Step::Workdir(v) => {
                 let path = relative(&cwd, &expand(&v, &env, &args)?)?;
-                fs::create_dir_all(checked(&root, &path)?)?;
+                if !restored {
+                    fs::create_dir_all(checked(&root, &path)?)?;
+                }
                 cwd = format!("/{}", path.display());
                 cfg["WorkingDir"] = json!(cwd);
             }
@@ -908,7 +969,7 @@ fn run_steps(
                 } else if let Some(external) = t.external {
                     aux = Stage::new(tmp.to_str().context("Invalid temp path")?)?;
                     let external_root = aux.0.join("rootfs");
-                    prepare(&external, &aux.0, &external_root)?;
+                    prepare(&external, &aux.0, &external_root, cx.bases)?;
                     let paths = t
                         .paths
                         .iter()
@@ -929,6 +990,7 @@ fn run_steps(
                         &paths,
                         &expand(&t.to, &env, &args)?,
                     )?;
+                    checkpoints.save(index);
                     continue;
                 } else if let Some((data, expand_vars)) = t.inline {
                     aux = Stage::new(tmp.to_str().context("Invalid temp path")?)?;
@@ -964,19 +1026,28 @@ fn run_steps(
                 )?;
             }
         }
+        checkpoints.save(index);
     }
     cfg["Env"] = json!(
         env.into_iter()
             .map(|(k, v)| format!("{k}={v}"))
             .collect::<Vec<_>>()
     );
-    Ok(Output { root, cfg, args })
+    Ok(Output {
+        root,
+        cfg,
+        args,
+        checkpoint: checkpoints.result,
+    })
 }
 fn descriptor(blobs: &Path, kind: &str, file: &Path) -> Result<Value> {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     let size = std::io::copy(&mut File::open(file)?, &mut hash)?;
     let digest = format!("{:x}", hash.finalize());
+    finish_blob(blobs, kind, file, digest, size)
+}
+fn finish_blob(blobs: &Path, kind: &str, file: &Path, digest: String, size: u64) -> Result<Value> {
     fs::rename(file, blobs.join(&digest))?;
     Ok(
         json!({"mediaType":format!("application/vnd.oci.image.{kind}"),"digest":format!("sha256:{digest}"),"size":size}),
@@ -991,7 +1062,11 @@ fn plain_upper(root: &Path) -> Result<bool> {
     let mut attrs = [0u8; 4096];
     while let Some(path) = pending.pop() {
         let kind = fs::symlink_metadata(&path)?.file_type();
-        if !(kind.is_dir() || kind.is_file() || kind.is_symlink()) {
+        if path
+            .file_name()
+            .is_some_and(|n| n.as_bytes().starts_with(b".wh."))
+            || !(kind.is_dir() || kind.is_file() || kind.is_symlink())
+        {
             return Ok(false);
         }
         let name = CString::new(path.as_os_str().as_bytes())?;
@@ -1000,7 +1075,9 @@ fn plain_upper(root: &Path) -> Result<bool> {
         let n = unsafe { libc::llistxattr(name.as_ptr(), attrs.as_mut_ptr().cast(), attrs.len()) };
         if n < 0
             || attrs[..n as usize].split(|b| *b == 0).any(|k| {
-                k.starts_with(b"trusted.overlay.")
+                !k.is_empty()
+                    && (!k.starts_with(b"user.") || k.starts_with(b"user.overlay."))
+                    && k != b"security.capability"
                     && !matches!(
                         k,
                         b"trusted.overlay.origin"
@@ -1048,27 +1125,7 @@ fn export_layout(
     let blobs = layout.join("blobs/sha256");
     mkdir(&blobs)?;
     let file = layout.join("output");
-    let mut tar = Command::new("/usr/bin/tar");
-    if !preserve_times {
-        tar.arg("--mtime=@0");
-    }
-    check(
-        tar.args([
-            "--sort=name",
-            "--numeric-owner",
-            "--format=pax",
-            "--pax-option=delete=atime,delete=ctime,exthdr.name=%d/PaxHeaders/%f",
-            "--xattrs",
-            "--xattrs-include=user.*",
-            "--xattrs-include=security.capability",
-            "-cf",
-        ])
-        .arg(&file)
-        .arg("-C")
-        .arg(root)
-        .arg("."),
-    )?;
-    let layer = descriptor(&blobs, "layer.v1.tar", &file)?;
+    let layer = archive_layer(root, &blobs, &file, preserve_times)?;
     diffs.push(layer["digest"].clone());
     layers.push(layer);
     write(
@@ -1089,6 +1146,37 @@ fn export_layout(
         &layout.join("index.json"),
         &json!({"schemaVersion":2,"manifests":[manifest]}),
     )
+}
+
+fn archive_layer(root: &Path, blobs: &Path, file: &Path, preserve_times: bool) -> Result<Value> {
+    let mut tar = Command::new("/usr/bin/tar");
+    if !preserve_times {
+        tar.arg("--mtime=@0");
+    }
+    let mut output = File::create_new(file)?;
+    let mut child = tar
+        .args([
+            "--sort=name",
+            "--numeric-owner",
+            "--format=pax",
+            "--pax-option=delete=atime,delete=ctime,exthdr.name=%d/PaxHeaders/%f",
+            "--xattrs",
+            "--xattrs-include=user.*",
+            "--xattrs-include=security.capability",
+            "-cf",
+        ])
+        .arg("-")
+        .arg("-C")
+        .arg(root)
+        .arg(".")
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let stream = child.stdout.take().context("Missing tar stream")?;
+    let result = image::stream_blob(stream, &mut output);
+    let status = child.wait()?;
+    let (digest, size) = result?;
+    ensure!(status.success(), "Layer archive failed: {status}");
+    finish_blob(blobs, "layer.v1.tar", file, digest, size)
 }
 #[cfg(test)]
 mod tests {
@@ -1162,7 +1250,10 @@ RUN false"#;
 
         assert_eq!(plan.stages.len(), 5);
         assert!(!plan.stages[2].needed);
-        let key = plan.cache_key(&recipe, &tmp.0)?;
+        let key = plan
+            .cache_inputs(&recipe, &tmp.0, &Bases::new())?
+            .unwrap()
+            .key;
         execute(&plan, &recipe, &tmp.0, &tmp.0.join("oci"))?;
         for file in ["hello", "again", "independent"] {
             assert_eq!(
@@ -1175,7 +1266,9 @@ RUN false"#;
         assert_ne!(
             key,
             super::dockerfile(text, &recipe.args, recipe.target.as_deref())?
-                .cache_key(&recipe, &tmp.0)?
+                .cache_inputs(&recipe, &tmp.0, &Bases::new())?
+                .unwrap()
+                .key
         );
         assert!(super::dockerfile(text, &[], Some("missing")).is_err());
         Ok(())

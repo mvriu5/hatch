@@ -41,7 +41,7 @@ fn check_files(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(extra)
 }
 
-fn exchange(old: &Path, new: &Path) -> Result<()> {
+pub(super) fn exchange(old: &Path, new: &Path) -> Result<()> {
     let old = CString::new(old.as_os_str().as_bytes())?;
     let new = CString::new(new.as_os_str().as_bytes())?;
     // SAFETY: both paths are live NUL-terminated strings. There is no
@@ -66,7 +66,7 @@ fn exchange(old: &Path, new: &Path) -> Result<()> {
 /// Core roots are immutable. Concurrent retag, deletion and container creation
 /// are permitted during the expensive export. Revalidate before publication.
 pub(super) fn automatic(reference: &str) -> Result<bool> {
-    let guard = catalog()?;
+    let guard = catalog_read()?;
     let dir = image::find(reference)?;
     if layers::of(&dir)?.is_some() {
         return Ok(false);
@@ -76,15 +76,20 @@ pub(super) fn automatic(reference: &str) -> Result<bool> {
         .and_then(|x| x.to_str())
         .context("Invalid image directory")?;
     let source = File::open(&dir)?;
-    // A competing build may still read the existing flat image under catalog().
-    // Do not wait for another converter while holding that same catalog lock.
-    if source.try_lock().is_err() || overlay::users(id)? {
+    // Concurrent first builds share one conversion. Wait only on the
+    // selected image and never hold the catalog while waiting.
+    if source.try_lock().is_err() {
+        drop(guard);
+        source.lock_shared()?;
         return Ok(false);
     }
+    if overlay::users(id)? {
+        return Ok(false);
+    }
+    drop(guard);
     let original = source.metadata()?;
     check_files(&dir)?;
     unmapped(&dir)?;
-    drop(guard);
 
     let _hold = layers::hold()?;
     let stage = Stage::new(IMAGES)?;

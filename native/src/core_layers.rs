@@ -253,8 +253,24 @@ pub fn unpack(source: &Path, manifest: &Value, conf: &Value) -> Result<Vec<Strin
     }
     Ok(names)
 }
+/// Restore exactly one private, uncompressed OCI checkpoint. Extract into
+/// an empty stage, and expose nothing until the whole tar digest matches.
+pub(super) fn restore(source: &Path, stage: &Path, desc: &Value) -> Result<()> {
+    ensure!(
+        desc["mediaType"] == "application/vnd.oci.image.layer.v1.tar",
+        "Invalid checkpoint type"
+    );
+    let id = image::digest(desc)?;
+    let meta = fs::symlink_metadata(source.join("blobs/sha256").join(id))?;
+    ensure!(
+        meta.is_file() && desc["size"] == meta.len(),
+        "Invalid checkpoint size"
+    );
+    extract::extract(source, desc, id, stage)?.finish(&stage.join("fs"))
+}
+
 /// Delete layers without an image. The caller holds the catalog lock.
-pub fn collect() -> Result<()> {
+pub(super) fn collect(retired: &mut Vec<Stage>) -> Result<()> {
     if !Path::new(LAYERS).is_dir() {
         return Ok(());
     }
@@ -275,6 +291,7 @@ pub fn collect() -> Result<()> {
         {
             let trash = Stage(Path::new(LAYERS).join(format!(".tmp-{}", random_id()?)));
             fs::rename(entry.path(), &trash.0)?;
+            retired.push(trash);
         }
     }
     Ok(())

@@ -280,16 +280,24 @@ pub(super) fn extract(
     let media = layer["mediaType"]
         .as_str()
         .context("Missing layer media type")?;
+    let root = stage.join("fs");
+    fs::create_dir(&root)?;
+    if media.ends_with("tar") {
+        // An uncompressed blob and its DiffID cover exactly the same bytes.
+        if diff != blob {
+            return Err(Mismatch.into());
+        }
+        let dirs = unpack_tar(&mut compressed, &root)?;
+        compressed.finish(blob)?;
+        return Ok(dirs);
+    }
     let stream: Box<dyn Read + '_> = if media.ends_with("gzip") {
         Box::new(flate2::read::MultiGzDecoder::new(&mut compressed))
     } else if media.ends_with("zstd") {
         Box::new(ruzstd::decoding::StreamingDecoder::new(&mut compressed)?)
     } else {
-        ensure!(media.ends_with("tar"), "Unsupported layer format {media}");
-        Box::new(&mut compressed)
+        anyhow::bail!("Unsupported layer format {media}")
     };
-    let root = stage.join("fs");
-    fs::create_dir(&root)?;
     let mut plain = Hashed::new(BufReader::with_capacity(128 * 1024, stream));
     let dirs = unpack_tar(&mut plain, &root)?;
     plain.finish(diff)?;

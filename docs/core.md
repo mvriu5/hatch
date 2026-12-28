@@ -62,7 +62,7 @@ Use `-f FILE`, `--build-arg KEY=value`, `--secret id=NAME,src=FILE`, `--label KE
 
 Compose accepts `build: ./directory` or a mapping with `context`, `dockerfile`, `args` and `target`. It builds missing images and rebuilds when these settings change. The context index detects source edits. Use `up -d --build` to force a build. An unchanged result keeps the running container.
 
-Pulled layers are cached as well, up to 5 GB. `hatch core cache` prints both sizes and `hatch core cache prune` deletes them.
+Pulled layers and native build checkpoints each have a 5 GiB cache budget. `hatch core cache` lists bytes for layers, mounts and steps. `hatch core cache prune-builds` clears checkpoints and mounts and invalidates build memos. `hatch core cache prune` also removes the downloaded blobs.
 
 ## Adding Core to an existing installation
 

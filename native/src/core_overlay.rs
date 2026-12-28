@@ -201,12 +201,14 @@ pub fn users(image: &str) -> Result<bool> {
 /// Delete an untagged image after its last container is gone.
 pub fn collect(image: &str) -> Result<()> {
     ensure!(identity::full_id(image), "Invalid image layer");
+    let mut retired = vec![];
     let _guard = catalog()?;
     let dir = Path::new(IMAGES).join(image);
     if dir.is_dir() && read(&dir.join("image"))?["ref"].is_null() && !users(image)? {
         let trash = Stage(Path::new(IMAGES).join(format!(".removed-{image}")));
         fs::rename(dir, &trash.0)?;
-        layers::collect()?;
+        retired.push(trash);
+        layers::collect(&mut retired)?;
     }
     Ok(())
 }

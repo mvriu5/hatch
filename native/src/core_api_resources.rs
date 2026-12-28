@@ -24,7 +24,8 @@ fn validate_tag(name: &str) -> Result<()> {
 /// collector already accounts for every live record, including aliases.
 pub(super) fn tag(from: &str, to: &str) -> Result<()> {
     validate_tag(to)?;
-    let _guard = catalog()?;
+    let _hold = layers::hold()?;
+    let guard = catalog_read()?;
     let (src, mut record) = find_image(from)?.context("Unknown source image")?;
     if let Some((existing, other)) = find_image(to)? {
         ensure!(
@@ -35,6 +36,8 @@ pub(super) fn tag(from: &str, to: &str) -> Result<()> {
         );
         return Ok(());
     }
+    let source = image::Snapshot::open(src.clone())?;
+    drop(guard);
     let stage = Stage::new(IMAGES)?;
     if let Some(names) = layers::of(&src)? {
         write(&stage.0.join("layers"), &json!(names))?;
@@ -66,6 +69,10 @@ pub(super) fn tag(from: &str, to: &str) -> Result<()> {
         record["info"][0]["RepoDigests"][0] = json!(format!("{to}@{hash}"));
     }
     write(&stage.0.join("image"), &record)?;
+    let _guard = catalog()?;
+    let current = find_image(from)?.context("Source image disappeared")?;
+    source.validate_path(&current.0)?;
+    ensure!(find_image(to)?.is_none(), "Destination already tagged");
     stage.commit(IMAGES, &random_id()?)
 }
 
