@@ -11,7 +11,7 @@
 | Registry | [Native HTTPS pulls, mirrors, WinCred pulls, digest verification and single-platform push](registry.md) | Multi-platform push, broader authentication support and durable download resume |
 | Integration | [Native local socket, limited Docker routes and SDK](api.md) | More client workflows, full lifecycle events, API conformance |
 | Developer tools | Structured diagnostics with reversible repairs, resource history, metrics, project naming, Diffy integration | Resource charts, Git worktree automation, project state rollback, SDK stabilization |
-| Distribution | Core by default for fresh installs, [WSL installer and optional VHDX compaction](distribution.md), source builds, checked dependencies, separate Windows preview, offline image and volume import preview | Encrypted registry logins, signed installer, updates, release channels, third-party audit, live migration and rollback |
+| Distribution | [Windows setup and in-place Core upgrades](../README.md#windows-setup), [WSL installer and optional VHDX compaction](distribution.md), source builds, checked dependencies, separate Windows preview, offline image and volume import preview | Encrypted registry logins, code signing, testing WSL installation on fresh Windows hosts, automatic updates, release channels, third-party audit, live migration and rollback |
 
 A release should preserve existing Docker data, keep writes scoped to the selected runtime and report regressions using comparable workloads. Compare a full cold boot separately from restarting a process on a running Linux host.
 

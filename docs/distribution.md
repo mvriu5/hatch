@@ -1,5 +1,7 @@
 # A dedicated WSL 2 distribution for Hatch
 
+For the packaged Windows installer, follow [Windows setup](../README.md#windows-setup). The manual steps below are for developers who want to supply their own verified rootfs and build Hatch from source.
+
 Hatch can run in its own instance named `Hatch`. The instance has a separate
 Linux filesystem, image store, volumes and worker. It shares the WSL kernel
 and can access mounted Windows files. Use a trusted base image and trusted

@@ -2,11 +2,32 @@
 
 # Hatch
 
-Run Linux containers on Windows with Docker Desktop closed. A small Windows CLI talks to a persistent Rust worker in Ubuntu on WSL 2. The default runtime, **Hatch Core**, uses crun to start OCI containers and manages their images, networks, volumes and lifecycle in Rust.
+Run Linux containers on Windows without installing Docker Desktop or Docker Engine. Hatch Core uses a Rust worker in WSL 2 and crun to run Linux amd64 images. It includes a native builder and supports [these Compose features](docs/compose-matrix.md).
 
-**Preview** · [Quick start](#quick-start) · [Windows benchmarks](#windows-benchmarks) · [Commands](docs/commands.md) · [Roadmap](docs/roadmap.md)
+**[Download HatchSetup.exe for Windows x64](https://github.com/mvriu5/hatch/releases/download/v0.4.0-preview.1/HatchSetup.exe)** · [Release notes and SHA-256](https://github.com/mvriu5/hatch/releases/tag/v0.4.0-preview.1)
 
-## Quick start
+**Preview** · [Windows setup](#windows-setup) · [Build from source](#build-from-source) · [Windows benchmarks](#windows-benchmarks) · [Commands](docs/commands.md) · [Roadmap](docs/roadmap.md)
+
+## Windows setup
+
+If you already use Hatch Core in Ubuntu, read the upgrade instructions below before running Setup. For a fresh install, run `HatchSetup.exe` on Windows 11 x64 with hardware virtualization enabled and internet access. This preview installer is unsigned. Use a trusted build. Docker, Git, Rust and a preinstalled Linux distribution are optional.
+
+Setup requests Windows approval if WSL needs installing. Restart if prompted and sign back in to continue. Setup imports a dedicated Ubuntu 24.04 WSL 2 instance named `Hatch`, installs Linux packages and crun, and starts a BusyBox test container. It adds `%LOCALAPPDATA%\Hatch\bin` to your user PATH and sets `HATCH_DISTRO`. Open a new terminal and run:
+
+~~~powershell
+hatch doctor
+hatch core run --rm busybox:1.37 echo ready
+~~~
+
+Close Hatch daemons before rerunning Setup. Updates reuse the recorded instance. For a first upgrade of an existing Core installation in Ubuntu, use `.\HatchSetup.exe --upgrade-ubuntu` to keep its catalog. Installing a separate instance does not copy existing images, containers or volumes. Setup leaves Docker untouched.
+
+### Build the installer
+
+Use the Windows build tools below, the Linux musl Rust target and the Windows .NET Framework 4.x compiler. Packaging does not require an installed Ubuntu distribution. Run `.\scripts\package.ps1` to build both Core binaries and produce `target\setup\HatchSetup.exe`. Only the EXE is needed for distribution. The installer downloads Ubuntu and verifies its SHA-256 against the pinned [WSL distribution manifest](https://github.com/microsoft/WSL/blob/master/distributions/DistributionInfo.json) value. Update the URL and digest together when changing Ubuntu releases.
+
+For a separate provisioning test, run `.\target\setup\HatchSetup.exe --test-fresh` on a WSL-enabled test machine. This creates or reuses `Hatch-SetupTest` without publishing the CLI or changing the user PATH. The test instance persists for inspection.
+
+## Build from source
 
 Already running the original Hatch containerd backend? Use the [side-by-side instructions](#upgrade-an-existing-hatch-installation) before installing. The new worker does not read containerd records.
 
