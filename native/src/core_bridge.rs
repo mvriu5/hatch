@@ -439,7 +439,9 @@ pub fn publish(dir: &Path, id: &str) -> Result<Option<Proxy>> {
 async fn dial(port: SocketAddr) -> std::io::Result<tokio::net::TcpStream> {
     let start = Instant::now();
     let mut retry_ms = 1;
+    let mut attempts = 0;
     loop {
+        attempts += 1;
         match tokio::net::TcpStream::connect(port).await {
             Err(e)
                 if e.kind() == std::io::ErrorKind::ConnectionRefused
@@ -447,9 +449,23 @@ async fn dial(port: SocketAddr) -> std::io::Result<tokio::net::TcpStream> {
             {
                 // A newly launched listener is often only a few milliseconds away.
                 tokio::time::sleep(Duration::from_millis(retry_ms)).await;
-                retry_ms = (retry_ms * 2).min(25);
+                if start.elapsed() >= Duration::from_millis(16) {
+                    retry_ms = (retry_ms * 2).min(25);
+                }
             }
-            result => return result,
+            result => {
+                if let Ok(stream) = &result {
+                    let _ = stream.set_nodelay(true);
+                }
+                if std::env::var_os("HATCH_TRACE_NETWORK").is_some() {
+                    eprintln!(
+                        "network guest_connect_us={} attempts={attempts} connected={}",
+                        start.elapsed().as_micros(),
+                        result.is_ok()
+                    );
+                }
+                return result;
+            }
         }
     }
 }
@@ -466,6 +482,7 @@ async fn relay(listener: tokio::net::TcpListener, port: SocketAddr) {
         tokio::spawn(async move {
             let _permit = permit;
             if let Ok(Ok(mut to)) = tokio::time::timeout(Duration::from_secs(5), dial(port)).await {
+                let _ = from.set_nodelay(true);
                 let _ = tokio::io::copy_bidirectional(&mut from, &mut to).await;
             }
         });
@@ -525,6 +542,25 @@ async fn udp_relay(socket: tokio::net::UdpSocket, guest: SocketAddr) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn refused_handshake_retries_without_probing_the_application() -> Result<()> {
+        use tokio::{
+            io::AsyncReadExt,
+            time::{sleep, timeout},
+        };
+        let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
+        let connect = tokio::spawn(dial(addr));
+        sleep(Duration::from_millis(10)).await;
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        let socket = timeout(Duration::from_secs(3), connect).await???;
+        assert!(socket.nodelay()?);
+        drop(socket);
+        let (mut peer, _) = listener.accept().await?;
+        let mut bytes = vec![];
+        peer.read_to_end(&mut bytes).await?;
+        assert!(bytes.is_empty());
+        Ok(())
+    }
     #[test]
     fn stable_hardware_address() {
         assert_eq!(mac(Ipv4Addr::new(10, 89, 0, 17)), "02:42:0a:59:00:11");

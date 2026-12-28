@@ -3,6 +3,9 @@
 //! the Linux relay. The Windows mux cannot choose an IP or container port.
 use super::*;
 use crate::service::catalog::Changes;
+#[path = "../../src/port_frame.rs"]
+mod port_frame;
+use port_frame::{MAX_FRAME, OPEN, RESET, frame, pump};
 use std::{
     collections::BTreeMap,
     os::unix::{
@@ -64,7 +67,6 @@ impl Published {
                 if let Ok(Ok(mut stream)) =
                     timeout(Duration::from_secs(5), super::dial(guest)).await
                 {
-                    let _ = stream.set_nodelay(true);
                     let _ = tokio::io::copy_bidirectional(&mut client, &mut stream).await;
                 }
             });
@@ -75,23 +77,31 @@ impl Published {
 // Frames are big-endian [stream id, length, payload]. The control stream
 // (id 0) only carries bind/unbind announcements to Windows. The two reserved
 // lengths represent OPEN (followed by a u16 port) and RESET. EOF is length 0.
-const OPEN: u32 = u32::MAX - 1;
-const RESET: u32 = u32::MAX;
-const MAX: usize = 65536;
 type Output = mpsc::Sender<Vec<u8>>;
 async fn send(out: &Output, id: u32, data: Option<&[u8]>) -> Result<()> {
-    let mut frame = Vec::with_capacity(8 + data.map_or(0, |d| d.len()));
-    frame.extend(id.to_be_bytes());
-    frame.extend(data.map_or(RESET, |d| d.len() as u32).to_be_bytes());
-    frame.extend(data.unwrap_or_default());
-    out.send(frame).await.context("Windows port channel closed")
+    out.send(frame(id, data))
+        .await
+        .context("Windows port channel closed")
 }
 
 type Ports = std::rc::Rc<std::cell::RefCell<BTreeMap<u16, i32>>>;
 async fn watch(dir: &Path, ports: Ports, out: &Output) -> Result<()> {
+    // Keep the queue alive across bind/unbind bursts. Closing an inotify fd
+    // can block this single-threaded mux (including unrelated connections).
+    let mut watched = None;
     loop {
-        // Register before taking the snapshot, including on initial attachment.
-        let events = Changes::watch(dir)?;
+        let meta = fs::symlink_metadata(dir)?;
+        ensure!(
+            meta.is_dir() && meta.uid() == 0 && meta.mode() & 0o077 == 0,
+            "Unsafe port directory"
+        );
+        let key = (meta.dev(), meta.ino());
+        if watched.as_ref().is_none_or(|(prev, _)| *prev != key) {
+            // Register before the snapshot, including after directory replacement.
+            watched = Some((key, Changes::watch(dir)?));
+        }
+        let (_, events) = watched.as_ref().unwrap();
+        let start = Instant::now();
         let mut next = BTreeMap::new();
         for item in fs::read_dir(dir)? {
             let item = item?;
@@ -111,16 +121,30 @@ async fn watch(dir: &Path, ports: Ports, out: &Output) -> Result<()> {
                 next.insert(port, pid);
             }
         }
-        let old = ports.replace(next.clone());
-        for (port, pid) in &old {
-            if next.get(port) != Some(pid) {
-                send(out, 0, Some(format!("unbind {port}").as_bytes())).await?;
+        let old = ports.replace(next);
+        let mut updates = Vec::new();
+        {
+            let next = ports.borrow();
+            for (port, pid) in &old {
+                if next.get(port) != Some(pid) {
+                    updates.push(format!("unbind {port}"));
+                }
+            }
+            for (port, pid) in next.iter() {
+                if old.get(port) != Some(pid) {
+                    updates.push(format!("bind {port}"));
+                }
             }
         }
-        for (port, pid) in next {
-            if old.get(&port) != Some(&pid) {
-                send(out, 0, Some(format!("bind {port}").as_bytes())).await?;
-            }
+        for update in &updates {
+            send(out, 0, Some(update.as_bytes())).await?;
+        }
+        if !updates.is_empty() && std::env::var_os("HATCH_TRACE_NETWORK").is_some() {
+            eprintln!(
+                "network publish_scan_us={} changes={}",
+                start.elapsed().as_micros(),
+                updates.len()
+            );
         }
         // A SIGKILL can leave a stale pathname without an inotify event.
         if let Ok(result) = timeout(Duration::from_secs(5), events.changed()).await {
@@ -143,7 +167,7 @@ async fn stream(
         owner.uid() == 0 && owner.pid() == Some(pid),
         "Wrong TCP proxy owner"
     );
-    let (mut rx, mut tx) = socket.split();
+    let (rx, mut tx) = socket.split();
     let upstream = async {
         while let Some(bytes) = queue.recv().await {
             if bytes.is_empty() {
@@ -152,20 +176,9 @@ async fn stream(
             tx.write_all(&bytes).await?;
         }
         tx.shutdown().await?;
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, std::io::Error>(())
     };
-    let downstream = async {
-        let mut data = vec![0; 16384];
-        loop {
-            let n = rx.read(&mut data).await?;
-            send(out, id, Some(&data[..n])).await?;
-            if n == 0 {
-                break;
-            }
-        }
-        Ok::<_, anyhow::Error>(())
-    };
-    tokio::try_join!(upstream, downstream)?;
+    tokio::try_join!(upstream, pump(rx, id, out))?;
     Ok(())
 }
 
@@ -176,12 +189,15 @@ impl Drop for Session {
     }
 }
 async fn receive(
-    mut input: impl tokio::io::AsyncRead + Unpin,
+    input: impl tokio::io::AsyncRead + Unpin,
     dir: &Path,
     ports: Ports,
     out: &Output,
 ) -> Result<()> {
     let mut sessions = BTreeMap::<u32, Session>::new();
+    // stdin is backed by blocking reads. Read ahead across OPEN, header
+    // and request bytes without waiting for a full buffer.
+    let mut input = tokio::io::BufReader::with_capacity(16384, input);
     loop {
         let id = match input.read_u32().await {
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
@@ -212,7 +228,7 @@ async fn receive(
                 sessions.insert(id, Session(tx, task));
             }
             n => {
-                ensure!(n as usize <= MAX, "Oversized port frame");
+                ensure!(n as usize <= MAX_FRAME, "Oversized port frame");
                 let mut bytes = vec![0; n as usize];
                 input.read_exact(&mut bytes).await?;
                 if let Some(session) = sessions.get(&id)
@@ -273,7 +289,7 @@ mod tests {
     #[tokio::test]
     async fn reject_inbound_control_and_oversized_frames() {
         let (out, _rx) = mpsc::channel(1);
-        for (id, len) in [(0u32, OPEN), (1, MAX as u32 + 1)] {
+        for (id, len) in [(0u32, OPEN), (1, MAX_FRAME as u32 + 1)] {
             let data = [id.to_be_bytes(), len.to_be_bytes()].concat();
             assert!(
                 receive(&data[..], Path::new(LIVE), Ports::default(), &out)

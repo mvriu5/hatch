@@ -1,5 +1,8 @@
 # Using Hatch Core from Windows HTTP clients
 
+See [network latency measurements](network-latency.md) for the isolated
+HTTP benchmark, transport diagnostics and safe WSL startup measurements.
+
 `hatch api pipe` publishes the [Core HTTP API](api.md) through a local, user-only Windows named pipe. The standard Hatch build supports it without Docker Engine, Docker Desktop, Docker CLI or the optional compatibility feature.
 
 ## Start the service

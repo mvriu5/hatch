@@ -90,7 +90,7 @@ impl Changes {
         // descriptor until drop, and is only ever borrowed for reads.
         Ok(Self(unsafe { AsyncFd::register(fd) }?))
     }
-    pub(crate) async fn changed(self) -> io::Result<()> {
+    pub(crate) async fn changed(&self) -> io::Result<()> {
         let mut buf = [0_u8; 4096];
         self.0
             .async_io(tokio::io::Interest::READABLE, |mut fd| fd.read(&mut buf))
@@ -122,10 +122,11 @@ mod tests {
         let path = std::env::temp_dir().join(format!("hatch-watcher-{}", std::process::id()));
         std::fs::create_dir(&path)?;
         let watch = Changes::watch(&path)?;
-        File::open(&path)?.set_modified(std::time::SystemTime::now())?;
-        let pending = timeout(Duration::from_secs(2), watch.changed()).await;
+        for _ in 0..3 {
+            File::open(&path)?.set_modified(std::time::SystemTime::now())?;
+            timeout(Duration::from_secs(2), watch.changed()).await??;
+        }
         std::fs::remove_dir(path)?;
-        pending??;
         Ok(())
     }
 }

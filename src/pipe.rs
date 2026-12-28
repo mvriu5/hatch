@@ -99,7 +99,13 @@ impl Endpoint {
             Self::Docker => "hatch-ubuntu".into(),
         }
     }
-    fn dial(self) -> Result<tokio::process::Child> {
+    async fn dial(self) -> Result<tokio::process::Child> {
+        // CreateProcess can stall the single-threaded port and API reactor,
+        // especially during WSL startup or while replenishing a spare.
+        tokio::task::spawn_blocking(move || self.spawn_relay()).await?
+    }
+
+    fn spawn_relay(self) -> Result<tokio::process::Child> {
         match self {
             Self::Core => {
                 use std::process::Stdio;
@@ -157,7 +163,7 @@ impl Standby {
         tokio::spawn(async move {
             // Child::wait closes stdin even when a competing select branch wins.
             // Leave both pipes untouched until handoff and check liveness there.
-            if let Ok(child) = endpoint.dial() {
+            if let Ok(child) = endpoint.dial().await {
                 tokio::select! {
                     Ok(reply) = rx => { let _ = reply.send(child); }
                     _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {}
@@ -171,20 +177,27 @@ impl Standby {
 }
 
 async fn relay(client: NamedPipeServer, endpoint: Endpoint, spare: Option<Spare>) -> Result<()> {
+    let start = std::env::var_os("HATCH_TRACE_NETWORK").map(|_| std::time::Instant::now());
     let ready = match spare {
         Some(rx) => rx.await.ok(),
         None => None,
     };
-    let mut child = match ready {
+    let (mut child, reused) = match ready {
         Some(mut proc) => {
             if proc.try_wait()?.is_some() {
-                endpoint.dial()?
+                (endpoint.dial().await?, false)
             } else {
-                proc
+                (proc, true)
             }
         }
-        None => endpoint.dial()?,
+        None => (endpoint.dial().await?, false),
     };
+    if let Some(start) = start {
+        eprintln!(
+            "network pipe_child_handoff_us={} spare={reused}",
+            start.elapsed().as_micros()
+        );
+    }
     let source = child
         .stdout
         .take()

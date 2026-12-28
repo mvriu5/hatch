@@ -3,7 +3,13 @@
 //! the pipe. Keep the API relay independent so a missing tunnel, port conflict,
 //! or older worker still allows the normal WSL localhost forwarder to work.
 use anyhow::{Context, Result, ensure};
-use std::{collections::HashMap, io, net::Ipv4Addr, process::Stdio, time::Duration};
+use std::{
+    collections::HashMap,
+    io,
+    net::Ipv4Addr,
+    process::Stdio,
+    time::{Duration, Instant},
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -12,8 +18,9 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-const MAX_FRAME: usize = 65536;
-const RESET: u32 = u32::MAX;
+#[path = "port_frame.rs"]
+mod port_frame;
+use port_frame::{MAX_FRAME, OPEN, RESET, frame, pump};
 const LIMIT: usize = 256;
 
 pub async fn run() {
@@ -56,13 +63,14 @@ struct Stream {
 }
 enum Event {
     Packet(u32, Option<Vec<u8>>),
-    Open(u16, u64, TcpStream),
+    Open(u16, u64, TcpStream, Option<Instant>),
     Done(u32, bool),
 }
 
 // Each direction uses a complete big-endian header and at most 64 KiB of
 // payload. None resets both halves. An empty Vec closes just one direction.
-async fn read_packets(mut input: impl AsyncRead + Unpin, tx: mpsc::Sender<Event>) -> Result<()> {
+async fn read_packets(input: impl AsyncRead + Unpin, tx: mpsc::Sender<Event>) -> Result<()> {
+    let mut input = tokio::io::BufReader::with_capacity(16384, input);
     loop {
         let id = input.read_u32().await?;
         let len = input.read_u32().await?;
@@ -84,20 +92,17 @@ async fn write_packets(
     mut out: impl AsyncWrite + Unpin,
     mut rx: mpsc::Receiver<Vec<u8>>,
 ) -> Result<()> {
-    while let Some(bytes) = rx.recv().await {
+    while let Some(mut bytes) = rx.recv().await {
+        // Pack already queued short frames (e.g. OPEN + request or reply
+        // + EOF) in one pipe write. Never wait for another packet to arrive.
+        while bytes.len() < 1024 {
+            let Ok(next) = rx.try_recv() else { break };
+            bytes.extend_from_slice(&next);
+        }
         out.write_all(&bytes).await?;
         out.flush().await?;
     }
     Ok(())
-}
-fn frame(id: u32, data: Option<&[u8]>) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(8 + data.map_or(0, <[u8]>::len));
-    bytes.extend(id.to_be_bytes());
-    bytes.extend(data.map_or(RESET, |b| b.len() as u32).to_be_bytes());
-    if let Some(b) = data {
-        bytes.extend(b)
-    }
-    bytes
 }
 
 async fn forward(
@@ -105,19 +110,11 @@ async fn forward(
     id: u32,
     tx: mpsc::Sender<Vec<u8>>,
     mut rx: mpsc::Receiver<Vec<u8>>,
+    mut accepted: Option<Instant>,
 ) -> Result<()> {
     socket.set_nodelay(true)?;
-    let (mut r, mut w) = socket.split();
-    let upload = async {
-        let mut b = vec![0; 16384];
-        loop {
-            let n = r.read(&mut b).await?;
-            tx.send(frame(id, Some(&b[..n]))).await?;
-            if n == 0 {
-                return Ok::<(), anyhow::Error>(());
-            }
-        }
-    };
+    let (r, mut w) = socket.split();
+    let upload = pump(r, id, &tx);
     let download = async {
         while let Some(bytes) = rx.recv().await {
             if bytes.is_empty() {
@@ -125,6 +122,12 @@ async fn forward(
                 break;
             }
             w.write_all(&bytes).await?;
+            if let Some(start) = accepted.take() {
+                eprintln!(
+                    "network stream={id} accept_to_first_write_us={}",
+                    start.elapsed().as_micros()
+                );
+            }
         }
         Ok::<(), anyhow::Error>(())
     };
@@ -151,11 +154,20 @@ fn publication(bytes: &[u8]) -> Result<(bool, u16)> {
 }
 
 async fn accept(listener: TcpListener, port: u16, generation: u64, tx: mpsc::Sender<Event>) {
+    let trace = std::env::var_os("HATCH_TRACE_NETWORK").is_some();
+    let mut bound = trace.then(Instant::now);
     loop {
         match listener.accept().await {
             Ok((socket, peer)) if peer.ip().is_loopback() => {
+                let accepted = trace.then(Instant::now);
+                if let Some(start) = bound.take() {
+                    eprintln!(
+                        "network port={port} listener_to_accept_us={}",
+                        start.elapsed().as_micros()
+                    );
+                }
                 if tx
-                    .send(Event::Open(port, generation, socket))
+                    .send(Event::Open(port, generation, socket, accepted))
                     .await
                     .is_err()
                 {
@@ -212,20 +224,21 @@ async fn dispatch(
                     }
                 }
             }
-            Event::Open(port, epoch, socket) => {
+            Event::Open(port, epoch, socket, accepted) => {
                 if listeners.get(&port).map(|v| v.0) != Some(epoch) || streams.len() >= 128 {
                     continue;
                 }
                 id = id.checked_add(1).context("Port stream IDs exhausted")?;
-                let mut open = frame(id, None);
-                open[4..].copy_from_slice(&(RESET - 1).to_be_bytes());
+                let mut open = Vec::with_capacity(10);
+                open.extend(id.to_be_bytes());
+                open.extend(OPEN.to_be_bytes());
                 open.extend(port.to_be_bytes());
                 out.send(open).await?;
                 let (data, rx) = mpsc::channel(8);
                 let events = tx.clone();
                 let output = out.clone();
                 let task = Task(tokio::spawn(async move {
-                    let failed = forward(socket, id, output, rx).await.is_err();
+                    let failed = forward(socket, id, output, rx, accepted).await.is_err();
                     let _ = events.send(Event::Done(id, failed)).await;
                 }));
                 streams.insert(
@@ -299,6 +312,48 @@ mod tests {
             assert!(err.to_string().contains("Invalid port frame"));
         }
     }
+    #[tokio::test]
+    async fn queued_frames_preserve_order_across_short_writes() -> Result<()> {
+        let (tx, rx) = mpsc::channel(4);
+        let mut expected = Vec::new();
+        for bytes in [
+            frame(1, Some(b"short request")),
+            frame(2, None),
+            frame(1, Some(&vec![42; MAX_FRAME])),
+            frame(1, Some(&[])),
+        ] {
+            expected.extend_from_slice(&bytes);
+            tx.send(bytes).await?;
+        }
+        drop(tx);
+        let (mut client, pipe) = tokio::io::duplex(73);
+        let mut got = vec![];
+        let task = tokio::spawn(write_packets(pipe, rx));
+        timeout(Duration::from_secs(3), client.read_to_end(&mut got)).await??;
+        task.await??;
+        assert_eq!(got, expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn server_can_send_first_without_client_payload() -> Result<()> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let mut client = TcpStream::connect(listener.local_addr()?).await?;
+        let (socket, _) = listener.accept().await?;
+        let (out, mut packets) = mpsc::channel(2);
+        let (data, input) = mpsc::channel(2);
+        let task = tokio::spawn(forward(socket, 7, out, input, None));
+        data.send(b"hello".to_vec()).await?;
+        data.send(vec![]).await?;
+        let mut got = vec![];
+        timeout(Duration::from_secs(3), client.read_to_end(&mut got)).await??;
+        assert_eq!(got, b"hello");
+        client.shutdown().await?;
+        timeout(Duration::from_secs(3), task).await???;
+        assert_eq!(packets.recv().await, Some(frame(7, Some(&[]))));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn loopback_preserves_bytes_half_close_and_unbind() -> Result<()> {
         timeout(Duration::from_secs(8), async {

@@ -1,4 +1,5 @@
-/** Run from the Hatch checkout on Windows with Docker Desktop running.
+/** Run from the Hatch checkout on Windows with Docker Desktop running,
+ * or use --network-only for the isolated Hatch web benchmark without Docker.
  * PREREQUISITES: matching image versions already present, both Hatch releases built.
  * No pulls, changes to Docker contexts or pruning. Only deletes its own UUID jobs.
  */
@@ -55,17 +56,36 @@ function client(name,pipe) {
 }
 const desktop=client('Desktop','dockerDesktopLinuxEngine')
 const hatch=client('Hatch','hatch-core-api')
-const clients=[desktop,hatch]
+const networkOnly=process.argv.includes('--network-only')
+const reference=process.argv.includes('--reference')
+assert(!reference || networkOnly,'Use --reference with --network-only')
+const clients=networkOnly?[hatch]:[desktop,hatch]
 const samples=[]
 const buildRows=[]
 const firstBuild=[]
 const migration=process.argv.includes('--migration')
 const firstOnly=process.argv.includes('--first-only')
+assert(!networkOnly || !(migration || firstOnly || process.argv.includes('--build')))
 assert(!firstOnly || migration, 'Use --first-only with --migration')
 const config={Image:image,Entrypoint:['/bin/sleep'],Cmd:['120'],Labels:{'hatch.benchmark':owner},
   HostConfig:{NetworkMode:'none',ReadonlyRootfs:true,CapDrop:['ALL'],SecurityOpt:['no-new-privileges=true']}}
 const webRows=[]
 const webStart=[]
+const networkRows=[]
+async function probe(port,token) {
+  const start=performance.now()
+  let connect
+  const ok=await new Promise(resolve=>{
+    const req=http.get({host:'127.0.0.1',port,agent:false},res=>{
+      let data=''
+      res.on('data',s=>data+=s).on('end',()=>resolve(res.statusCode===200 && data===token)).on('error',()=>resolve(false))
+    })
+    req.on('socket',socket=>socket.once('connect',()=>{connect=performance.now()-start}))
+    const timer=setTimeout(()=>req.destroy(),150)
+    req.on('error',()=>resolve(false)).on('close',()=>clearTimeout(timer))
+  })
+  return {ok,connect,ms:performance.now()-start}
+}
 async function webTrial(c,i) {
   const server=net.createServer()
   server.listen(0,'127.0.0.1')
@@ -86,18 +106,19 @@ async function webTrial(c,i) {
   const path='/containers/'+id
   const t=performance.now()
   const started=await c.call('POST',path+'/start')
-  if(i>=0)webStart.push([c.name,i,started.ms])
-  for(;;) {
-    const ok=await new Promise(resolve=>{
-      const req=http.get({host:'127.0.0.1',port,agent:false},res=>{
-        let data=''
-        res.on('data',s=>data+=s).on('end',()=>resolve(res.statusCode===200 && data===token)).on('error',()=>resolve(false))
-      })
-      const timer=setTimeout(()=>req.destroy(),150)
-      req.on('error',()=>resolve(false)).on('close',()=>clearTimeout(timer))
-    })
+  if(i>=0 && !networkOnly)webStart.push([c.name,i,started.ms])
+  for(let attempts=1;;attempts++) {
+    const {ok,connect}=await probe(port,token)
     const ms=performance.now()-t
-    if(ok) {if(i>=0)webRows.push([c.name,i,ms]);break}
+    if(ok) {
+      if(i>=0 && !networkOnly)webRows.push([c.name,i,ms])
+      if(networkOnly) {
+        const warm=await probe(port,token)
+        assert(warm.ok,'Forwarded request failed after readiness')
+        if(i>=0)networkRows.push([i,started.ms,ms,attempts,connect,warm.ms])
+      }
+      break
+    }
     if(ms>6000)throw Error(c.name+' HTTP timeout '+JSON.stringify((await c.call('GET',path+'/json')).body.State))
     await delay(5)
   }
@@ -176,11 +197,11 @@ async function builds(n) {
 }
 let service,bridge
 try {
-  const version=await desktop.call('GET','/version')
-  assert.equal(version.body.Os,'linux')
+  const version=networkOnly?null:await desktop.call('GET','/version')
+  if(version)assert.equal(version.body.Os,'linux')
   const oci=process.argv.find(x=>x.startsWith('--oci='))?.slice(6)
   if(oci)assert.match(oci,/^[a-zA-Z0-9_./-]+$/)
-  service=launch('wsl.exe',['-d','Ubuntu','-u','root','--exec','bash','scripts/core-isolated.sh',...(oci?[]:[image]),'--','bash','scripts/desktop-worker.sh',...(process.argv.includes('--debug-worker')?['--debug-worker']:[]),...(oci?[oci]:[])],migration?{stdio:['pipe','pipe','pipe']}:{})
+  service=launch('wsl.exe',['-d','Ubuntu','-u','root','--exec','bash','scripts/core-isolated.sh',...(oci?[]:[image]),'--','bash','scripts/desktop-worker.sh',...(reference?['--reference']:process.argv.includes('--debug-worker')?['--debug-worker']:[]),...(oci?[oci]:[])],migration?{stdio:['pipe','pipe','pipe']}:{})
   let migrationCount=0
   if(migration) {
     const messages=createInterface({input:service.stderr})
@@ -191,29 +212,44 @@ try {
   }
   const worker=await ready(service)
   assert.match(worker,/^\/tmp\/hatch-compare\.[a-zA-Z0-9]+\/dial$/)
-  bridge=launch('target/release/hatch.exe',['api','pipe'],{env:{...process.env,HATCH_LINUX:worker,HATCH_DISTRO:'Ubuntu'}})
+  const bridgeStart=performance.now()
+  bridge=launch(reference?'target/before.exe':'target/release/hatch.exe',['api','pipe'],{env:{...process.env,HATCH_LINUX:worker,HATCH_DISTRO:'Ubuntu'}})
   assert.match(await ready(bridge),/hatch-core-api/)
+  const listening=performance.now()
   const workerInfo=(await hatch.call('GET','/version')).body
+  const firstVersion=performance.now()
   const endpoint='/images/'+encodeURIComponent(image)+'/json'
   const ids=[]
   for (const c of clients) {
     const spec=(await c.call('GET',endpoint)).body
     ids.push(spec.Id)
   }
-  console.error('Versions',version.body.Version,workerInfo.Version,'Image IDs',ids)
+  console.error('Versions',...(version?[version.body.Version]:[]),workerInfo.Version,'Image IDs',ids)
   // Desktop uses the multi-platform index ID. Its amd64 Config digest was
   // checked using docker image save --platform linux/amd64 before this run.
-  assert.equal(ids[0],'sha256:3698aa4676418f0f576371ede2c2b04b18290db1c1d2e80c1af0173bfd129805')
-  assert.equal(ids[1],'sha256:a7984300fc799becb993f5883c2a1a4e3c105c705fb442cfda281be2b309514f')
+  if(!networkOnly)assert.equal(ids[0],'sha256:3698aa4676418f0f576371ede2c2b04b18290db1c1d2e80c1af0173bfd129805')
+  assert.equal(ids.at(-1),'sha256:a7984300fc799becb993f5883c2a1a4e3c105c705fb442cfda281be2b309514f')
   if(migration){
     assert(!oci && process.argv.includes('--build'), 'Migration requires a legacy image and --build')
     await builds(firstOnly?0:Math.min(10,count))
     assert.equal(migrationCount,1,'A flat base must migrate exactly once')
     assert.equal((await hatch.call('GET',endpoint)).body.Id,ids[1])
   }
-  if(!firstOnly && process.argv.includes('--web'))for(let i=-1;i<Math.min(count,15);i++)
+  if(networkOnly) {
+    for(let i=-1;i<count;i++)await webTrial(hatch,i)
+    console.log('trial,web_start_ms,http_ms,attempts,connect_ms,warm_http_ms')
+    for(const row of networkRows)console.log(row.join(','))
+    const fresh=client('Hatch','hatch-core-api')
+    try {
+      const {body,ms}=await fresh.call('GET','/version')
+      assert.equal(body.Version,workerInfo.Version)
+      console.error(JSON.stringify({pipe_listen_ms:listening-bridgeStart,
+        first_version_ms:firstVersion-listening,new_connection_version_ms:ms}))
+    } finally {fresh.agent.destroy()}
+  }
+  if(!networkOnly && !firstOnly && process.argv.includes('--web'))for(let i=-1;i<Math.min(count,15);i++)
     for(const c of i%2?[hatch,desktop]:clients)await webTrial(c,i)
-  if(!firstOnly)for(let i=-3;i<count;i++) for(const c of i%2?[hatch,desktop]:clients) await trial(c,i)
+  if(!networkOnly && !firstOnly)for(let i=-3;i<count;i++) for(const c of i%2?[hatch,desktop]:clients) await trial(c,i)
   if(firstBuild.length)console.log("engine,trial,first_build_ms")
   for(const row of firstBuild)console.log(row.join(","))
   if (!migration && process.argv.includes("--build"))await builds(Math.min(10,count))

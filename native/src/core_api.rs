@@ -531,36 +531,43 @@ async fn serve() -> Result<()> {
     }
 }
 
+// std::io::copy can choose splice on Linux. A subsequent blocking splice
+// from the Unix socket can hold the output pipe lock while the client is
+// waiting to read the previous response. Use explicit reads and writes.
+fn relay_bytes(mut from: impl std::io::Read, mut to: impl std::io::Write) -> std::io::Result<()> {
+    let mut buffer = [0; 16384];
+    loop {
+        match from.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(n) => to.write_all(&buffer[..n])?,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 async fn dial_stdio() -> Result<()> {
-    use tokio::io::{AsyncWriteExt, copy};
+    use std::{io, net::Shutdown, os::fd::AsFd};
+    // This process owns exactly one connection. Copy on the two existing
+    // threads instead of allocating and scheduling a channel item per read.
     let socket = tokio::net::UnixStream::connect(Path::new(LIVE).join("api.sock"))
         .await
         .context("Start hatch api serve first")?;
     ensure!(socket.peer_cred()?.uid() == 0, "Unexpected API owner");
-    let (mut rx, mut tx) = socket.into_split();
-    // Tokio's blocking stdin adapter may wait forever after the socket closes.
-    // A detached reader lets the process exit as soon as the server disconnects.
-    let (send, mut recv) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+    let socket = socket.into_std()?;
+    socket.set_nonblocking(false)?;
+    let mut tx = socket.try_clone()?;
+    // Use the raw stdout descriptor to avoid line buffering binary replies.
+    let output = File::from(io::stdout().as_fd().try_clone_to_owned()?);
+    // A detached stdin reader lets us exit immediately on server disconnect.
     std::thread::spawn(move || {
-        let mut input = std::io::stdin().lock();
-        let mut buf = [0u8; 16384];
-        while let Ok(n) = input.read(&mut buf) {
-            if n == 0 || send.blocking_send(buf[..n].to_vec()).is_err() {
-                break;
-            }
-        }
+        let how = match relay_bytes(io::stdin().lock(), &mut tx) {
+            Ok(_) => Shutdown::Write,
+            Err(_) => Shutdown::Both,
+        };
+        let _ = tx.shutdown(how);
     });
-    let writer = tokio::spawn(async move {
-        while let Some(chunk) = recv.recv().await {
-            tx.write_all(&chunk).await?;
-        }
-        tx.shutdown().await
-    });
-    let mut output = tokio::io::stdout();
-    copy(&mut rx, &mut output).await?;
-    output.flush().await?;
-    writer.abort();
-    Ok(())
+    Ok(relay_bytes(socket, output)?)
 }
 
 pub fn run(args: &[String]) -> Result<()> {

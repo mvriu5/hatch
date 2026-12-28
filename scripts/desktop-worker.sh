@@ -15,7 +15,9 @@ finish(){
 trap finish EXIT
 profile=release
 if [[ ${1:-} == --debug-worker ]];then profile=debug; shift; fi
-install -m755 native/target/x86_64-unknown-linux-musl/"$profile"/hatch-linux "$d/worker"
+binary=native/target/x86_64-unknown-linux-musl/"$profile"/hatch-linux
+if [[ ${1:-} == --reference ]];then binary=native/target/before-linux; shift; fi
+install -m755 "$binary" "$d/worker"
 if [[ $# == 1 ]];then
     "$d/worker" core import nginx:1.31.10-alpine-otel "$1" 1.31.10-alpine-otel >&2
 fi
