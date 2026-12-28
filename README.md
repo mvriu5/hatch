@@ -62,6 +62,8 @@ See the [Compose support matrix](docs/compose-matrix.md). Start with the [Compos
 & $hatch core compose down
 ~~~
 
+The [build cache](docs/native-build.md#reuse-a-build) recognizes identical HTTP uploads across temporary directories. If you change a late `COPY`, Hatch can restore a verified OCI checkpoint and skip an earlier `RUN`, even under a new tag. Check `tag_hit`, `step_hits`, `step_misses` and `bypass` in the build output. A full tag hit skips all steps, so both step counters are zero. Use `--no-cache` to force execution.
+
 For files written for Docker, set [`x-hatch: compatible`](docs/core.md#compose-in-rust). It grants a writable root and Docker's default capabilities.
 
 See the [command reference](docs/commands.md) for backups, project forks and the Node.js SDK. The [gateway guide](docs/gateway.md) covers local domains, HTTPS, sleep and wake, diagnostics and resource history.
@@ -84,6 +86,23 @@ $hatch = (Resolve-Path .\target\release\hatch.exe).Path
 For one-off checks in another shell, run `.\scripts\preview.ps1 native ps -a`. The wrapper sets both overrides only for that invocation. Both versions share the Core catalog. Old volumes stay in their original location. See [migration and rollback](docs/migration.md) for a safe offline copy and service cutover.
 
 ## Windows benchmarks
+
+### Hatch Core performance updates · December 28, 2026
+
+On Windows, the median time from starting Nginx to receiving a verified HTTP response on a published loopback port fell from **37.67 ms to 26.54 ms**. With 60 starts per version, p95 fell from 54.60 ms to 33.83 ms. The [Windows relay and WSL transport tests](docs/network-latency.md) used a running WSL instance and excluded container creation and WSL startup.
+
+The [build tests](docs/build-path.md) ran directly inside WSL 2. Each row compares worker medians for the same workload. These timings exclude the Windows CLI and named pipe used in the Docker Desktop comparison below.
+
+| Worker operation | Before | After |
+| --- | ---: | ---: |
+| Repeat HTTP build with the same tag and context | 136.25 ms | **2.57 ms** |
+| HTTP build with `--no-cache` after migration | 142.85 ms | **79.61 ms** |
+| Four parallel builds with a warm step cache, total elapsed time | 355.08 ms | **89.25 ms** |
+| First build including migration to OCI | 1,199.08 ms | **846.05 ms** |
+
+Core now uses inotify and pidfds where available. With 24 pending waits and 1,000 containers in the catalog, the API process used **0.2% of one logical CPU** in the [integrated worker test](docs/core-lifecycle.md#integration-run). The [lifecycle tests](docs/core-lifecycle.md) found no consistent speedup for start or kill.
+
+See the [release profile measurements](docs/compiler-profiles.md) for the switch to Fat LTO in the Linux worker and instructions for optional profile-guided optimization.
 
 ### Hatch Core and Docker Desktop · December 27, 2026
 
