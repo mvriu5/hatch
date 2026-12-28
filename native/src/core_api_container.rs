@@ -177,6 +177,13 @@ pub(super) fn enrich(v: &mut Value, inspect: bool, measure: bool) -> Result<()> 
         .context("Missing ID")?;
     let dir = Path::new(BASE).join(id);
     let m = read(&dir.join("meta"))?;
+    let spec = if inspect {
+        let spec = read(&dir.join("config.json"))?;
+        *v = cli::inspect_from(id, &dir, &m, &spec)?;
+        spec
+    } else {
+        Value::Null
+    };
     let cfg = read(&dir.join("api-config")).unwrap_or_default();
     if measure {
         let upper = dir.join("upper");
@@ -199,7 +206,6 @@ pub(super) fn enrich(v: &mut Value, inspect: bool, measure: bool) -> Result<()> 
         }
         return Ok(());
     }
-    let spec = read(&dir.join("config.json"))?;
     let resources = &spec["linux"]["resources"];
     v["Driver"] = json!("hatch-core");
     v["Platform"] = json!("linux");
@@ -226,7 +232,11 @@ pub(super) fn enrich(v: &mut Value, inspect: bool, measure: bool) -> Result<()> 
     let (policy, retries) = policy.split_once(':').unwrap_or((policy, "0"));
     v["HostConfig"]["RestartPolicy"] =
         json!({"Name":policy,"MaximumRetryCount":retries.parse::<u32>().unwrap_or_default()});
-    if let Ok(data) = read(&dir.join("health")) {
+    // state() already verified the live generation. Do not overwrite that
+    // snapshot with a previous generation's health record during restart.
+    if v["State"]["Health"].is_null()
+        && let Ok(data) = read(&dir.join("health"))
+    {
         v["State"]["Health"] = data;
     }
     Ok(())
@@ -461,7 +471,7 @@ mod tests {
     #[test]
     fn dual_stack_args() -> Result<()> {
         let item = json!({"Image":"busybox","Hostname":"web","Healthcheck":{"Test":["CMD","true"]},"HostConfig":{"AutoRemove":true,"PortBindings":{"53/udp":[{"HostIp":"::1","HostPort":"1053"}]},"Tmpfs":{"/data":"size=4m"},"Mounts":[{"Type":"volume","Source":"test-volume","Target":"/store","ReadOnly":true}]}});
-        let args = create_args(&serde_json::to_vec(&item)?, None)?;
+        let args = create_args(&item, None)?;
         for pair in [
             ["-p", "[::1]:1053:53/udp"],
             ["--network", "core-api-default"],
@@ -480,7 +490,7 @@ mod tests {
             json!({"Mounts":[{"Type":"bind","Source":"data","Target":"/data"}]}),
         ] {
             let item = json!({"Image":"bb","HostConfig":h});
-            assert!(create_args(&serde_json::to_vec(&item).unwrap(), None).is_err());
+            assert!(create_args(&item, None).is_err());
         }
     }
 }

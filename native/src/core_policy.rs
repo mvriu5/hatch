@@ -68,7 +68,12 @@ fn delay(h: &Value, key: &str, default: u64) -> Duration {
     )
     .max(Duration::from_millis(50))
 }
-fn probe(id: &str, h: &Value) -> Result<bool> {
+fn probe(
+    id: &str,
+    h: &Value,
+    child: &mut std::process::Child,
+    workload: Option<&File>,
+) -> Result<bool> {
     let args: Vec<String> = serde_json::from_value(h["Test"].clone())?;
     let mut proc = crun();
     proc.args(["exec", "--no-new-privs", id]);
@@ -84,11 +89,16 @@ fn probe(id: &str, h: &Value) -> Result<bool> {
         .spawn()?;
     let begin = Instant::now();
     let limit = delay(h, "Timeout", 30);
+    let fd = events::pidfd(&check);
+    let mut exited = false;
     loop {
         if let Some(s) = check.try_wait()? {
             return Ok(s.success());
         }
-        if begin.elapsed() >= limit {
+        if exited
+            || begin.elapsed() >= limit
+            || (workload.is_none() && !matches!(child.try_wait(), Ok(None)))
+        {
             // The group leader is still our unreaped child.
             unsafe {
                 libc::kill(-(check.id() as i32), libc::SIGKILL);
@@ -96,7 +106,11 @@ fn probe(id: &str, h: &Value) -> Result<bool> {
             check.wait()?;
             return Ok(false);
         }
-        std::thread::sleep(Duration::from_millis(20))
+        let mut left = limit.saturating_sub(begin.elapsed());
+        if fd.is_none() || workload.is_none() {
+            left = left.min(Duration::from_millis(20));
+        }
+        exited = events::poll(fd.as_ref(), workload, left, Duration::from_millis(20))[1];
     }
 }
 pub fn supervise(
@@ -113,6 +127,7 @@ pub fn supervise(
         return child.wait();
     }
     let mut failures = 0u64;
+    let fd = events::pidfd(&child);
     let mut status = "starting";
     let begin = Instant::now();
     let grace = Duration::from_nanos(h["StartPeriod"].as_u64().unwrap_or(0));
@@ -136,14 +151,19 @@ pub fn supervise(
             interval = interval.min(quick);
         }
         if last.elapsed() < interval {
-            std::thread::sleep(
-                interval
-                    .saturating_sub(last.elapsed())
-                    .min(Duration::from_millis(100)),
+            events::poll(
+                fd.as_ref(),
+                None,
+                interval.saturating_sub(last.elapsed()),
+                Duration::from_millis(100),
             );
             continue;
         }
-        if probe(id, h).unwrap_or(false) {
+        let success = probe(id, h, &mut child, fd.as_ref()).unwrap_or(false);
+        if let Some(s) = child.try_wait()? {
+            return Ok(s);
+        }
+        if success {
             failures = 0;
             status = "healthy"
         } else if !warming && !early {
@@ -205,6 +225,17 @@ pub fn restart(dir: &Path, id: &str, token: &str, n: u64, uptime: Duration) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reaps_short_lived_workload_before_first_health_probe() -> Result<()> {
+        let stage = Stage::new("/tmp")?;
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "exit 23"]);
+        let meta = json!({"Healthcheck":{"Test":["CMD","true"],"Interval":60_000_000_000u64}});
+        let status = supervise(&mut cmd, &stage.0, "test", "token", &meta)?;
+        assert_eq!(status.code(), Some(23));
+        assert!(!stage.0.join("health").exists());
+        Ok(())
+    }
     #[test]
     fn limits() {
         assert!(retry("unless-stopped", 0, 10));

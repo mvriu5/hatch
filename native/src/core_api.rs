@@ -236,6 +236,27 @@ fn stats() -> Result<Value> {
 }
 
 fn route(method: &str, uri: &Uri, body: &[u8], events: &Events) -> Result<Reply> {
+    if std::env::var_os("HATCH_TRACE_LIFECYCLE").is_none() {
+        return route_inner(method, uri, body, events);
+    }
+    let start = Instant::now();
+    let result = route_inner(method, uri, body, events);
+    let parts: Vec<_> = uri.path().rsplit('/').take(3).collect();
+    let op = match (method, parts.as_slice()) {
+        ("POST", ["create", "containers", ..] | ["containers", "v1", ..]) => "create",
+        ("POST", [op @ ("start" | "kill" | "stop"), _, "containers"]) => *op,
+        ("GET", ["json", _, "containers"] | [_, "containers", "v1"]) => "inspect",
+        _ => return result,
+    };
+    let status = result.as_ref().map_or(400, |r| r.status().as_u16());
+    eprintln!(
+        "lifecycle op={op} status={status} elapsed_us={}",
+        start.elapsed().as_micros()
+    );
+    result
+}
+
+fn route_inner(method: &str, uri: &Uri, body: &[u8], events: &Events) -> Result<Reply> {
     let parts: Vec<_> = uri.path().split('/').skip(1).collect();
     let (native, path) = match parts.as_slice() {
         ["v1", rest @ ..] => (true, rest),
@@ -345,12 +366,17 @@ fn route(method: &str, uri: &Uri, body: &[u8], events: &Events) -> Result<Reply>
             let Some(id) = resolve(key)? else {
                 return Ok(error(404, "Unknown container"));
             };
-            let running = state(&Path::new(BASE).join(&id))?["Running"] == true;
-            if (*op == "start" && running) || (*op == "stop" && !running) {
-                return Ok(reply(if native { 204 } else { 304 }, Value::Null));
-            }
-            if let Err(e) = change(op, &id, limit) {
-                return Ok(error(409, &e.to_string()));
+            let changed = if *op == "start" {
+                api_start(&id)
+            } else if *op == "stop" && state(&Path::new(BASE).join(&id))?["Running"] != true {
+                Ok(false)
+            } else {
+                change(op, &id, limit).map(|_| true)
+            };
+            match changed {
+                Ok(false) => return Ok(reply(if native { 204 } else { 304 }, Value::Null)),
+                Err(e) => return Ok(error(409, &e.to_string())),
+                Ok(true) => {}
             }
             events.add(op, &id);
             return Ok(reply(204, Value::Null));

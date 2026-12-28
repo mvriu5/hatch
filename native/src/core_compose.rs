@@ -584,6 +584,7 @@ fn wait_for(record: &Value, dep: &str, condition: &str, stop: Stop) -> Result<()
     let dir = container(existing(record, dep)?.context("Missing dependency")?);
     let begin = Instant::now();
     let mut unknown = None;
+    let mut changes = events::Changes::state(&dir);
     loop {
         let st = state(&dir)?;
         // The process is gone, but its monitor has not stored the exit code yet.
@@ -609,7 +610,8 @@ fn wait_for(record: &Value, dep: &str, condition: &str, stop: Stop) -> Result<()
             "Dependency {dep} failed {condition}"
         );
         ensure!(!stop(), "Canceled");
-        std::thread::sleep(Duration::from_millis(25));
+        // Cancellation is supplied as a callback, with no pollable fd.
+        changes.wait(Duration::from_millis(100), Duration::from_millis(25));
     }
 }
 #[derive(Default)]

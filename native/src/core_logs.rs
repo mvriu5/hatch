@@ -70,9 +70,22 @@ pub fn rotate(dir: &Path, limit: u64) -> Result<bool> {
 pub fn watch(dir: &Path, limit: u64) {
     let dir = dir.to_owned();
     std::thread::spawn(move || {
+        // Keep the original first rotation deadline. Short jobs need no
+        // inotify instance. Arm before measuring to include earlier writes.
+        std::thread::sleep(Duration::from_secs(1));
+        if !dir.join("output").is_file() {
+            return;
+        }
+        let mut changes = events::Changes::output(&dir);
         loop {
-            std::thread::sleep(Duration::from_secs(1));
-            let _ = rotate(&dir, limit);
+            // Throttle rotation under sustained writes. A quiet container
+            // needs only a slow recovery check for lost events.
+            let begin = Instant::now();
+            if rotate(&dir, limit).is_err() && !dir.is_dir() {
+                return;
+            }
+            changes.wait(Duration::from_secs(30), Duration::from_secs(1));
+            std::thread::sleep(Duration::from_secs(1).saturating_sub(begin.elapsed()));
         }
     });
 }
@@ -179,6 +192,7 @@ pub fn show(dir: &Path, lines: Option<usize>, follow: bool, prefix: &str) -> Res
     if !follow {
         return out.finish();
     }
+    let mut changes = events::Changes::logs(dir);
     loop {
         let st = state(dir)?;
         let active =
@@ -200,7 +214,7 @@ pub fn show(dir: &Path, lines: Option<usize>, follow: bool, prefix: &str) -> Res
             if !active {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(50));
+            changes.wait(Duration::from_secs(1), Duration::from_millis(50));
         }
     }
     out.finish()

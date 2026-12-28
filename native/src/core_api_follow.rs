@@ -5,6 +5,7 @@ use super::*;
 pub(super) async fn stdin(dir: &Path, mut reader: impl tokio::io::AsyncRead + Unpin) -> Result<()> {
     let start = Instant::now();
     let mut generation = None;
+    let mut changes = events::AsyncChanges::new(dir);
     while start.elapsed() < Duration::from_secs(60) && dir.is_dir() {
         if let Ok(st) = read(&dir.join("state"))
             && let Some(token) = st["Token"].as_str()
@@ -22,7 +23,12 @@ pub(super) async fn stdin(dir: &Path, mut reader: impl tokio::io::AsyncRead + Un
                 break;
             }
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        // The socket lives outside the watched directory. Once a generation
+        // exists retry binding even if no further state is published.
+        let retry = Duration::from_millis(if generation.is_some() { 20 } else { 1000 });
+        changes
+            .wait(retry.min(Duration::from_secs(60).saturating_sub(start.elapsed())))
+            .await;
     }
     anyhow::bail!("Container input unavailable")
 }
@@ -96,6 +102,7 @@ impl Options {
         }
         let mut begin = [true; 2];
         let started = Instant::now();
+        let mut changes = self.follow.then(|| events::Changes::logs(dir));
         let mut draining = false;
         while !tx.is_closed() {
             if let Some(r) = cursor.next()? {
@@ -142,7 +149,15 @@ impl Options {
                 draining = true;
                 continue;
             }
-            std::thread::sleep(Duration::from_millis(50));
+            if let Some(changes) = &mut changes {
+                let until = self
+                    .until
+                    .saturating_sub(time::OffsetDateTime::now_utc().unix_timestamp_nanos() as u64);
+                changes.wait(
+                    Duration::from_nanos(until).min(Duration::from_millis(200)),
+                    Duration::from_millis(50),
+                );
+            }
         }
         Ok(())
     }
@@ -160,13 +175,15 @@ fn wait_for(dir: PathBuf, id: String, cond: &str) -> Result<Reply> {
     let next = cond == "next-exit";
     // Capture the initial generation synchronously, before returning response
     // headers. A short job can start and finish between two polls.
+    let mut changes = events::AsyncChanges::new(&dir);
+    let previous = read(&dir.join("api-exit")).ok().map(|v| v["Token"].clone());
     let initial = state(&dir)?;
+    let active = initial["Token"].clone();
     let ignore = if ended(&initial) {
         initial["Token"].clone()
     } else {
         Value::Null
     };
-    let previous = read(&dir.join("api-exit")).ok().map(|v| v["Token"].clone());
     let (tx, res) = stream();
     tokio::spawn(async move {
         let mut last = initial;
@@ -182,17 +199,20 @@ fn wait_for(dir: PathBuf, id: String, cond: &str) -> Result<Reply> {
                 None
             } else if ended(&last) && (!next || last["Token"] != ignore) {
                 Some(json!({"StatusCode":last["ExitCode"]}))
-            } else if next
+            } else if (next || last["Token"] != active)
                 && let Ok(record) = read(&dir.join("api-exit"))
                 && Some(&record["Token"]) != previous.as_ref()
                 && record["Token"] != ignore
+                && record["Token"] != last["Token"]
+                && (next || record["Token"] == active)
+                && record["StatusCode"].is_i64()
             {
                 Some(json!({"StatusCode":record["StatusCode"]}))
             } else if !next && last["Status"] == "created" {
                 Some(json!({"StatusCode":0}))
             } else if last["Status"] == "exited"
                 && last["ExitCode"].is_null()
-                && grace.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(2)
+                && grace.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(2)
             {
                 Some(json!({"StatusCode":-1,"Error":{"Message":"Exit code unavailable"}}))
             } else {
@@ -202,10 +222,22 @@ fn wait_for(dir: PathBuf, id: String, cond: &str) -> Result<Reply> {
                 let _ = tx.send(Bytes::from(format!("{status}\n"))).await;
                 break;
             }
-            tokio::select! {_=tx.closed()=>break,_=tokio::time::sleep(Duration::from_millis(40))=>{}}
+            let delay = grace.map_or(Duration::from_secs(2), |since| {
+                Duration::from_secs(2).saturating_sub(since.elapsed())
+            });
+            tokio::select! {
+                biased;
+                _ = tx.closed() => break,
+                _ = changes.wait(delay) => {}
+            }
             let path = dir.clone();
             match tokio::task::spawn_blocking(move || state(&path)).await {
-                Ok(Ok(value)) if dir.is_dir() => last = value,
+                Ok(Ok(value)) if dir.is_dir() => {
+                    if value["Token"] != last["Token"] || value["Status"] != "exited" {
+                        grace = None;
+                    }
+                    last = value;
+                }
                 _ if !dir.is_dir() => continue,
                 _ => {
                     let _=tx.send(Bytes::from_static(b"{\"StatusCode\":-1,\"Error\":{\"Message\":\"Container unavailable\"}}\n")).await;
@@ -219,6 +251,45 @@ fn wait_for(dir: PathBuf, id: String, cond: &str) -> Result<Reply> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn removal_before_poll_wakes_all_waiters() -> Result<()> {
+        let stage = Stage::new("/tmp")?;
+        let dir = stage.0.join("container");
+        fs::create_dir(&dir)?;
+        let first = wait_for(dir.clone(), random_id()?, "removed")?;
+        let second = wait_for(dir.clone(), random_id()?, "removed")?;
+        fs::rename(dir, stage.0.join("retired"))?;
+        for response in [first, second] {
+            let body = timeout(Duration::from_secs(1), response.into_body().collect())
+                .await??
+                .to_bytes();
+            assert_eq!(serde_json::from_slice::<Value>(&body)?["StatusCode"], 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn next_exit_uses_journal_after_fast_restart() -> Result<()> {
+        let stage = Stage::new("/tmp")?;
+        let path = stage.0.join("state");
+        fs::write(&path, br#"{"Token":"old","Status":"exited","ExitCode":1}"#)?;
+        write(
+            &stage.0.join("api-exit"),
+            &json!({"Token":"old","StatusCode":1}),
+        )?;
+        let response = wait_for(stage.0.clone(), random_id()?, "next-exit")?;
+        tokio::task::yield_now().await;
+        write(
+            &stage.0.join("api-exit"),
+            &json!({"Token":"job","StatusCode":12}),
+        )?;
+        fs::write(&path, br#"{"Token":"restart","Status":"starting"}"#)?;
+        let body = timeout(Duration::from_secs(1), response.into_body().collect())
+            .await??
+            .to_bytes();
+        assert_eq!(serde_json::from_slice::<Value>(&body)?["StatusCode"], 12);
+        Ok(())
+    }
     #[tokio::test]
     async fn next_exit_catches_jobs_shorter_than_a_poll() -> Result<()> {
         let stage = Stage::new("/tmp")?;

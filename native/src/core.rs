@@ -22,6 +22,8 @@ pub(crate) mod cli;
 pub mod compose;
 #[path = "core_device_cache.rs"]
 pub mod device_cache;
+#[path = "core_events.rs"]
+mod events;
 #[path = "core_image.rs"]
 pub(crate) mod image;
 #[path = "core_init.rs"]
@@ -147,7 +149,12 @@ fn entries(base: &str, file: &str) -> Result<Vec<(PathBuf, Value)>> {
 pub(crate) fn random_id() -> Result<String> {
     let mut bytes = [0u8; 32];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    let mut id = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write;
+        write!(&mut id, "{b:02x}")?;
+    }
+    Ok(id)
 }
 struct Stage(PathBuf);
 impl Stage {
@@ -205,10 +212,17 @@ pub fn resolve(key: &str) -> Result<Option<String>> {
         }
         return Ok(None);
     }
-    // Stop on the first exact match instead of materializing every record.
+    // Validate the JSON but skip allocating all labels, mounts and other
+    // unrelated fields when checking a name against a large catalog.
+    #[derive(serde::Deserialize)]
+    struct Name {
+        #[serde(default)]
+        name: Value,
+    }
     for dir in dirs(BASE)? {
-        if let Some(meta) = present(&dir, read(&dir.join("meta")))?
-            && meta["name"] == key
+        let name = || -> Result<Name> { Ok(serde_json::from_slice(&fs::read(dir.join("meta"))?)?) };
+        if let Some(meta) = present(&dir, name())?
+            && meta.name == key
         {
             return Ok(Some(
                 dir.file_name().unwrap().to_string_lossy().into_owned(),
@@ -252,20 +266,26 @@ fn runstate(id: &str) -> Result<Value> {
 }
 fn state(dir: &Path) -> Result<Value> {
     let path = dir.join("state");
-    if !path.try_exists()? {
-        return Ok(json!({"Status":"created","Running":false,"Pid":0,"ExitCode":0}));
-    }
-    let mut st = read(&path)?;
+    let mut st = match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(json!({"Status":"created","Running":false,"Pid":0,"ExitCode":0}));
+        }
+        Err(e) => return Err(e.into()),
+    };
     if st["Running"] == true {
         let pid = st["Pid"].as_u64().context("Missing PID")?;
         let id = dir.file_name().unwrap().to_string_lossy();
+        let group = format!("/hatch-core/{id}");
         if !fs::read_to_string(format!("/proc/{pid}/cgroup"))
-            .is_ok_and(|s| s.lines().any(|l| l.ends_with(&format!("/hatch-core/{id}"))))
+            .is_ok_and(|s| s.lines().any(|l| l.ends_with(&group)))
         {
             let runtime = runstate(&id)?;
             if !matches!(runtime["status"].as_str(), Some("running" | "paused")) {
-                st = read(&path)?;
-                if st["Running"] == true {
+                let refreshed = read(&path)?;
+                let same = refreshed["Token"] == st["Token"];
+                st = refreshed;
+                if st["Running"] == true && same {
                     st["Running"] = json!(false);
                     st["Status"] = json!("exited");
                     st["Pid"] = json!(0);
@@ -397,14 +417,30 @@ pub(crate) fn policy_start(id: &str, pid: u32) -> bool {
             .is_ok_and(|s| s["Pid"] == pid && s["PolicyStart"] == true)
 }
 fn start(id: &str, dir: &Path, policy: bool) -> Result<()> {
+    ensure!(state(dir)?["Running"] != true, "Already running");
+    launch(id, dir, policy, false)
+}
+
+/// Check idempotence while holding the same lock as the transition. A second
+/// concurrent API start sees the running generation without resetting policy.
+fn api_start(id: &str) -> Result<bool> {
+    ensure!(identity::full_id(id), "Invalid Core id");
+    let dir = Path::new(BASE).join(id);
+    let _guard = lock(&dir)?;
+    if state(&dir)?["Running"] == true {
+        return Ok(false);
+    }
+    reset_policy(&dir)?;
+    launch(id, &dir, false, true)?;
+    Ok(true)
+}
+
+fn launch(id: &str, dir: &Path, policy: bool, api: bool) -> Result<()> {
     let started = Instant::now();
     ensure!(
         isolated::crun_available(),
         "Core requires the pinned crun runtime on a supported host"
     );
-    mkdir(Path::new(LIVE))?;
-    let prev = state(dir)?;
-    ensure!(prev["Running"] != true, "Already running");
     let meta = read(&dir.join("meta"))?;
     if let Some(owner) = meta["NetworkOwner"].as_str() {
         ensure!(
@@ -413,6 +449,7 @@ fn start(id: &str, dir: &Path, policy: bool) -> Result<()> {
         );
     }
     let health = !meta["Healthcheck"].is_null() && meta["Healthcheck"]["Test"][0] != "NONE";
+    let boot = boot()?;
     resources::prepare(dir)?;
     let old = runstate(id)?;
     if !old.is_null() {
@@ -420,7 +457,6 @@ fn start(id: &str, dir: &Path, policy: bool) -> Result<()> {
         check(crun().args(["delete", id]))?;
     }
     let token = random_id()?;
-    let boot = boot()?;
     let time = logger::timestamp()?;
     let log = OpenOptions::new()
         .append(true)
@@ -429,11 +465,12 @@ fn start(id: &str, dir: &Path, policy: bool) -> Result<()> {
         .open(dir.join("output"))?;
     let pidfile = Path::new(LIVE).join(format!("{id}.pid"));
     let failed = dir.join("failed");
-    if failed.exists() {
-        fs::remove_file(&failed)?;
-    }
-    if pidfile.exists() {
-        fs::remove_file(&pidfile)?;
+    for stale in [&failed, &pidfile] {
+        if let Err(e) = fs::remove_file(stale)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e.into());
+        }
     }
     let guard = OpenOptions::new()
         .create(true)
@@ -462,11 +499,10 @@ fn start(id: &str, dir: &Path, policy: bool) -> Result<()> {
         .process_group(0)
         .spawn()?;
     let spawned = started.elapsed();
-    let pid = ready::wait(&pidfile, &failed, &mut child);
+    let monitor = events::pidfd(&child);
+    let pid = ready::wait(&pidfile, &failed, &mut child, monitor.as_ref());
     let published = started.elapsed();
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
+    ready::reap(child, monitor, api);
     let pid = pid?.with_context(|| format!("Core launch failed. See hatch core logs {id}"))?;
     write(
         &dir.join("state"),
@@ -491,7 +527,9 @@ pub fn grace(id: &str) -> Result<Duration> {
     ))
 }
 fn stop(id: &str, dir: &Path, kill: bool, limit: Option<Duration>) -> Result<()> {
-    let limit = limit.map_or_else(|| grace(id), Ok)?;
+    let meta = read(&dir.join("meta"))?;
+    let limit = limit
+        .unwrap_or_else(|| Duration::from_millis(meta["StopTimeout"].as_u64().unwrap_or(10_000)));
     let st = state(dir)?;
     fs::write(dir.join("manual-stop"), b"1")?;
     if st["Restarting"] == true {
@@ -501,7 +539,6 @@ fn stop(id: &str, dir: &Path, kill: bool, limit: Option<Duration>) -> Result<()>
         return Ok(());
     }
     ensure!(st["Running"] == true, "Not running");
-    let meta = read(&dir.join("meta"))?;
     let sig = meta["StopSignal"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -517,24 +554,35 @@ fn stop(id: &str, dir: &Path, kill: bool, limit: Option<Duration>) -> Result<()>
     ]))?;
     let begin = Instant::now();
     let mut forced = kill;
-    while read(&dir.join("state"))?["Running"] == true {
+    let mut changes = events::Changes::state(dir);
+    let deadline = limit.saturating_add(Duration::from_secs(4));
+    loop {
+        let current = read(&dir.join("state"))?;
+        ensure!(
+            current["Token"] == st["Token"],
+            "Container generation changed"
+        );
+        if current["Running"] != true {
+            return Ok(());
+        }
         if !forced && begin.elapsed() >= limit {
             check(crun().args(["kill", id, "KILL"]))?;
             forced = true;
+            continue;
         }
-        ensure!(
-            begin.elapsed() < limit + Duration::from_secs(4),
-            "Exit not confirmed"
-        );
-        std::thread::sleep(Duration::from_millis(
-            if begin.elapsed().as_millis() < 100 {
+        ensure!(begin.elapsed() < deadline, "Exit not confirmed");
+        let until = if forced { deadline } else { limit };
+        changes.wait(
+            until
+                .saturating_sub(begin.elapsed())
+                .min(Duration::from_millis(250)),
+            Duration::from_millis(if begin.elapsed().as_millis() < 100 {
                 1
             } else {
                 10
-            },
-        ));
+            }),
+        );
     }
-    Ok(())
 }
 pub fn mutate(op: &str, id: &str) -> Result<()> {
     change(op, id, None)
@@ -546,15 +594,19 @@ fn change(op: &str, id: &str, limit: Option<Duration>) -> Result<()> {
     let guard = lock(&dir)?;
     change_locked(op, id, limit, guard)
 }
+fn reset_policy(dir: &Path) -> Result<()> {
+    for file in ["manual-stop", "restarts"] {
+        let p = dir.join(file);
+        if p.try_exists()? {
+            fs::remove_file(p)?;
+        }
+    }
+    Ok(())
+}
 fn change_locked(op: &str, id: &str, limit: Option<Duration>, _guard: File) -> Result<()> {
     let dir = Path::new(BASE).join(id);
     if matches!(op, "start" | "wake" | "restart") {
-        for file in ["manual-stop", "restarts"] {
-            let p = dir.join(file);
-            if p.try_exists()? {
-                fs::remove_file(p)?;
-            }
-        }
+        reset_policy(&dir)?;
     }
     match op {
         "start" | "wake" => start(id, &dir, op == "wake")?,

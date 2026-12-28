@@ -110,12 +110,17 @@ pub(super) fn inspect(id: &str) -> Result<Value> {
     let dir = Path::new(BASE).join(id);
     let m = read(&dir.join("meta"))?;
     let spec = read(&dir.join("config.json"))?;
-    let mut st = state(&dir)?;
+    inspect_from(id, &dir, &m, &spec)
+}
+
+pub(super) fn inspect_from(id: &str, dir: &Path, m: &Value, spec: &Value) -> Result<Value> {
+    let mut st = state(dir)?;
     st.as_object_mut().unwrap().remove("Token");
+    let ports = bindings(m);
     Ok(
         json!({"Id":id,"Name":m["name"],"RestartCount":read(&dir.join("restarts")).unwrap_or(json!(0)),"Created":m["created"],"State":st,
         "Config":{"Image":m["image"],"Env":spec["process"]["env"],"Cmd":spec["process"]["args"],"Healthcheck":m["Healthcheck"],"Labels":m["Labels"]},
-        "NetworkSettings":{"IPAddress":m["IPAddress"],"GlobalIPv6Address":m["GlobalIPv6Address"].as_str().unwrap_or(""),"Networks":attached_networks(&m),"Ports":bindings(&m)},"HostConfig":{"PortBindings":bindings(&m),"NetworkMode":m["NetworkMode"].as_str().unwrap_or("none"),"ReadonlyRootfs":spec["root"]["readonly"].as_bool().unwrap_or(false),"RestartPolicy":{"Name":m["RestartPolicy"].as_str().unwrap_or("no")},"CapDrop":if m["Imported"]==true{json!(null)}else{json!(["ALL"])}},"Mounts":resources::mounts(&m),"Runtime":"core"}),
+        "NetworkSettings":{"IPAddress":m["IPAddress"],"GlobalIPv6Address":m["GlobalIPv6Address"].as_str().unwrap_or(""),"Networks":attached_networks(m),"Ports":ports},"HostConfig":{"PortBindings":ports,"NetworkMode":m["NetworkMode"].as_str().unwrap_or("none"),"ReadonlyRootfs":spec["root"]["readonly"].as_bool().unwrap_or(false),"RestartPolicy":{"Name":m["RestartPolicy"].as_str().unwrap_or("no")},"CapDrop":if m["Imported"]==true{json!(null)}else{json!(["ALL"])}},"Mounts":resources::mounts(m),"Runtime":"core"}),
     )
 }
 pub(crate) fn write_inspect(out: &mut impl Write, rest: &[String]) -> Result<()> {
@@ -228,6 +233,7 @@ fn action(args: &[String]) -> Result<bool> {
                 logs::show(&dir, n, follow, "")?;
             } else {
                 let mut grace = None;
+                let mut changes = events::Changes::state(&dir);
                 loop {
                     let st = state(&dir)?;
                     if st["Running"] != true {
@@ -237,13 +243,14 @@ fn action(args: &[String]) -> Result<bool> {
                             && grace.get_or_insert_with(Instant::now).elapsed()
                                 < Duration::from_secs(2)
                         {
-                            std::thread::sleep(Duration::from_millis(10));
+                            changes.wait(Duration::from_millis(100), Duration::from_millis(10));
                             continue;
                         }
                         println!("{}", st["ExitCode"]);
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(50));
+                    grace = None;
+                    changes.wait(Duration::from_secs(1), Duration::from_millis(50));
                 }
             }
         }

@@ -449,11 +449,15 @@ fn output(req: &mut Request<Incoming>, id: String, attach: bool) -> Result<Reply
         // Docker run attaches before starting a newly created container.
         if fresh {
             let begin = Instant::now();
+            let mut changes = events::AsyncChanges::new(&dir);
             while !dir.join("state").exists() {
                 if !dir.is_dir() || begin.elapsed() > Duration::from_secs(60) || tx.is_closed() {
                     return;
                 }
-                tokio::time::sleep(Duration::from_millis(40)).await;
+                tokio::select! {
+                    _ = tx.closed() => return,
+                    _ = changes.wait(Duration::from_secs(1)) => {}
+                }
             }
         }
         let mut cmd = Process::new("/proc/self/exe");

@@ -150,11 +150,10 @@ fn default_value(v: &Value) -> bool {
     }
 }
 
-fn create_args(body: &[u8], name: Option<&str>) -> Result<Vec<String>> {
-    let mut value: Value = serde_json::from_slice(body)?;
-    let object = value.as_object_mut().context("Invalid container config")?;
+fn create_args(value: &Value, name: Option<&str>) -> Result<Vec<String>> {
+    let object = value.as_object().context("Invalid container config")?;
     let mut extra = vec![];
-    for (key, item) in &*object {
+    for (key, item) in object {
         if default_value(item) {
             continue;
         }
@@ -179,12 +178,16 @@ fn create_args(body: &[u8], name: Option<&str>) -> Result<Vec<String>> {
             _ => anyhow::bail!("Unsupported container option {key}"),
         }
     }
-    detail::network(&Value::Object(object.clone()), &mut extra)?;
-    object.retain(|k, v| {
-        matches!(k.as_str(), "Image" | "Name" | "Cmd" | "Env" | "Labels")
-            || (matches!(k.as_str(), "WorkingDir" | "User") && !default_value(v))
-    });
-    let req: Container = serde_json::from_value(value)?;
+    detail::network(value, &mut extra)?;
+    let fields = object
+        .iter()
+        .filter(|(k, v)| {
+            matches!(k.as_str(), "Image" | "Name" | "Cmd" | "Env" | "Labels")
+                || (matches!(k.as_str(), "WorkingDir" | "User") && !default_value(v))
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let req: Container = serde_json::from_value(Value::Object(fields))?;
     extra.extend(req.args(name)?);
     Ok(extra)
 }
@@ -472,9 +475,9 @@ pub(super) fn route(
                     "Unsupported platform"
                 );
             }
-            let args = create_args(body, q.remove("name"))?;
-            checked(&q)?;
             let config: Value = serde_json::from_slice(body)?;
+            let args = create_args(&config, q.remove("name"))?;
+            checked(&q)?;
             let id = match image::create_detailed(&args, None, &config) {
                 Ok(id) => id,
                 Err(e) => {
@@ -499,7 +502,7 @@ pub(super) fn route(
             let Some(id) = resolve(key)? else {
                 return Ok(error(404, "Unknown container"));
             };
-            let mut value = cli::inspect(&id)?;
+            let mut value = json!({"Id":id});
             detail::enrich(&mut value, true, size)?;
             let name = value["Name"].as_str().unwrap_or_default();
             value["Name"] = json!(format!("/{name}"));
@@ -567,7 +570,7 @@ mod tests {
     #[test]
     fn docker_create_defaults_and_limits() {
         let item = json!({"Image":"test","Entrypoint":["/bin/sh"],"Cmd":["-c","true"],"AttachStdout":true,"HostConfig":{"NetworkMode":"default","ConsoleSize":[0,0],"MemorySwappiness":-1,"RestartPolicy":{"Name":"no","MaximumRetryCount":0},"Memory":10485760},"NetworkingConfig":{"EndpointsConfig":{"default":{}}}});
-        let args = create_args(&serde_json::to_vec(&item).unwrap(), Some("demo")).unwrap();
+        let args = create_args(&item, Some("demo")).unwrap();
         assert!(args.ends_with(&["test".into(), "-c".into(), "true".into()]));
         assert!(args.windows(2).any(|w| w == ["--memory", "10485760"]));
         for extra in [
@@ -575,13 +578,7 @@ mod tests {
             json!({"Devices":[{"PathOnHost":"/dev/mem"}]}),
             json!({"NetworkMode":"host","CapAdd":["ALL"]}),
         ] {
-            assert!(
-                create_args(
-                    &serde_json::to_vec(&json!({"Image":"test","HostConfig":extra})).unwrap(),
-                    None
-                )
-                .is_err()
-            );
+            assert!(create_args(&json!({"Image":"test","HostConfig":extra}), None).is_err());
         }
     }
     #[test]
