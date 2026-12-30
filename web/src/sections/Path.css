@@ -1,0 +1,42 @@
+.path { position: relative; scroll-margin-top: -56px; height: 320vh; background: var(--panel); }
+.path-pin { position: sticky; top: 0; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; gap: clamp(12px, 2.5vh, 32px); height: 100vh; height: 100svh; padding-block: clamp(84px, 12vh, 120px) clamp(20px, 5vh, 56px); overflow: clip; }
+
+.path-stage { position: relative; display: grid; justify-items: center; }
+.path-art { grid-area: 1 / 1; width: min(100% - 2 * var(--gutter), 880px); height: 100%; overflow: visible; }
+.path-tall { display: none; }
+.path-side { position: absolute; z-index: 1; top: 0; color: var(--muted); font-size: 14px; }
+.path-windows { left: max(var(--gutter), (100% - var(--wide)) / 2); }
+.path-linux { right: max(var(--gutter), (100% - var(--wide)) / 2); }
+
+.path-art text { font-weight: 500; letter-spacing: -0.02em; }
+.path-dim .path-a, .path-dim .path-b { fill: var(--track); }
+.path-dim .path-cut, .path-lit .path-cut { fill: var(--panel); }
+.path-dim text { fill: var(--muted); }
+.path-lit .path-a { fill: var(--mint); }
+.path-lit .path-b { fill: var(--green); }
+.path-lit text { fill: var(--ground); }
+.path-edge { fill: none; stroke: var(--ink); stroke-width: 2; }
+
+.path-steps { display: grid; }
+.path-steps li { grid-area: 1 / 1; display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 8px 40px; align-items: baseline; transition: opacity 0.35s, transform 0.6s var(--out); }
+.path-steps li[data-state='off'] { opacity: 0; transform: translate(-13px, 24px); pointer-events: none; visibility: hidden; }
+.path-steps h3 { font-size: clamp(20px, 2vw, 26px); }
+.path-steps p { max-width: 52ch; color: var(--muted); font-size: clamp(16px, 1.3vw, 18px); }
+.path-end h3, .path-end a { color: var(--mint); }
+
+@media (max-width: 899px) {
+  .path-wide { display: none; }
+  .path-tall { display: block; }
+  .path-linux { top: auto; bottom: 0; right: auto; left: var(--gutter); }
+  .path-steps li { grid-template-columns: minmax(0, 1fr); align-content: start; }
+}
+@media (max-width: 480px) {
+  .path-side { max-width: 5em; font-size: 14px; line-height: 1.25; }
+}
+
+.path-still { height: auto; scroll-margin-top: 0; }
+.path-still .path-pin { position: static; height: auto; padding-block: clamp(72px, 9vw, 128px); }
+.path-still .path-art { height: auto; max-height: 560px; }
+.path-still .path-edge { display: none; }
+.path-still .path-steps { gap: 28px; margin-top: 32px; }
+.path-still .path-steps li { grid-area: auto; }

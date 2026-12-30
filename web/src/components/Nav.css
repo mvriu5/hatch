@@ -1,0 +1,10 @@
+.nav { position: fixed; z-index: 50; inset: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 16px; height: 56px; padding-inline: max(var(--gutter), (100% - var(--wide)) / 2); background: var(--ground); border-bottom: 1px solid var(--grid); }
+.nav-home { display: flex; align-items: center; min-height: 44px; }
+.nav-home svg { height: 15px; }
+.nav nav { display: flex; align-items: center; gap: clamp(16px, 2.4vw, 34px); font-size: 14px; }
+.nav nav > a:not(.btn) { display: inline-flex; align-items: center; min-height: 44px; color: var(--muted); text-decoration: none; }
+.nav nav > a:not(.btn):hover { color: var(--mint); }
+.nav .btn { min-height: 36px; padding-inline: 16px; font-size: 14px; }
+.nav-skip { position: absolute; left: var(--gutter); top: -80px; z-index: 1; padding: 10px 16px; background: var(--mint); color: var(--ground); }
+.nav-skip:focus { top: 8px; }
+@media (max-width: 760px) { .nav-more { display: none !important; } }

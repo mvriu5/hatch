@@ -1,0 +1,63 @@
+/* Every value here comes from docs/images/hatch.svg. The 28 degree lean is the one shape rule. */
+:root {
+  color-scheme: dark;
+  --ground: #090e10;
+  --panel: #0f1719;
+  --track: #1b2829;
+  --grid: #22302e;
+  --line: #34403f;
+  --ink: #f4f8f6;
+  --muted: #a6b9b6;
+  --mint: #79ffb4;
+  --green: #39ce86;
+  --deep: #143829;
+  --desktop: #55b9ae; /* Docker Desktop in every chart */
+  --lean: -28deg;
+  --sans: 'Geist Variable', 'Segoe UI', system-ui, sans-serif;
+  --mono: 'Geist Mono Variable', Consolas, Menlo, monospace;
+  --gutter: max(20px, 5vw);
+  --wide: 1120px;
+  --out: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+*, *::before, *::after { box-sizing: border-box; min-width: 0; }
+html { scroll-padding-top: 56px; -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--ground);
+  color: var(--ink);
+  font: 400 16px/1.6 var(--sans);
+  overflow-x: clip;
+  -webkit-font-smoothing: antialiased;
+}
+h1, h2, h3, p, ul, ol, dl, dd, figure, pre { margin: 0; }
+ul, ol { padding: 0; list-style: none; }
+h1, h2, h3 { font-weight: 500; letter-spacing: -0.03em; line-height: 1.12; text-wrap: balance; }
+h2 { font-size: clamp(28px, 3.2vw, 42px); }
+h3 { font-size: 20px; letter-spacing: -0.02em; line-height: 1.25; }
+p { text-wrap: pretty; }
+a { color: inherit; text-underline-offset: 0.2em; }
+code, pre, kbd { font-family: var(--mono); }
+button { font: inherit; color: inherit; }
+svg { display: block; }
+::selection { background: var(--mint); color: var(--ground); }
+[tabindex='-1']:focus { outline: none; }
+:focus-visible { outline: 2px solid var(--mint); outline-offset: 4px; }
+
+.wrap { width: min(100% - 2 * var(--gutter), var(--wide)); margin-inline: auto; }
+.section { position: relative; padding-block: clamp(72px, 9vw, 128px); }
+.lede { max-width: 56ch; margin-top: 16px; color: var(--muted); font-size: clamp(16px, 1.3vw, 18px); }
+.num { font-weight: 500; font-variant-numeric: tabular-nums; letter-spacing: -0.03em; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+/* Leaning button: the slab skews, its label stays upright. */
+.btn { position: relative; isolation: isolate; display: inline-flex; align-items: center; justify-content: center; gap: 10px; min-height: 44px; padding: 0 22px; border: 0; background: none; color: var(--ground); font-size: 15px; font-weight: 500; text-decoration: none; cursor: pointer; }
+.btn::before { content: ''; position: absolute; inset: 0; z-index: -1; background: var(--mint); transform: skewX(-10deg); transition: background 0.2s, box-shadow 0.2s; }
+.btn:hover::before { background: var(--ink); }
+.btn.ghost { color: var(--ink); }
+.btn.ghost::before { background: transparent; box-shadow: inset 0 0 0 1px var(--line); }
+.btn.ghost:hover::before { box-shadow: inset 0 0 0 1px var(--mint); }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
+}

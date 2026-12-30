@@ -1,0 +1,49 @@
+.hero { height: 145vh; }
+.hero-stage { position: sticky; top: 0; height: 100vh; height: 100svh; min-height: 560px; overflow: clip; }
+.hero-grid { position: absolute; inset: 0; background: linear-gradient(var(--grid) 1px, transparent 1px) 0 0 / 48px 48px, linear-gradient(90deg, var(--grid) 1px, transparent 1px) 0 0 / 48px 48px; opacity: 0.6; mask-image: radial-gradient(46% 62% at 74% 50%, #000, transparent); }
+
+/* The README banner as a free-standing mark. --u is one unit of its 1200 x 300 artwork. */
+.hero-emblem { --u: clamp(0.9px, 0.078vw, 1.3px); position: absolute; top: 50%; right: max(var(--gutter), (100% - var(--wide)) / 2); width: calc(400 * var(--u)); height: calc(300 * var(--u)); translate: 0 -47%; }
+.hero-art { position: absolute; inset: 0 auto 0 calc(61 * var(--u)); width: calc(278 * var(--u)); }
+.hero-lane { position: absolute; inset-block: 0; left: calc(var(--x) * var(--u)); width: calc(var(--w) * var(--u)); }
+.hero-lane i { position: absolute; inset: 0; overflow: hidden; }
+.speed-l { --x: -62; --w: 40; }
+.deep-l { --x: -14; --w: 18; }
+.up-l { --x: 16; --w: 82; }
+.up-r { --x: 180; --w: 82; }
+.deep-r { --x: 274; --w: 18; }
+.speed-r { --x: 300; --w: 40; }
+.hero-lane.bar { --x: 97; --w: 84; inset-block: 37.3%; height: 25.4%; }
+.deep-l i, .deep-r i { background: var(--deep); }
+.bar i { background: var(--mint); }
+.up-l i, .up-r i { background: linear-gradient(var(--mint) 62.7%, transparent 62.7% 68%, var(--green) 68%); }
+.hero-lane b { position: absolute; inset: 0 -12px 0 0; background: repeating-linear-gradient(90deg, var(--green) 0 2px, transparent 2px 12px); opacity: 0.7; animation: hero-stripes 0.9s linear infinite; }
+@keyframes hero-stripes { to { transform: translateX(-12px); } }
+
+.hero-slots { position: absolute; inset: 0 -12%; pointer-events: none; }
+.hero-slot { container-type: inline-size; position: absolute; height: 2%; overflow: hidden; background: var(--ground); }
+.hero-slot.a { top: 45.3%; left: 0; width: 66%; }
+.hero-slot.b { top: 54.6%; left: 34%; right: 0; }
+.hero-slot span { position: absolute; inset-block: 25%; left: 0; background: var(--mint); animation: hero-freight linear infinite; }
+.hero-slot.b span { background: var(--ink); }
+@keyframes hero-freight { from { transform: translateX(-25cqw); } to { transform: translateX(105cqw); } }
+
+.hero-copy { position: absolute; left: max(var(--gutter), (100% - var(--wide)) / 2); top: 50%; translate: 0 -47%; width: min(46vw, 520px); }
+.hero h1 { font-size: clamp(36px, 4.2vw, 58px); line-height: 1.05; letter-spacing: -0.045em; }
+.hero-copy > p { max-width: 44ch; margin-top: 20px; color: var(--muted); font-size: clamp(16px, 1.3vw, 18px); }
+.hero-copy strong { color: var(--ink); font-weight: 500; }
+.hero-actions { display: flex; flex-wrap: wrap; gap: 12px 16px; margin: 28px 0 0 4px; }
+.hero-copy .hero-note { max-width: none; margin-top: 24px; font-size: 14px; }
+
+@media (max-width: 860px) {
+  .hero-stage { display: flex; flex-direction: column; justify-content: center; gap: 48px; min-height: 620px; padding: 72px var(--gutter) 24px; }
+  .hero-emblem { --u: clamp(0.6px, 0.19vw, 1px); position: relative; flex: none; inset: auto; translate: none; margin-inline: auto; }
+  .hero-copy { position: relative; inset: auto; translate: none; width: auto; }
+  .hero-grid { mask-image: radial-gradient(80% 36% at 50% 28%, #000, transparent); }
+}
+@media (max-width: 400px) { .hero-actions .btn { padding-inline: 18px; } }
+@media (prefers-reduced-motion: reduce) {
+  .hero { height: auto; }
+  .hero-stage { position: relative; }
+  .hero-slot span { display: none; }
+}

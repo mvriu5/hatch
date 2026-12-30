@@ -1,0 +1,31 @@
+.mem {
+  --slant: clamp(24px, 5vw, 80px);
+  --unit: clamp(4px, 0.58vw, 8px); /* side of one MiB */
+  position: relative;
+  padding-block: calc(var(--slant) + clamp(56px, 6vw, 88px));
+  background: var(--panel);
+  clip-path: polygon(0 var(--slant), 100% 0, 100% calc(100% - var(--slant)), 0 100%);
+}
+.mem h2 { max-width: 24ch; }
+.mem-intro { max-width: 54ch; margin-top: 16px; color: var(--muted); font-size: clamp(16px, 1.3vw, 18px); }
+
+.mem-figures { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: 64px 40px; margin-top: clamp(40px, 5vw, 64px); }
+.mem-slabs { display: flex; align-items: end; gap: clamp(8px, 1.4vw, 18px); }
+/* The margins hold the part of the lean that reaches past the square, tan(28deg) / 2 per side. */
+.mem-slab { --size: calc(var(--side) * var(--unit)); flex: none; width: var(--size); height: var(--size); margin-inline: calc(var(--size) * 0.266); box-shadow: inset 0 0 0 1px var(--line); transform: skewX(var(--lean)); }
+.mem-slab > div { width: 100%; height: 100%; background: var(--desktop); transform-origin: 50% 100%; }
+
+.mem-slab + .mem-slab > div { background: var(--mint); }
+
+.mem-figure figcaption { margin-top: 24px; }
+.mem-figure figcaption > p { color: var(--muted); font-size: 15px; }
+.mem-figure dl { display: flex; flex-wrap: wrap; gap: 14px 40px; margin-top: 18px; }
+.mem-figure dt { color: var(--muted); font-size: 14px; }
+.mem-figure dd { font-size: 26px; line-height: 1.25; white-space: nowrap; }
+
+.mem-notes { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 14px 48px; margin-top: clamp(48px, 6vw, 80px); padding-top: 24px; border-top: 1px solid var(--line); color: var(--muted); font-size: 15px; }
+.mem-notes p { max-width: 60ch; }
+
+@media (max-width: 760px) {
+  .mem { --unit: min(1.4vw, 7px); }
+}

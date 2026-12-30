@@ -1,0 +1,5 @@
+.code { background: var(--panel); border: 1px solid var(--line); }
+.code-bar { display: flex; align-items: center; justify-content: space-between; padding-left: 20px; border-bottom: 1px solid var(--grid); color: var(--muted); font-size: 13px; }
+.code-bar button { min-width: 88px; min-height: 44px; border: 0; background: none; color: var(--mint); font-weight: 500; cursor: pointer; }
+.code-bar button:hover { background: var(--track); }
+.code pre { scrollbar-width: thin; scrollbar-color: var(--line) transparent; overflow-x: auto; padding: 20px; font-size: 13px; line-height: 1.8; tab-size: 2; }

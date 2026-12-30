@@ -1,0 +1,38 @@
+.race { background: var(--ground); }
+.race-pinned { position: relative; scroll-margin-top: -56px; height: 340vh; }
+.race-stage { position: sticky; top: 0; display: grid; align-items: center; height: 100vh; height: 100svh; padding-block: 84px 24px; overflow: hidden; }
+.race-scene { --lane: clamp(36px, 6svh, 52px); display: grid; gap: clamp(20px, 4svh, 40px); }
+.race h2 { max-width: 24ch; }
+
+.race-clock { display: flex; align-items: baseline; gap: 0.12em; font-size: clamp(64px, 10vw, 120px); line-height: 0.9; }
+.race-clock small { color: var(--muted); font-size: 0.3em; letter-spacing: -0.02em; }
+
+.race-lanes { display: grid; gap: clamp(12px, 2.4svh, 24px); }
+.race-name { display: block; margin-bottom: 8px; font-size: 15px; font-weight: 500; }
+/* A skewed box reaches tan(28deg) / 2 of its height past each side. */
+.race-track { position: relative; height: var(--lane); margin-inline: calc(var(--lane) * 0.266); overflow: hidden; background: var(--track); transform: skewX(var(--lean)); }
+.race-fill { position: absolute; inset: 0; background: var(--fill); }
+.race-fill::after { content: ''; position: absolute; inset: 0 auto 0 100%; width: 60px; background: repeating-linear-gradient(90deg, transparent 0 8px, var(--fill) 8px 12px); }
+.race-hatch { --fill: var(--mint); }
+.race-desktop { --fill: var(--desktop); }
+.race-time { position: absolute; inset: 0 clamp(16px, 3vw, 36px) 0 auto; display: grid; align-items: center; color: var(--ground); font-size: calc(var(--lane) * 0.4); transform: skewX(28deg); }
+
+.race-finding { font-size: clamp(16px, 1.4vw, 18px); line-height: 1.4; }
+.race-finding strong { color: var(--mint); }
+.race-source { margin-top: 6px; color: var(--muted); font-size: 14px; }
+
+/* --sweep runs from 0 to 1 and carries the slab from past the left edge to past the right one. */
+.race-sweep {
+  --sweep: 0;
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 34vw;
+  background: var(--deep);
+  opacity: 0.55;
+  transform: translateX(calc(-100% - 60vh + var(--sweep) * (100% + 100vw + 120vh))) skewX(var(--lean));
+  will-change: transform;
+  pointer-events: none;
+}
+.race-sweep::before, .race-sweep::after { content: ''; position: absolute; inset-block: 0; }
+.race-sweep::before { right: 100%; width: 8vw; background: repeating-linear-gradient(90deg, var(--green) 0 2px, transparent 2px 14px); }
+.race-sweep::after { left: 100%; width: 2px; background: var(--mint); }
